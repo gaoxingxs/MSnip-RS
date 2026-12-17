@@ -1,0 +1,18 @@
+{
+  "name": "MSnip",
+  "id": "top.xy.msnip",
+  "version": "0.1.0",
+  "build": 1,
+  "rust": "crates/msnip-app",
+  "root": "App",
+  "application": {
+    "quitMode": "explicit"
+  },
+  "capabilities": {
+    "application": true,
+    "windows": {
+      "overlay": true,
+      "levels": ["normal", "floating", "aboveDock", "screenSaver"]
+    }
+  }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "msnip-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform OS abstraction layer (screen capture, window tree, input hooks, clipboard, audio/video) for MSnip-RS"
+
+[dependencies]
+msnip-core = { path = "../msnip-core" }
+png = "0.17"
+libc = "0.2"

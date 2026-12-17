@@ -1,0 +1,28 @@
+[package]
+name = "msnip-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MSnip-RS cross-platform native desktop entry point with NativeComponent GPU pixel surface and Wayland layer-shell integration"
+
+[dependencies]
+msnip-core = { path = "../msnip-core" }
+msnip-render = { path = "../msnip-render" }
+msnip-platform = { path = "../msnip-platform" }
+msnip-ui = { path = "../msnip-ui" }
+tiny-skia = "0.11"
+nsh-core.workspace = true
+nsh-base.workspace = true
+env_logger.workspace = true
+log.workspace = true
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux.workspace = true
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows.workspace = true

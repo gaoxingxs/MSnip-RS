@@ -1,0 +1,14 @@
+[package]
+name = "msnip-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared Pure-Rust NSH UI components, 3-tier surface themes (Classic / Frosted / Liquid Glass), WGSL shaders, and M0 verification workbench for MSnip-RS"
+
+[dependencies]
+msnip-core = { path = "../msnip-core" }
+msnip-render = { path = "../msnip-render" }
+msnip-platform = { path = "../msnip-platform" }
+nsh-core.workspace = true
+log.workspace = true
+serde_json = "1"

@@ -1,0 +1,74 @@
+//! MSnip-RS native desktop runner.
+//!
+//! Registers platform `NativeComponent` pixel surfaces (`"msnip.surface"`),
+//! installs the Linux `.desktop` entry for XDG GlobalShortcuts portal, wires
+//! native multi-MIME clipboard projection, and boots `msnip_ui::App`.
+
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+#[cfg(target_os = "linux")]
+mod clipboard_linux;
+#[cfg(target_os = "linux")]
+mod layer_shell_linux;
+#[cfg(target_os = "linux")]
+mod surface_actions;
+#[cfg(target_os = "linux")]
+mod surface_draw;
+#[cfg(target_os = "linux")]
+mod surface_linux;
+
+#[cfg(target_os = "linux")]
+use nsh_platform_linux as platform;
+#[cfg(target_os = "macos")]
+use nsh_platform_macos as platform;
+#[cfg(target_os = "windows")]
+use nsh_platform_windows as platform;
+
+#[cfg(target_os = "linux")]
+fn register_linux_components(components: &platform::Components) {
+    components.register(
+        "msnip.surface",
+        std::rc::Rc::new(|ctx| Box::new(surface_linux::LinuxCaptureSurface::new(ctx))),
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn main() -> impl std::process::Termination {
+    env_logger::init();
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(err) = msnip_platform::ensure_linux_desktop_entry("top.xy.msnip") {
+            log::warn!("Could not write top.xy.msnip.desktop entry: {err}");
+        }
+        clipboard_linux::register_linux_clipboard();
+
+        let probe = layer_shell_linux::probe();
+        msnip_ui::set_runtime_capabilities(msnip_ui::RuntimeCapabilities {
+            layer_shell_loaded: probe.library_loaded,
+            layer_shell_supported: probe.protocol_supported,
+            surface_registered: true,
+        });
+        platform::set_components(register_linux_components);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        msnip_ui::set_runtime_capabilities(msnip_ui::RuntimeCapabilities {
+            layer_shell_loaded: false,
+            layer_shell_supported: false,
+            surface_registered: false,
+        });
+    }
+
+    platform::run_app(
+        platform::AppSource::Rust(platform::Root::of::<msnip_ui::App>()),
+        platform::AppOptions {
+            title: "MSnip-RS".to_owned(),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            app_id: "top.xy.msnip".to_owned(),
+            size: (820, 580),
+            ..Default::default()
+        },
+    )
+}

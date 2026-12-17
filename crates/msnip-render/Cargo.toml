@@ -1,0 +1,13 @@
+[package]
+name = "msnip-render"
+version = "0.1.0"
+edition = "2024"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "WYSIWYG 2D annotation renderer, SIMD-friendly blur/mosaic, backdrop beautifier, watermark, and multi-format image exporter for MSnip-RS"
+
+[dependencies]
+msnip-core = { path = "../msnip-core" }
+tiny-skia = "0.11"
+cosmic-text = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff"] }
+png = "0.17"

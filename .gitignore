@@ -1,0 +1,5 @@
+/target
+/.nsh
+*.swp
+*.swo
+.DS_Store
