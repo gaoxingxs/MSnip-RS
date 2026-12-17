@@ -20,6 +20,9 @@ pub fn floating_dual_toolbar(
     theme: ThemeSignals,
     ui_state: Signal<ToolbarUiState>,
     overlay_open: Signal<bool>,
+    pin_rev: Signal<u64>,
+    pins_hidden: Signal<bool>,
+    history_rev: Signal<u64>,
     toast_msg: Signal<Option<String>>,
 ) -> impl IntoElement {
     let sync = move |next: ToolbarUiState| ui_state.set(next);
@@ -247,15 +250,35 @@ pub fn floating_dual_toolbar(
                     move || sync(CaptureSessionStore::global().cycle_backdrop()),
                 ))
                 .child(bar_divider(theme))
-                // 3) Terminal Output Group: Quick Save, Cancel, Primary Copy CTA
+                // 3) Terminal Output Group: Pin, Quick Save, Cancel, Primary Copy CTA
+                .child(tool_btn(
+                    theme,
+                    move || "贴图",
+                    move || false,
+                    move || {
+                        let res = CaptureSessionStore::global().bake_and_pin();
+                        overlay_open.set(false);
+                        match res {
+                            Ok((_, rev, msg)) => {
+                                pins_hidden.set(false);
+                                pin_rev.set(rev);
+                                history_rev.update(|v| *v = v.wrapping_add(1));
+                                toast_msg.set(Some(msg));
+                            }
+                            Err(err) => toast_msg.set(Some(format!("贴图失败: {err}"))),
+                        }
+                    },
+                ))
                 .child(tool_btn(
                     theme,
                     move || "保存",
                     move || false,
                     move || {
+                        let cfg = msnip_platform::ConfigStore::global().snapshot();
                         let res = CaptureSessionStore::global()
-                            .bake_and_quick_save(msnip_core::CaptureExportFormat::Png);
+                            .bake_and_quick_save(cfg.export_image_format);
                         overlay_open.set(false);
+                        history_rev.update(|v| *v = v.wrapping_add(1));
                         match res {
                             Ok(msg) => toast_msg.set(Some(msg)),
                             Err(err) => toast_msg.set(Some(format!("保存失败: {err}"))),
@@ -284,6 +307,7 @@ pub fn floating_dual_toolbar(
                         .on_press(move || {
                             let res = CaptureSessionStore::global().bake_and_copy(false);
                             overlay_open.set(false);
+                            history_rev.update(|v| *v = v.wrapping_add(1));
                             match res {
                                 Ok(msg) => toast_msg.set(Some(msg)),
                                 Err(err) => toast_msg.set(Some(format!("复制失败: {err}"))),

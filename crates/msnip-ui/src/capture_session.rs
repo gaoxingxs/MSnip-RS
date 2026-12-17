@@ -407,7 +407,7 @@ impl CaptureSessionStore {
     /// Bakes current selection + all annotations + corner radius + watermark + backdrop
     /// and writes to the smart system clipboard (auto-projecting path in terminals).
     pub fn bake_and_copy(&self, force_include_path: bool) -> Result<String, String> {
-        let (png_bytes, w, h, frontmost) = self.read(|s| {
+        let (png_bytes, thumb_bytes, w, h, scale, frontmost) = self.read(|s| {
             let sel = s.selection.unwrap_or_else(|| {
                 Rect::new(0.0, 0.0, s.frame.width as f64, s.frame.height as f64)
             });
@@ -429,13 +429,33 @@ impl CaptureSessionStore {
             let baked = bake_export_image(&req).ok_or_else(|| "选区渲染失败".to_owned())?;
             let png = msnip_render::encode_png_bytes(&baked)
                 .ok_or_else(|| "PNG 编码失败".to_owned())?;
-            Ok::<_, String>((png, baked.width, baked.height, s.frontmost_app_id.clone()))
+            let thumb = msnip_render::make_thumbnail(&baked, 212, 124);
+            let thumb_png = msnip_render::encode_png_bytes(&thumb);
+            Ok::<_, String>((
+                png,
+                thumb_png,
+                baked.width,
+                baked.height,
+                baked.scale_factor,
+                s.frontmost_app_id.clone(),
+            ))
         })?;
+
+        msnip_platform::CaptureHistoryRing::global().record_png(
+            png_bytes.clone(),
+            thumb_bytes,
+            w,
+            h,
+            scale,
+            false,
+        );
 
         let payload = msnip_platform::write_image_smart(
             png_bytes,
             frontmost.as_deref(),
-            true,
+            msnip_platform::ConfigStore::global()
+                .snapshot()
+                .terminal_paste_adapt_enabled,
             force_include_path,
         )?;
         msnip_render::purge_text_caches();
@@ -445,6 +465,46 @@ impl CaptureSessionStore {
             msnip_core::ClipboardProjectionMode::TerminalImageAndPath => "图像 + 终端路径",
         };
         Ok(format!("已复制 {w}×{h} px ({mode_hint})"))
+    }
+
+    /// Bakes current selection into a floating Desktop Pin window and records into history.
+    pub fn bake_and_pin(&self) -> Result<(usize, u64, String), String> {
+        let baked = self.read(|s| {
+            let sel = s.selection.unwrap_or_else(|| {
+                Rect::new(0.0, 0.0, s.frame.width as f64, s.frame.height as f64)
+            });
+            let ts = msnip_platform::local_timestamp_parts();
+            let wm_text = s.watermark_config.resolved_text(Some((ts.year, ts.month, ts.day)));
+            let req = ExportRequest {
+                sampler: &s.sampler,
+                selection: sel,
+                image_scale: s.frame.scale_factor.max(1.0),
+                annotations: s.doc.objects(),
+                corner_radius_pt: s.corner_radius_pt,
+                backdrop_style: s.backdrop_style,
+                backdrop_aspect_ratio: BackdropAspectRatio::Auto,
+                watermark_style: s.watermark_style,
+                watermark_text: &wm_text,
+                watermark_opacity: s.watermark_config.opacity,
+                watermark_size_scale: s.watermark_config.size_scale,
+            };
+            bake_export_image(&req).ok_or_else(|| "贴图渲染失败".to_owned())
+        })?;
+
+        let (w, h, scale) = (baked.width, baked.height, baked.scale_factor);
+        if let Some(png) = msnip_render::encode_png_bytes(&baked) {
+            let thumb = msnip_render::make_thumbnail(&baked, 212, 124);
+            let thumb_png = msnip_render::encode_png_bytes(&thumb);
+            msnip_platform::CaptureHistoryRing::global()
+                .record_png(png, thumb_png, w, h, scale, false);
+        }
+        let glow = msnip_platform::ConfigStore::global()
+            .snapshot()
+            .pin_glow_strength;
+        let (slot, rev) =
+            crate::pin_pool::PinPoolStore::global().add_pin(baked, format!("贴图 {w}×{h}"), glow);
+        msnip_render::purge_text_caches();
+        Ok((slot, rev, format!("已贴图 {w}×{h} px")))
     }
 
     /// Bakes and atomically saves the screenshot into `~/Pictures/MSnip/`.

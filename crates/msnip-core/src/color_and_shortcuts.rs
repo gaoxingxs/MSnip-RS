@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use crate::theme::Rgba;
 
 /// Screen eyedropper copy formats (Shift cycles HEX → RGB → HSL → HSV).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum ColorCopyFormat {
     #[default]
     Hex,

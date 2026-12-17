@@ -229,6 +229,10 @@ fn handle_canvas_action(
             Ok(msg) => ctx.emit("close", serde_json::json!({ "toast": msg })),
             Err(err) => ctx.emit("toast", serde_json::json!({ "text": err })),
         },
+        CanvasAction::Pin => match store.bake_and_pin() {
+            Ok((_, _, msg)) => ctx.emit("close", serde_json::json!({ "toast": msg, "pinned": true })),
+            Err(err) => ctx.emit("toast", serde_json::json!({ "text": err })),
+        },
         CanvasAction::Cancel => ctx.emit("close", serde_json::json!({})),
         CanvasAction::Rect => {
             store.select_tool(Some(if shift { ToolKind::Ellipse } else { ToolKind::Rect }));

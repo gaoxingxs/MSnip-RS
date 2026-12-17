@@ -2,7 +2,7 @@
 //! across Classic, Frosted Acrylic, and Liquid Glass surface styles, plus the
 //! 12 annotation tools and preset colors.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Rgba(pub u32);
 
 impl Rgba {
@@ -52,7 +52,7 @@ pub const ANNOTATION_PRESET_COLORS: [Rgba; 6] = [
     Rgba::new(255, 255, 255, 255), // Pure White
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum AppearanceMode {
     #[default]
     Dark,
@@ -60,7 +60,7 @@ pub enum AppearanceMode {
     System,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum SurfaceStyle {
     #[default]
     Classic,

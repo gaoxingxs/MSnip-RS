@@ -1,0 +1,373 @@
+//! Secondary tabs (`快捷键`, `AI 与翻译`, `关于`) and reusable Geek controls
+//! for the 4-Tab Settings Center.
+
+use msnip_core::{
+    AppConfig, AppearanceMode, CanvasAction, CaptureExportFormat, InterfaceLanguage, MSnipL10n,
+    ResolvedLanguage, Rgba as CoreRgba, TopShelfTriggerMode,
+};
+use msnip_platform::{ConfigStore, DesktopEnvironmentInfo};
+use nsh_core::prelude::*;
+
+use crate::settings::SettingsTab;
+use crate::theme_bridge::{RuntimeCapabilities, ThemeSignals, geek_card, to_hsla};
+
+pub fn shortcuts_tab(
+    theme: ThemeSignals,
+    lang: impl Fn() -> ResolvedLanguage + Copy + 'static,
+    shortcut_status: Signal<String>,
+) -> impl IntoElement {
+    let mut keys_card = geek_card(theme, 11.5).p_4().gap_1().flex_col();
+    keys_card = keys_card.child(section_title(theme, move || {
+        MSnipL10n::tr(lang(), "画布单键")
+    }));
+    for action in [
+        CanvasAction::Copy,
+        CanvasAction::QuickSave,
+        CanvasAction::Pin,
+        CanvasAction::Rect,
+        CanvasAction::Arrow,
+        CanvasAction::Pen,
+        CanvasAction::Text,
+        CanvasAction::Step,
+        CanvasAction::Mosaic,
+        CanvasAction::Eraser,
+        CanvasAction::Caliper,
+        CanvasAction::Eyedropper,
+        CanvasAction::CornerRadius,
+        CanvasAction::Watermark,
+    ] {
+        keys_card = keys_card.child(kv_row(
+            theme,
+            action.key_id(),
+            action.default_key().to_ascii_uppercase(),
+        ));
+    }
+
+    view()
+        .flex_col()
+        .gap_3()
+        .child(
+            geek_card(theme, 11.5)
+                .p_4()
+                .gap_2()
+                .flex_col()
+                .child(section_title(theme, move || MSnipL10n::tr(lang(), "全局热键")))
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_between()
+                        .child(row_label(theme, move || MSnipL10n::tr(lang(), "区域截图")))
+                        .child(
+                            text(move || shortcut_status.get())
+                                .text_size(px(12.0))
+                                .text_color(move || to_hsla(theme.geek().ink_primary)),
+                        ),
+                )
+                .child(kv_row(theme, "顶部暂存架", "Alt+Q".into()))
+                .child(kv_row(theme, "显隐全部贴图", "Alt+T".into())),
+        )
+        .child(keys_card)
+}
+
+pub fn ai_tab(
+    theme: ThemeSignals,
+    lang: impl Fn() -> ResolvedLanguage + Copy + 'static,
+) -> impl IntoElement {
+    geek_card(theme, 11.5)
+        .p_4()
+        .gap_3()
+        .flex_col()
+        .child(section_title(theme, move || MSnipL10n::tr(lang(), "AI 与翻译")))
+        .child(
+            text(move || {
+                MSnipL10n::tr(
+                    lang(),
+                    "轻量零内置大模型架构 · M4/M5 接入离线 OCR 与多引擎翻译",
+                )
+            })
+            .text_size(px(12.5))
+            .text_color(move || to_hsla(theme.geek().ink_secondary)),
+        )
+}
+
+pub fn about_tab(
+    theme: ThemeSignals,
+    lang: impl Fn() -> ResolvedLanguage + Copy + 'static,
+    env_info: DesktopEnvironmentInfo,
+    caps: RuntimeCapabilities,
+    cfg: Signal<AppConfig>,
+    toast_msg: Signal<Option<String>>,
+) -> impl IntoElement {
+    let dark_sig = theme.dark;
+    let surf_sig = theme.surface;
+
+    geek_card(theme, 11.5)
+        .p_4()
+        .gap_2()
+        .flex_col()
+        .child(section_title(theme, move || MSnipL10n::tr(lang(), "关于")))
+        .child(
+            text(move || MSnipL10n::tr(lang(), "跨平台原生截图、圈记、贴图与效率工作台"))
+                .text_size(px(12.5))
+                .text_color(move || to_hsla(theme.geek().ink_secondary)),
+        )
+        .child(kv_row(
+            theme,
+            "OS / Session",
+            format!("{} · {} · {}", env_info.os, env_info.desktop_name, env_info.session_type),
+        ))
+        .child(kv_row(
+            theme,
+            "Layer-Shell",
+            format!(
+                "lib: {} · protocol: {}",
+                caps.layer_shell_loaded, caps.layer_shell_supported
+            ),
+        ))
+        .child(kv_row(
+            theme,
+            "Config",
+            ConfigStore::global().path().to_string_lossy().to_string(),
+        ))
+        .child(
+            view().pt_2().flex_row().child(pill_btn(
+                theme,
+                move || MSnipL10n::tr(lang(), "重置为默认"),
+                false,
+                move || {
+                    let def = ConfigStore::global().reset_defaults();
+                    dark_sig.set(def.appearance_mode != AppearanceMode::Light);
+                    surf_sig.set(def.surface_style);
+                    cfg.set(def);
+                    toast_msg.set(Some("已恢复默认偏好".into()));
+                },
+            )),
+        )
+}
+
+pub fn tab_pill(
+    theme: ThemeSignals,
+    lang: impl Fn() -> ResolvedLanguage + Copy + 'static,
+    key: &'static str,
+    target: SettingsTab,
+    active_tab: Signal<SettingsTab>,
+) -> impl IntoElement {
+    seg_btn(
+        theme,
+        move || MSnipL10n::tr(lang(), key),
+        move || active_tab.get() == target,
+        move || active_tab.set(target),
+    )
+}
+
+pub fn lang_btn(
+    theme: ThemeSignals,
+    cfg: Signal<AppConfig>,
+    label: &'static str,
+    target: InterfaceLanguage,
+) -> impl IntoElement {
+    pill_btn(
+        theme,
+        move || label.to_owned(),
+        false,
+        move || {
+            cfg.set(ConfigStore::global().update(|c| c.language = target));
+        },
+    )
+}
+
+pub fn fmt_btn(
+    theme: ThemeSignals,
+    cfg: Signal<AppConfig>,
+    label: &'static str,
+    target: CaptureExportFormat,
+) -> impl IntoElement {
+    view()
+        .h(px(26.0))
+        .px_2()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || to_hsla(theme.geek().border))
+        .bg(move || {
+            if cfg.get().export_image_format == target {
+                to_hsla(theme.geek().accent_soft)
+            } else {
+                to_hsla(theme.geek().control_bg)
+            }
+        })
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::Pointer)
+        .on_press(move || {
+            cfg.set(ConfigStore::global().update(|c| c.export_image_format = target));
+        })
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .text_color(move || to_hsla(theme.geek().ink_primary)),
+        )
+}
+
+pub fn shelf_mode_btn(
+    theme: ThemeSignals,
+    cfg: Signal<AppConfig>,
+    lang: impl Fn() -> ResolvedLanguage + Copy + 'static,
+    key: &'static str,
+    target: TopShelfTriggerMode,
+) -> impl IntoElement {
+    view()
+        .h(px(26.0))
+        .px_2()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || to_hsla(theme.geek().border))
+        .bg(move || {
+            if cfg.get().top_shelf_trigger_mode == target {
+                to_hsla(theme.geek().accent_soft)
+            } else {
+                to_hsla(theme.geek().control_bg)
+            }
+        })
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::Pointer)
+        .on_press(move || {
+            cfg.set(ConfigStore::global().update(|c| c.top_shelf_trigger_mode = target));
+        })
+        .child(
+            text(move || MSnipL10n::tr(lang(), key))
+                .text_size(px(11.5))
+                .text_color(move || to_hsla(theme.geek().ink_primary)),
+        )
+}
+
+pub fn section_title(theme: ThemeSignals, label: impl Fn() -> String + 'static) -> impl IntoElement {
+    text(label)
+        .text_size(px(13.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(move || to_hsla(theme.geek().ink_primary))
+}
+
+pub fn row_label(theme: ThemeSignals, label: impl Fn() -> String + 'static) -> impl IntoElement {
+    text(label)
+        .text_size(px(12.0))
+        .text_color(move || to_hsla(theme.geek().ink_secondary))
+}
+
+pub fn kv_row(theme: ThemeSignals, k: &'static str, v: String) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .py_1()
+        .child(
+            text(k)
+                .text_size(px(11.5))
+                .text_color(move || to_hsla(theme.geek().ink_secondary)),
+        )
+        .child(
+            text(v)
+                .text_size(px(11.5))
+                .text_color(move || to_hsla(theme.geek().ink_primary)),
+        )
+}
+
+pub fn seg_btn(
+    theme: ThemeSignals,
+    label: impl Fn() -> String + 'static,
+    selected: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    view()
+        .px_3()
+        .h(px(26.0))
+        .rounded(px(6.0))
+        .border_curve(BorderCurve::Continuous)
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::Pointer)
+        .bg(move || {
+            if selected() {
+                to_hsla(theme.geek().seg_active_bg)
+            } else {
+                to_hsla(CoreRgba(0x00000000))
+            }
+        })
+        .transition_all()
+        .duration(180.0)
+        .ease_spring(Spring {
+            stiffness: 520.0,
+            damping: 38.0,
+            mass: 1.0,
+            velocity: None,
+            frame_rate: None,
+        })
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected() {
+                        to_hsla(theme.geek().ink_primary)
+                    } else {
+                        to_hsla(theme.geek().ink_secondary)
+                    }
+                }),
+        )
+}
+
+pub fn pill_btn(
+    theme: ThemeSignals,
+    label: impl Fn() -> String + 'static,
+    emphasized: bool,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    view()
+        .h(px(26.0))
+        .px_3()
+        .rounded(px(6.5))
+        .border_1()
+        .border_color(move || to_hsla(theme.geek().border))
+        .bg(move || {
+            if emphasized {
+                to_hsla(theme.geek().accent_soft)
+            } else {
+                to_hsla(theme.geek().control_bg)
+            }
+        })
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::Pointer)
+        .active(|s| s.scale(0.97))
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || to_hsla(theme.geek().ink_primary)),
+        )
+}
+
+pub fn primary_btn(
+    theme: ThemeSignals,
+    label: impl Fn() -> String + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    view()
+        .h(px(28.0))
+        .px_3()
+        .rounded(px(6.0))
+        .bg(move || to_hsla(theme.ui().cta_top))
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::Pointer)
+        .active(|s| s.scale(0.97))
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(white()),
+        )
+}

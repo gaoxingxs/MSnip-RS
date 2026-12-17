@@ -9,3 +9,4 @@ description = "Cross-platform OS abstraction layer (screen capture, window tree,
 msnip-core = { path = "../msnip-core" }
 png = "0.17"
 libc = "0.2"
+serde_json = "1"

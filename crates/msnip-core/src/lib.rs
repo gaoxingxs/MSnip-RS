@@ -1,7 +1,8 @@
 //! Pure cross-platform core algorithms, geometry, auto-snap physics, visual
 //! edge & panel detection, 12-tool annotations with 100-step CoW undo stack,
 //! segmented eraser, color/shortcut/export/watermark models, clipboard policy,
-//! and exact MSnip visual design tokens.
+//! pin/shelf/history policies, 3-language i18n, persistent config, and exact
+//! MSnip visual design tokens.
 //!
 //! Zero OS/windowing dependencies — 100% unit-testable with `cargo test`.
 
@@ -9,9 +10,12 @@ pub mod annotation;
 pub mod annotation_editing;
 pub mod clipboard_policy;
 pub mod color_and_shortcuts;
+pub mod config;
 pub mod document;
 pub mod export_models;
 pub mod geometry;
+pub mod i18n;
+pub mod pin_and_shelf;
 pub mod snap;
 pub mod theme;
 pub mod visual_detector;
@@ -25,6 +29,7 @@ pub use clipboard_policy::{
     ClipboardProjectionMode, ClipboardTerminalAdapter, EditorFocusClassification,
 };
 pub use color_and_shortcuts::{CanvasAction, CanvasActionGroup, ColorCopyFormat};
+pub use config::AppConfig;
 pub use document::AnnotationDocument;
 pub use export_models::{
     BackdropAspectRatio, BackdropStyle, CaptureExportFormat, CaptureWatermarkConfig,
@@ -33,6 +38,12 @@ pub use export_models::{
 pub use geometry::{
     Geometry, PixelCaliper, PixelCaliperResult, PixelSampler, Point, Rect, ResizeHandle, Size,
     WindowPlacementGeometry,
+};
+pub use i18n::{InterfaceLanguage, MSnipL10n, ResolvedLanguage};
+pub use pin_and_shelf::{
+    CaptureHistoryEntry, CaptureHistoryLimitPolicy, PinResizeEdge, PinTransform,
+    QuickAccessDisplayMode, ShelfCustomItem, ShelfCustomItemKind, ToastDurationPolicy,
+    TopShelfTriggerMode,
 };
 pub use snap::{
     AutoSnapHierarchy, AutoSnapHoverDwell, AutoSnapPolicy, AutoSnapStickyTrail, SnapCacheEntry,

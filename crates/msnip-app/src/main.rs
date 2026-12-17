@@ -11,6 +11,8 @@ mod clipboard_linux;
 #[cfg(target_os = "linux")]
 mod layer_shell_linux;
 #[cfg(target_os = "linux")]
+mod pin_surface_linux;
+#[cfg(target_os = "linux")]
 mod surface_actions;
 #[cfg(target_os = "linux")]
 mod surface_draw;
@@ -29,6 +31,14 @@ fn register_linux_components(components: &platform::Components) {
     components.register(
         "msnip.surface",
         std::rc::Rc::new(|ctx| Box::new(surface_linux::LinuxCaptureSurface::new(ctx))),
+    );
+    components.register(
+        "msnip.pin",
+        std::rc::Rc::new(|ctx| Box::new(pin_surface_linux::LinuxPinSurface::new(ctx))),
+    );
+    components.register(
+        "msnip.thumb",
+        std::rc::Rc::new(|ctx| Box::new(pin_surface_linux::LinuxThumbSurface::new(ctx))),
     );
 }
 

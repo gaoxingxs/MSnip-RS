@@ -2,6 +2,8 @@
 //! and desktop environment abstraction for MSnip-RS.
 
 pub mod clipboard;
+pub mod config_store;
+pub mod history;
 pub mod save;
 
 use std::sync::Arc;
@@ -11,6 +13,8 @@ pub use clipboard::{
     ClipboardFileBox, ClipboardPayload, build_smart_image_payload, register_native_clipboard_hook,
     write_image_smart, write_text_clipboard,
 };
+pub use config_store::{ConfigStore, default_config_path, load_config_from, save_config_to};
+pub use history::{CaptureHistoryRing, ShelfStore, default_cache_dir};
 pub use save::{
     default_save_directory, ensure_linux_desktop_entry, local_timestamp_parts, quick_save_image,
 };

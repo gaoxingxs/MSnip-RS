@@ -93,3 +93,51 @@ fn smart_clipboard_payload_and_atomic_quick_save() {
     assert_ne!(p1, p2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn config_store_and_capture_history_ring_eviction() {
+    use msnip_core::{CaptureExportFormat, SurfaceStyle};
+    use msnip_platform::{CaptureHistoryRing, ConfigStore, ShelfStore};
+
+    let base = std::env::temp_dir().join(format!("msnip-m2-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+
+    // 1) ConfigStore atomic persistence
+    let cfg_path = base.join("config.json");
+    let store = ConfigStore::open(cfg_path.clone());
+    store.update(|c| {
+        c.surface_style = SurfaceStyle::LiquidGlass;
+        c.export_image_format = CaptureExportFormat::Webp;
+        c.capture_history_limit = 3;
+    });
+    let reloaded = ConfigStore::open(cfg_path).snapshot();
+    assert_eq!(reloaded.surface_style, SurfaceStyle::LiquidGlass);
+    assert_eq!(reloaded.export_image_format, CaptureExportFormat::Webp);
+    assert_eq!(reloaded.capture_history_limit, 3);
+
+    // 2) CaptureHistoryRing bounded eviction + disk persistence
+    let hist_dir = base.join("history");
+    let ring = CaptureHistoryRing::open(hist_dir.clone(), 2);
+    let fake_png = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    let e1 = ring.record_png(fake_png.clone(), Some(fake_png.clone()), 100, 80, 2.0, false).unwrap();
+    let e2 = ring.record_png(fake_png.clone(), Some(fake_png.clone()), 200, 160, 2.0, false).unwrap();
+    let e3 = ring.record_png(fake_png.clone(), Some(fake_png.clone()), 300, 240, 2.0, false).unwrap();
+    assert_eq!(ring.entries().len(), 2);
+    assert_eq!(ring.entries()[0].id, e3.id);
+    assert_eq!(ring.entries()[1].id, e2.id);
+    assert!(!hist_dir.join(&e1.file_name).exists());
+    assert!(ring.read_entry_png(&e3).is_some());
+
+    // Reload from disk preserves ring entries
+    let ring2 = CaptureHistoryRing::open(hist_dir, 2);
+    assert_eq!(ring2.entries().len(), 2);
+
+    // 3) ShelfStore text notes
+    let shelf = ShelfStore::open(base.join("shelf.json"));
+    let item = shelf.add_text("Hello Shelf".into()).unwrap();
+    assert_eq!(shelf.items().len(), 1);
+    shelf.remove(&item.id);
+    assert!(shelf.items().is_empty());
+
+    let _ = std::fs::remove_dir_all(&base);
+}

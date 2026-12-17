@@ -6,8 +6,7 @@ license = "PolyForm-Noncommercial-1.0.0"
 description = "Pure cross-platform core algorithms, geometry, auto-snap, annotations, scroll stitching, and theme tokens for MSnip-RS"
 
 [dependencies]
-serde = { version = "1", features = ["derive"], optional = true }
+serde = { version = "1", features = ["derive"] }
 
 [features]
 default = []
-serde = ["dep:serde"]

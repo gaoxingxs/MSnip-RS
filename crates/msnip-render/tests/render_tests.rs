@@ -164,3 +164,23 @@ fn backdrop_beautifier_aspect_ratio_and_lossless_transforms() {
     let flipped = baked.flip_horizontal().flip_horizontal();
     assert_eq!(flipped, baked);
 }
+
+#[test]
+fn color_and_text_pin_cards_and_thumbnail_roundtrip() {
+    let color_card = render_color_pin_card(Rgba::new(79, 144, 255, 255), 2.0).unwrap();
+    assert_eq!(color_card.width, 448);
+    assert_eq!(color_card.height, 184);
+
+    assert!(looks_like_code("fn main() { println!(\"hi\"); }"));
+    assert!(!looks_like_code("明天下午三点开会，记得带上设计稿。"));
+
+    let note_card = render_text_pin_card("fn hello() -> i32 {\n    42\n}", 2.0).unwrap();
+    assert!(note_card.width >= 480 && note_card.height >= 120);
+
+    let thumb = make_thumbnail(&note_card, 212, 124);
+    assert!(thumb.width <= 212 && thumb.height <= 124);
+    let png = encode_png_bytes(&thumb).unwrap();
+    let decoded = decode_png_rgba_bytes(&png).unwrap();
+    assert_eq!(decoded.width, thumb.width);
+    assert_eq!(decoded.height, thumb.height);
+}

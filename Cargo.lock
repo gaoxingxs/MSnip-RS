@@ -1917,6 +1917,7 @@ dependencies = [
  "libc",
  "msnip-core",
  "png 0.17.16",
+ "serde_json",
 ]
 
 [[package]]

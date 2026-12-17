@@ -2,6 +2,7 @@
 //! quick watermarks, lossless pixel transforms, and multi-format export encoding.
 
 pub mod annotations;
+pub mod cards;
 pub mod effects;
 pub mod export;
 pub mod text;
@@ -15,6 +16,10 @@ use msnip_core::{
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 
 pub use annotations::{draw_annotations, draw_single};
+pub use cards::{
+    decode_png_rgba_bytes, looks_like_code, make_thumbnail, render_color_pin_card,
+    render_text_pin_card,
+};
 pub use effects::{apply_backdrop, apply_corner_radius, draw_watermark};
 pub use export::{encode_png_bytes, encode_with_fallback};
 pub use text::{measure_text, purge_text_caches};

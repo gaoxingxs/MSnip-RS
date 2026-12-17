@@ -8,7 +8,7 @@ use crate::geometry::{PixelSampler, Point, Rect, Size};
 use crate::theme::Rgba;
 
 /// Gradient backdrop theme presets (exact parity with `BackdropStyle`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum BackdropStyle {
     #[default]
     None,
@@ -93,7 +93,7 @@ impl BackdropStyle {
 }
 
 /// Output aspect ratio for beautified backdrop cards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum BackdropAspectRatio {
     #[default]
     Auto,
@@ -114,7 +114,7 @@ impl BackdropAspectRatio {
 }
 
 /// Watermark presentation style.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum WatermarkStyle {
     #[default]
     None,
@@ -123,7 +123,8 @@ pub enum WatermarkStyle {
 }
 
 /// Persistent quick watermark config with logarithmic 1..=100 size scale mapping.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct CaptureWatermarkConfig {
     pub preferred_style: WatermarkStyle,
     pub text: String,
@@ -241,7 +242,7 @@ impl CaptureWatermarkConfig {
 }
 
 /// Cross-platform image export formats.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum CaptureExportFormat {
     #[default]
     Png,
