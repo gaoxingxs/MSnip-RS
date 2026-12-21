@@ -20,6 +20,7 @@ mod surface_actions;
 mod surface_draw;
 #[cfg(target_os = "linux")]
 mod surface_linux;
+mod vision_hooks;
 
 #[cfg(target_os = "linux")]
 use nsh_platform_linux as platform;
@@ -54,6 +55,7 @@ fn main() -> impl std::process::Termination {
     }
 
     env_logger::init();
+    vision_hooks::register_vision_hooks();
 
     #[cfg(target_os = "linux")]
     {

@@ -87,6 +87,15 @@ impl AnnotationDocument {
         self.objects.push(Arc::new(annotation));
     }
 
+    /// Appends an annotation without pushing an individual undo snapshot
+    /// (intended for batched `begin_transaction` / `commit_transaction` edits).
+    pub fn append_without_history(&mut self, annotation: Annotation) {
+        if annotation.is_trivial() {
+            return;
+        }
+        self.objects.push(Arc::new(annotation));
+    }
+
     /// Mutates object at `index` in-place via `Arc::make_mut` without pushing history.
     pub fn update_without_history(&mut self, index: usize, f: impl FnOnce(&mut Annotation)) {
         if let Some(slot) = self.objects.get_mut(index) {

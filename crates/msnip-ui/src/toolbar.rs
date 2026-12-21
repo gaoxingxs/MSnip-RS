@@ -4,7 +4,7 @@
 //!   backdrop), quick-save, cancel, and primary Cobalt Copy CTA.
 //! - Secondary style subbar (32pt): sub-variant switcher, stroke/strength presets
 //!   + fine `-`/`+`, 6 MSnip preset colors + custom color + Eyedropper (`I`),
-//!   and inline text composer for `ToolKind::Text`.
+//!     and inline text composer for `ToolKind::Text`.
 
 use msnip_core::{
     ANNOTATION_PRESET_COLORS, AnnotationStyle, AppConfig, BackdropStyle, Rgba as CoreRgba,
@@ -1049,17 +1049,19 @@ mod tests {
 
     #[test]
     fn toolbar_flips_above_near_bottom_and_docks_inside_fullscreen() {
-        let mut s = ToolbarUiState::default();
-        s.selection_active = true;
-        s.frame_w = 2560.0;
-        s.frame_h = 1440.0;
-        s.viewport_w = 1280.0;
-        s.viewport_h = 720.0;
-        // Selection near bottom of 2560x1440 frame -> logical y=600..700
-        s.sel_x = 800;
-        s.sel_y = 1200;
-        s.sel_w = 1200;
-        s.sel_h = 200;
+        let mut s = ToolbarUiState {
+            selection_active: true,
+            frame_w: 2560.0,
+            frame_h: 1440.0,
+            viewport_w: 1280.0,
+            viewport_h: 720.0,
+            // Selection near bottom of 2560x1440 frame -> logical y=600..700
+            sel_x: 800,
+            sel_y: 1200,
+            sel_w: 1200,
+            sel_h: 200,
+            ..ToolbarUiState::default()
+        };
         let p = compute_toolbar_placement(&s);
         assert!(p.visible);
         assert!(p.subbar_above);

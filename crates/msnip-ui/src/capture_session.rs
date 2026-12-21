@@ -732,7 +732,7 @@ impl CaptureSessionStore {
             let h = baked.height as u32;
             let is_long = h > w.saturating_mul(3) || w > h.saturating_mul(3);
             Ok(CaptureCropPayload {
-                rgba: Arc::from(baked.data),
+                rgba: Arc::from(baked.rgba),
                 width: w,
                 height: h,
                 scale_factor: baked.scale_factor,

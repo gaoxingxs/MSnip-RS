@@ -874,8 +874,10 @@ mod tests {
         assert!(toast.shows_elapsed());
         assert_eq!(toast.status_label(ResolvedLanguage::ZhHans), "正在识字… 2s");
 
-        let mut cfg = AppConfig::default();
-        cfg.ocr_default_presentation = OCRDefaultPresentation::Auto;
+        let cfg = AppConfig {
+            ocr_default_presentation: OCRDefaultPresentation::Auto,
+            ..AppConfig::default()
+        };
         let dec = decide_ocr_presentation(
             &cfg,
             Size::new(300.0, 100.0),
@@ -886,8 +888,10 @@ mod tests {
         assert!(!dec.opens_dual_pane && dec.reviews_long_result);
 
         let long_text = (1..=16).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
-        let mut st = OcrPanelState::default();
-        st.edited_text = long_text;
+        let st = OcrPanelState {
+            edited_text: long_text,
+            ..OcrPanelState::default()
+        };
         assert!(should_escalate_to_dual(dec, &st, &cfg.ocr_auto_open_policy));
 
         toast.switch_to_dual();
