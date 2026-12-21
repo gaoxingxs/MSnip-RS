@@ -12,10 +12,36 @@ use crate::export_models::{
     SaveFilenameTemplate,
 };
 use crate::i18n::InterfaceLanguage;
+use crate::ocr::{
+    LatexEngineKind, LatexWrapFormat, OCRAutoOpenPolicy, OCRDefaultPresentation, OCREngineKind,
+};
 use crate::pin_and_shelf::{
     CaptureHistoryLimitPolicy, QuickAccessDisplayMode, ToastDurationPolicy, TopShelfTriggerMode,
 };
 use crate::theme::{AppearanceMode, SurfaceStyle};
+
+/// User preference for one-click sensitive-field redaction visual style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum RedactionStylePreference {
+    #[default]
+    Mosaic,
+    Blur,
+    Solid,
+    AutoFill,
+}
+
+impl RedactionStylePreference {
+    pub const ALL: [Self; 4] = [Self::Mosaic, Self::Blur, Self::Solid, Self::AutoFill];
+
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Mosaic => "马赛克",
+            Self::Blur => "毛玻璃",
+            Self::Solid => "纯色遮挡",
+            Self::AutoFill => "智能补底",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -50,6 +76,13 @@ pub struct AppConfig {
     pub quick_access_mode: QuickAccessDisplayMode,
     pub toast_duration_seconds: f64,
     pub capture_history_limit: usize,
+
+    pub ocr_engine_kind: OCREngineKind,
+    pub ocr_default_presentation: OCRDefaultPresentation,
+    pub ocr_auto_open_policy: OCRAutoOpenPolicy,
+    pub latex_engine_kind: LatexEngineKind,
+    pub latex_wrap_format: LatexWrapFormat,
+    pub redaction_style: RedactionStylePreference,
 }
 
 impl Default for AppConfig {
@@ -85,6 +118,13 @@ impl Default for AppConfig {
             quick_access_mode: QuickAccessDisplayMode::SaveAndCapture,
             toast_duration_seconds: ToastDurationPolicy::DEFAULT_SECONDS,
             capture_history_limit: CaptureHistoryLimitPolicy::DEFAULT_LIMIT,
+
+            ocr_engine_kind: OCREngineKind::AppleVision,
+            ocr_default_presentation: OCRDefaultPresentation::Auto,
+            ocr_auto_open_policy: OCRAutoOpenPolicy::DEFAULT,
+            latex_engine_kind: LatexEngineKind::AutoVisionLlm,
+            latex_wrap_format: LatexWrapFormat::BlockDollar,
+            redaction_style: RedactionStylePreference::Mosaic,
         }
     }
 }
@@ -105,6 +145,7 @@ impl AppConfig {
         if self.filename_template.trim().is_empty() {
             self.filename_template = SaveFilenameTemplate::DEFAULT_TEMPLATE.to_owned();
         }
+        self.ocr_auto_open_policy = self.ocr_auto_open_policy.sanitized();
         self
     }
 }

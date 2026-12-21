@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use msnip_core::{AppearanceMode, Rgba as CoreRgba, TopShelfTriggerMode};
+use msnip_core::{AppConfig, AppearanceMode, Rgba as CoreRgba, TopShelfTriggerMode};
 use msnip_platform::{ConfigStore, DesktopEnvironmentInfo};
 use nsh_core::desktop::{
     QuitMode, TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrameStyle,
@@ -61,6 +61,10 @@ fn sleep_ms(ms: u64) -> impl Future<Output = ()> {
 const MSNIP_TRAY_ICON_URI: &str = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIzMiIgaGVpZ2h0PSIzMiIgdmlld0JveD0iMCAwIDMyIDMyIiBmaWxsPSJub25lIj48cGF0aCBkPSJNNSAxMlY4YTMgMyAwIDAgMSAzLTNoNE0yMCA1aDRhMyAzIDAgMCAxIDMgM3Y0TTI3IDIwdjRhMyAzIDAgMCAxLTMgM2gtNE0xMiAyN0g4YTMgMyAwIDAgMS0zLTN2LTQiIHN0cm9rZT0iIzAwMCIgc3Ryb2tlLXdpZHRoPSIyLjgiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjxyZWN0IHg9IjExIiB5PSIxMSIgd2lkdGg9IjEwIiBoZWlnaHQ9IjEwIiByeD0iMi4yIiBzdHJva2U9IiMwMDAiIHN0cm9rZS13aWR0aD0iMi4yIi8+PGNpcmNsZSBjeD0iMTYiIGN5PSIxNiIgcj0iMi4yIiBmaWxsPSIjMDAwIi8+PC9zdmc+";
 
 use crate::capture_session::{CaptureSessionStore, ToolbarUiState};
+use crate::latex_panel::{LatexPanelState, latex_panel_window};
+use crate::ocr_panel::{
+    OcrPanelState, SilentOcrToastState, ocr_dual_pane_window, silent_ocr_toast_window,
+};
 use crate::pin_pool::{PIN_POOL_SLOTS, PinPoolStore, pin_window_slot};
 use crate::settings::{SettingsTab, settings_center_view};
 use crate::shelf::top_shelf_window;
@@ -85,9 +89,16 @@ pub fn App() -> impl IntoElement {
     let history_rev = signal(1u64);
     let ui_state = signal(CaptureSessionStore::global().ui_snapshot());
     let toast_msg = signal(Option::<String>::None);
+    let ocr_state = signal(OcrPanelState::default());
+    let silent_ocr_toast = signal(SilentOcrToastState::default());
+    let latex_state = signal(LatexPanelState::default());
     let shortcut_status = signal(String::from("正在注册 Alt+A…"));
     let env_info = DesktopEnvironmentInfo::detect();
     let caps = runtime_capabilities();
+    let lang = move || {
+        let sys = std::env::var("LANG").ok();
+        cfg.get().language.resolve(sys.as_deref())
+    };
 
     let trigger_capture_instant = move |use_live: bool| {
         let frame = if use_live {
@@ -127,6 +138,23 @@ pub fn App() -> impl IntoElement {
                 sleep_ms(ms).await;
                 if toast_seq.get() == seq {
                     toast_msg.set(None);
+                }
+            });
+        }
+    });
+
+    // Tick Silent-Copy OCR progress toast every 500ms so elapsed seconds appear after 2s.
+    let silent_seq = stored(0u64);
+    effect(move || {
+        if silent_ocr_toast.get().active {
+            let seq = silent_seq.get().wrapping_add(1);
+            silent_seq.replace(seq);
+            spawn(async move {
+                while silent_seq.get() == seq && silent_ocr_toast.get().active {
+                    sleep_ms(500).await;
+                    if silent_seq.get() == seq && silent_ocr_toast.get().active {
+                        silent_ocr_toast.update(|s| s.tick(0.5));
+                    }
                 }
             });
         }
@@ -237,12 +265,16 @@ pub fn App() -> impl IntoElement {
         .content(move || {
             capture_overlay_view(
                 theme,
+                cfg,
                 ui_state,
                 overlay_open,
                 pin_rev,
                 pins_hidden,
                 history_rev,
                 toast_msg,
+                ocr_state,
+                silent_ocr_toast,
+                latex_state,
             )
         });
 
@@ -260,12 +292,27 @@ pub fn App() -> impl IntoElement {
     // 4) Non-focusing Floating Toast HUD (gives instant feedback even when Settings is closed)
     let toast_win = floating_toast_window(theme, toast_msg);
 
+    // 4.5) M4 OCR Dual-Pane, Silent-Copy Progress Toast, and LaTeX Formula Panel
+    let ocr_win = ocr_dual_pane_window(theme, lang, ocr_state, toast_msg, move |matches| {
+        let style_pref = cfg.get().redaction_style;
+        let next = CaptureSessionStore::global().apply_sensitive_redactions(&matches, style_pref);
+        ui_state.set(next);
+        toast_msg.set(Some(format!("已应用 {} 处敏感打码", matches.len())));
+    });
+    let silent_ocr_win = silent_ocr_toast_window(theme, lang, silent_ocr_toast, move || {
+        ocr_state.update(|s| s.open = true);
+    });
+    let latex_win = latex_panel_window(theme, lang, latex_state, cfg, toast_msg);
+
     // 5) 8 On-Demand Floating Desktop Pin Window Slots
     let mut root = view()
         .child(main_win)
         .child(overlay_win)
         .child(shelf_win)
-        .child(toast_win);
+        .child(toast_win)
+        .child(ocr_win)
+        .child(silent_ocr_win)
+        .child(latex_win);
     for slot in 0..PIN_POOL_SLOTS {
         root = root.child(pin_window_slot(slot, theme, pin_rev, pins_hidden, toast_msg));
     }
@@ -320,14 +367,19 @@ fn floating_toast_window(theme: ThemeSignals, toast_msg: Signal<Option<String>>)
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_overlay_view(
     theme: ThemeSignals,
+    cfg: Signal<AppConfig>,
     ui_state: Signal<ToolbarUiState>,
     overlay_open: Signal<bool>,
     pin_rev: Signal<u64>,
     pins_hidden: Signal<bool>,
     history_rev: Signal<u64>,
     toast_msg: Signal<Option<String>>,
+    ocr_state: Signal<OcrPanelState>,
+    silent_ocr_toast: Signal<SilentOcrToastState>,
+    latex_state: Signal<LatexPanelState>,
 ) -> impl IntoElement {
     view()
         .flex_1()
@@ -365,11 +417,15 @@ fn capture_overlay_view(
         )
         .child(floating_dual_toolbar(
             theme,
+            cfg,
             ui_state,
             overlay_open,
             pin_rev,
             pins_hidden,
             history_rev,
             toast_msg,
+            ocr_state,
+            silent_ocr_toast,
+            latex_state,
         ))
 }

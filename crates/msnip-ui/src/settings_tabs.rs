@@ -1,6 +1,10 @@
 //! Secondary tabs (`快捷键`, `AI 与翻译`, `关于`) and reusable Geek controls
 //! for the 4-Tab Settings Center.
 
+use msnip_core::config::RedactionStylePreference;
+use msnip_core::ocr::{
+    LatexEngineKind, LatexWrapFormat, OCRAutoOpenPolicy, OCRDefaultPresentation, OCREngineKind,
+};
 use msnip_core::{
     AppConfig, AppearanceMode, CanvasAction, CaptureExportFormat, InterfaceLanguage, MSnipL10n,
     ResolvedLanguage, Rgba as CoreRgba, TopShelfTriggerMode,
@@ -71,22 +75,209 @@ pub fn shortcuts_tab(
 
 pub fn ai_tab(
     theme: ThemeSignals,
+    cfg: Signal<AppConfig>,
     lang: impl Fn() -> ResolvedLanguage + Copy + 'static,
 ) -> impl IntoElement {
-    geek_card(theme, 11.5)
-        .p_4()
-        .gap_3()
+    let mut ocr_engine_row = view().flex_row().flex_wrap().gap_1();
+    for engine in OCREngineKind::ALL {
+        ocr_engine_row = ocr_engine_row.child(seg_btn(
+            theme,
+            move || engine.short_name(lang()),
+            move || cfg.get().ocr_engine_kind == engine,
+            move || {
+                cfg.set(ConfigStore::global().update(|c| c.ocr_engine_kind = engine));
+            },
+        ));
+    }
+
+    let mut ocr_pres_row = view().flex_row().gap_1();
+    for pres in OCRDefaultPresentation::ALL {
+        ocr_pres_row = ocr_pres_row.child(seg_btn(
+            theme,
+            move || pres.title(lang()),
+            move || cfg.get().ocr_default_presentation == pres,
+            move || {
+                cfg.set(ConfigStore::global().update(|c| c.ocr_default_presentation = pres));
+            },
+        ));
+    }
+
+    let mut line_preset_row = view().flex_row().gap_1();
+    for preset in OCRAutoOpenPolicy::LINE_QUICK_PRESETS {
+        line_preset_row = line_preset_row.child(seg_btn(
+            theme,
+            move || {
+                if preset == 0 {
+                    MSnipL10n::tr(lang(), "不限")
+                } else {
+                    format!("{preset}")
+                }
+            },
+            move || cfg.get().ocr_auto_open_policy.max_silent_lines == preset,
+            move || {
+                cfg.set(
+                    ConfigStore::global()
+                        .update(|c| c.ocr_auto_open_policy.max_silent_lines = preset),
+                );
+            },
+        ));
+    }
+
+    let mut latex_engine_row = view().flex_row().flex_wrap().gap_1();
+    for engine in LatexEngineKind::ALL {
+        latex_engine_row = latex_engine_row.child(seg_btn(
+            theme,
+            move || engine.short_name(lang()),
+            move || cfg.get().latex_engine_kind == engine,
+            move || {
+                cfg.set(ConfigStore::global().update(|c| c.latex_engine_kind = engine));
+            },
+        ));
+    }
+
+    let mut latex_wrap_row = view().flex_row().gap_1();
+    for wrap in LatexWrapFormat::ALL {
+        latex_wrap_row = latex_wrap_row.child(seg_btn(
+            theme,
+            move || wrap.short_title(lang()),
+            move || cfg.get().latex_wrap_format == wrap,
+            move || {
+                cfg.set(ConfigStore::global().update(|c| c.latex_wrap_format = wrap));
+            },
+        ));
+    }
+
+    let mut redact_style_row = view().flex_row().gap_1();
+    for style in RedactionStylePreference::ALL {
+        redact_style_row = redact_style_row.child(seg_btn(
+            theme,
+            move || MSnipL10n::tr(lang(), style.label_key()),
+            move || cfg.get().redaction_style == style,
+            move || {
+                cfg.set(ConfigStore::global().update(|c| c.redaction_style = style));
+            },
+        ));
+    }
+
+    view()
         .flex_col()
-        .child(section_title(theme, move || MSnipL10n::tr(lang(), "AI 与翻译")))
+        .gap_3()
+        // Card 1: OCR Recognition & Presentation Policy
         .child(
-            text(move || {
-                MSnipL10n::tr(
-                    lang(),
-                    "轻量零内置大模型架构 · M4/M5 接入离线 OCR 与多引擎翻译",
+            geek_card(theme, 11.5)
+                .p_4()
+                .gap_3()
+                .flex_col()
+                .child(section_title(theme, move || {
+                    MSnipL10n::tr(lang(), "文字识别 (OCR)")
+                }))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(row_label(theme, move || MSnipL10n::tr(lang(), "识别引擎")))
+                        .child(ocr_engine_row),
                 )
-            })
-            .text_size(px(12.5))
-            .text_color(move || to_hsla(theme.geek().ink_secondary)),
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(row_label(theme, move || MSnipL10n::tr(lang(), "呈现方式")))
+                        .child(ocr_pres_row),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(row_label(theme, move || MSnipL10n::tr(lang(), "静默行数上限")))
+                        .child(line_preset_row),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(row_label(theme, move || MSnipL10n::tr(lang(), "双栏面板")))
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap_2()
+                                .child(seg_btn(
+                                    theme,
+                                    move || MSnipL10n::tr(lang(), "识别出表格"),
+                                    move || cfg.get().ocr_auto_open_policy.open_on_table,
+                                    move || {
+                                        cfg.set(ConfigStore::global().update(|c| {
+                                            c.ocr_auto_open_policy.open_on_table =
+                                                !c.ocr_auto_open_policy.open_on_table;
+                                        }));
+                                    },
+                                ))
+                                .child(seg_btn(
+                                    theme,
+                                    move || MSnipL10n::tr(lang(), "大区域/长图"),
+                                    move || cfg.get().ocr_auto_open_policy.open_on_large_region,
+                                    move || {
+                                        cfg.set(ConfigStore::global().update(|c| {
+                                            c.ocr_auto_open_policy.open_on_large_region =
+                                                !c.ocr_auto_open_policy.open_on_large_region;
+                                        }));
+                                    },
+                                )),
+                        ),
+                ),
+        )
+        // Card 2: LaTeX Formula Recognition
+        .child(
+            geek_card(theme, 11.5)
+                .p_4()
+                .gap_3()
+                .flex_col()
+                .child(section_title(theme, move || {
+                    MSnipL10n::tr(lang(), "公式识别 (LaTeX)")
+                }))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(row_label(theme, move || MSnipL10n::tr(lang(), "识别引擎")))
+                        .child(latex_engine_row),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(row_label(theme, move || MSnipL10n::tr(lang(), "包裹格式")))
+                        .child(latex_wrap_row),
+                ),
+        )
+        // Card 3: One-Click Sensitive Redaction
+        .child(
+            geek_card(theme, 11.5)
+                .p_4()
+                .gap_3()
+                .flex_col()
+                .child(section_title(theme, move || MSnipL10n::tr(lang(), "一键打码")))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(row_label(theme, move || MSnipL10n::tr(lang(), "打码样式")))
+                        .child(redact_style_row),
+                ),
         )
 }
 

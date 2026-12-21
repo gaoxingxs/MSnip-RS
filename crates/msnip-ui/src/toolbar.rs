@@ -7,13 +7,17 @@
 //!   and inline text composer for `ToolKind::Text`.
 
 use msnip_core::{
-    ANNOTATION_PRESET_COLORS, AnnotationStyle, BackdropStyle, Rgba as CoreRgba, ToolKind,
-    WatermarkStyle,
+    ANNOTATION_PRESET_COLORS, AnnotationStyle, AppConfig, BackdropStyle, Rgba as CoreRgba,
+    ToolKind, WatermarkStyle,
 };
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 
 use crate::capture_session::{CaptureSessionStore, ToolbarUiState};
+use crate::latex_panel::LatexPanelState;
+use crate::ocr_panel::{
+    OcrPanelState, SilentOcrToastState, decide_ocr_presentation, should_escalate_to_dual,
+};
 use crate::theme_bridge::{ThemeSignals, geek_card, to_hsla};
 
 /// Computed logical placement of the floating dual toolbar anchored to the selection rect.
@@ -55,7 +59,7 @@ pub fn compute_toolbar_placement(state: &ToolbarUiState) -> ToolbarPlacement {
     let sel_b = (state.sel_y + state.sel_h) as f64 * sy;
 
     let has_undo = state.can_undo || state.can_redo;
-    let main_w: f64 = if has_undo { 690.0 } else { 624.0 };
+    let main_w: f64 = if has_undo { 866.0 } else { 800.0 };
     let main_h: f64 = 36.0;
     let has_sub = state.active_tool.is_some();
     let sub_h: f64 = if has_sub { 34.0 + 6.0 } else { 0.0 };
@@ -99,7 +103,7 @@ pub fn toolbar_hit_rects(state: &ToolbarUiState) -> (Option<msnip_core::Rect>, O
         return (None, None);
     }
     let has_undo = state.can_undo || state.can_redo;
-    let main_w: f64 = if has_undo { 690.0 } else { 624.0 };
+    let main_w: f64 = if has_undo { 866.0 } else { 800.0 };
     let main_h: f64 = 36.0;
     let has_sub = state.active_tool.is_some();
     let sub_h: f64 = 34.0;
@@ -126,14 +130,19 @@ pub fn toolbar_hit_rects(state: &ToolbarUiState) -> (Option<msnip_core::Rect>, O
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn floating_dual_toolbar(
     theme: ThemeSignals,
+    cfg: Signal<AppConfig>,
     ui_state: Signal<ToolbarUiState>,
     overlay_open: Signal<bool>,
     pin_rev: Signal<u64>,
     pins_hidden: Signal<bool>,
     history_rev: Signal<u64>,
     toast_msg: Signal<Option<String>>,
+    ocr_state: Signal<OcrPanelState>,
+    silent_ocr_toast: Signal<SilentOcrToastState>,
+    latex_state: Signal<LatexPanelState>,
 ) -> impl IntoElement {
     let sync = move |next: ToolbarUiState| ui_state.set(next);
 
@@ -373,6 +382,176 @@ pub fn floating_dual_toolbar(
                     },
                     move || ui_state.get().backdrop_style != BackdropStyle::None,
                     move || sync(CaptureSessionStore::global().cycle_backdrop()),
+                ))
+                .child(bar_divider(theme))
+                // 2.5) M3/M4 Intelligence Actions: OCR, LaTeX, One-Click Redact, Multi-Code, Longshot
+                .child(tool_btn(
+                    theme,
+                    move || "识字",
+                    move || false,
+                    move || {
+                        let current_cfg = cfg.get();
+                        let crop = match CaptureSessionStore::global().crop_selection_rgba() {
+                            Ok(c) => c,
+                            Err(err) => {
+                                toast_msg.set(Some(err));
+                                return;
+                            }
+                        };
+                        let decision = decide_ocr_presentation(
+                            &current_cfg,
+                            crop.image_size_pt(),
+                            crop.screen_size_pt,
+                            crop.is_long_image,
+                            false,
+                        );
+                        let (w, h) = (crop.width, crop.height);
+                        overlay_open.set(false);
+                        if !decision.opens_dual_pane {
+                            silent_ocr_toast.update(|s| s.begin());
+                        }
+                        match CaptureSessionStore::global().invoke_ocr_hook(crop) {
+                            Ok(res) => {
+                                let switched = silent_ocr_toast.get().switched_to_dual;
+                                silent_ocr_toast.update(|s| s.finish());
+                                let mut panel = OcrPanelState::from_result(
+                                    w,
+                                    h,
+                                    res.engine_label,
+                                    res.observations,
+                                    res.barcodes,
+                                    res.sensitive_matches,
+                                );
+                                let clip_text = panel.primary_clipboard_text();
+                                if !decision.opens_dual_pane && !switched {
+                                    let escalate = should_escalate_to_dual(
+                                        decision,
+                                        &panel,
+                                        &current_cfg.ocr_auto_open_policy,
+                                    );
+                                    if !clip_text.is_empty() {
+                                        let _ = msnip_platform::write_text_clipboard(&clip_text);
+                                    }
+                                    if escalate {
+                                        ocr_state.set(panel);
+                                    } else {
+                                        panel.open = false;
+                                        ocr_state.set(panel);
+                                        toast_msg.set(Some(if clip_text.is_empty() {
+                                            "未识别到文字".into()
+                                        } else {
+                                            "已识别并复制文字".into()
+                                        }));
+                                    }
+                                } else {
+                                    ocr_state.set(panel);
+                                }
+                            }
+                            Err(err) => {
+                                silent_ocr_toast.update(|s| s.finish());
+                                toast_msg.set(Some(format!("识字失败: {err}")));
+                            }
+                        }
+                    },
+                ))
+                .child(tool_btn(
+                    theme,
+                    move || "公式",
+                    move || false,
+                    move || {
+                        let current_cfg = cfg.get();
+                        let crop = match CaptureSessionStore::global().crop_selection_rgba() {
+                            Ok(c) => c,
+                            Err(err) => {
+                                toast_msg.set(Some(err));
+                                return;
+                            }
+                        };
+                        let (w, h) = (crop.width, crop.height);
+                        overlay_open.set(false);
+                        match CaptureSessionStore::global().invoke_latex_hook(crop) {
+                            Ok(res) => {
+                                latex_state.set(LatexPanelState::from_result(
+                                    &res.latex,
+                                    current_cfg.latex_engine_kind,
+                                    res.engine_label,
+                                    current_cfg.latex_wrap_format,
+                                    w,
+                                    h,
+                                ));
+                            }
+                            Err(err) => toast_msg.set(Some(format!("公式识别失败: {err}"))),
+                        }
+                    },
+                ))
+                .child(tool_btn(
+                    theme,
+                    move || "打码",
+                    move || false,
+                    move || {
+                        let style_pref = cfg.get().redaction_style;
+                        let crop = match CaptureSessionStore::global().crop_selection_rgba() {
+                            Ok(c) => c,
+                            Err(err) => {
+                                toast_msg.set(Some(err));
+                                return;
+                            }
+                        };
+                        match CaptureSessionStore::global().invoke_redact_hook(crop) {
+                            Ok(matches) if !matches.is_empty() => {
+                                let count = matches.len();
+                                let next = CaptureSessionStore::global()
+                                    .apply_sensitive_redactions(&matches, style_pref);
+                                sync(next);
+                                toast_msg.set(Some(format!("已打码 {count} 处敏感信息")));
+                            }
+                            Ok(_) => toast_msg.set(Some("未发现敏感字段".into())),
+                            Err(err) => toast_msg.set(Some(format!("打码失败: {err}"))),
+                        }
+                    },
+                ))
+                .child(tool_btn(
+                    theme,
+                    move || "扫码",
+                    move || false,
+                    move || {
+                        let crop = match CaptureSessionStore::global().crop_selection_rgba() {
+                            Ok(c) => c,
+                            Err(err) => {
+                                toast_msg.set(Some(err));
+                                return;
+                            }
+                        };
+                        let (w, h) = (crop.width, crop.height);
+                        match CaptureSessionStore::global().invoke_barcode_hook(crop) {
+                            Ok(items) if !items.is_empty() => {
+                                overlay_open.set(false);
+                                let panel = OcrPanelState::from_result(
+                                    w,
+                                    h,
+                                    "Barcode",
+                                    Vec::new(),
+                                    items,
+                                    Vec::new(),
+                                );
+                                ocr_state.set(panel);
+                            }
+                            Ok(_) => toast_msg.set(Some("未识别到二维码或条码".into())),
+                            Err(err) => toast_msg.set(Some(format!("扫码失败: {err}"))),
+                        }
+                    },
+                ))
+                .child(tool_btn(
+                    theme,
+                    move || "长图",
+                    move || false,
+                    move || match CaptureSessionStore::global().invoke_longshot_hook() {
+                        Ok(msg) => {
+                            overlay_open.set(false);
+                            toast_msg.set(Some(msg));
+                        }
+                        Err(err) => toast_msg.set(Some(format!("长截图失败: {err}"))),
+                    },
                 ))
                 .child(bar_divider(theme))
                 // 3) Terminal Output Group: Pin, Quick Save, Cancel, Primary Copy CTA
