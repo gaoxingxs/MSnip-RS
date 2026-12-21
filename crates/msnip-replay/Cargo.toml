@@ -1,0 +1,19 @@
+[package]
+name = "msnip-replay"
+version = "0.1.0"
+edition = "2024"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "MSnip M3 Longshot Replay Regression Harness, Oracle Auditor, and 126-Case Synthetic Corpus Runner"
+
+[lib]
+name = "msnip_replay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "msnip-replay"
+path = "src/main.rs"
+
+[dependencies]
+png = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
