@@ -5,8 +5,10 @@
 
 use std::ops::Range;
 
+use super::floating_overlays::ScrollFloatingOverlays;
 use super::frame_digest::{ScrollFrameDigest, ScrollRowSig, rgb_distance, sample_pixel};
 use super::image::ScrollPixelRect;
+use super::side_panels::ScrollSidePanels;
 
 /// Viewport-coordinate mask excluding sticky headers/footers, side panels, right-edge scrollers,
 /// and floating overlays from body displacement evidence.
@@ -14,10 +16,8 @@ use super::image::ScrollPixelRect;
 pub struct ScrollStaticMask {
     pub top: usize,
     pub bottom: usize,
-    /// Confirmed scrollable body column range excluding fixed side panels (`None` = full width).
-    pub panel_columns: Option<Range<usize>>,
-    /// Bitmask of horizontal bands overlapped by confirmed fixed side panels.
-    pub panel_ignored_bands: u16,
+    /// Confirmed fixed side-panel state.
+    pub panels: ScrollSidePanels,
     /// Detected floating overlay rectangles in viewport coordinates.
     pub overlays: Vec<ScrollPixelRect>,
 }
@@ -26,18 +26,17 @@ impl ScrollStaticMask {
     /// Horizontal bands ignored due to confirmed fixed side panels.
     #[inline]
     pub fn ignored_bands(&self) -> u16 {
-        self.panel_ignored_bands
+        self.panels.ignored_bands()
     }
 
     /// Update confirmed fixed side-panel columns and ignored band mask.
     pub fn set_panels(&mut self, columns: Option<Range<usize>>, ignored_bands: u16) {
-        self.panel_columns = columns;
-        self.panel_ignored_bands = ignored_bands;
+        self.panels.set_confirmed(columns, ignored_bands);
     }
 
     /// Body column range excluding confirmed side panels (still includes right-edge scroller zone).
     pub fn columns(&self, width: usize) -> Range<usize> {
-        self.panel_columns.clone().unwrap_or(0..width)
+        self.panels.columns().cloned().unwrap_or(0..width)
     }
 
     /// Strict body column range excluding both fixed side panels and the right-edge scroller zone.
@@ -390,8 +389,8 @@ impl ScrollStaticMask {
         masks
     }
 
-    /// Convenience wrapper for [`Self::context_bands_with_detectors`] with no external
-    /// side-panel or floating-overlay detectors.
+    /// Compute per-row usable band masks using [`ScrollSidePanels::detect`] and
+    /// [`ScrollFloatingOverlays::detect`], matching Swift `ScrollStaticMask.contextBands`.
     pub fn context_bands(
         previous: &ScrollFrameDigest,
         current: &ScrollFrameDigest,
@@ -403,8 +402,13 @@ impl ScrollStaticMask {
             current,
             dy,
             moving,
-            |_, _, _, _| None,
-            |_, _, _, _, _| Vec::new(),
+            |a, b, abs_dy, body| {
+                ScrollSidePanels::detect(a, b, abs_dy as i32, body.start, body.end)
+                    .and_then(|g| g.boundaries(b.width()))
+            },
+            |a, b, abs_dy, body, cols| {
+                ScrollFloatingOverlays::detect(a, b, abs_dy as i32, body, cols, false)
+            },
         )
     }
 }
