@@ -5,6 +5,7 @@ pub mod annotations;
 pub mod cards;
 pub mod effects;
 pub mod export;
+pub mod redaction;
 pub mod text;
 
 use std::sync::Arc;
@@ -22,6 +23,12 @@ pub use cards::{
 };
 pub use effects::{apply_backdrop, apply_corner_radius, draw_watermark};
 pub use export::{encode_png_bytes, encode_with_fallback};
+pub use redaction::{
+    NormalizedOrigin, RedactionMask, RedactionOptions, RedactionStyle, apply_redaction_annotations,
+    build_redaction_annotations, normalized_to_logical_rect, normalized_to_pixel_rect,
+    redact_image, redact_normalized_rects_in_place, redact_pixel_rects_in_place,
+    redact_rgba_in_place, resolve_mask_rect, sample_surrounding_fill_color,
+};
 pub use text::{measure_text, purge_text_caches};
 
 /// Owned straight-alpha RGBA8 image with display scale factor.

@@ -4,6 +4,7 @@
 pub mod clipboard;
 pub mod config_store;
 pub mod history;
+pub mod ocr_backends;
 pub mod save;
 
 use std::sync::{Arc, OnceLock};
@@ -26,6 +27,12 @@ pub use clipboard::{
 };
 pub use config_store::{ConfigStore, default_config_path, load_config_from, save_config_to};
 pub use history::{CaptureHistoryRing, ShelfStore, default_cache_dir};
+pub use ocr_backends::{
+    BackendError, BarcodeScanConfig, BarcodeScanOutput, BarcodeSymbology, DetectedBarcodeItem,
+    LatexBackend, LatexBackendConfig, LatexEngineMode, LatexResult, MultiBarcodeEngine,
+    OcrEngineOutput, OcrLineGroup, OcrWordObservation, OpenAiVisionConfig, TesseractConfig,
+    TesseractPipeEngine,
+};
 pub use save::{
     default_save_directory, ensure_linux_desktop_entry, local_timestamp_parts, quick_save_image,
 };
