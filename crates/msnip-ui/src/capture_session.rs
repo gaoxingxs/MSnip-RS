@@ -4,13 +4,113 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
+use msnip_core::config::RedactionStylePreference;
+use msnip_core::ocr::{
+    DetectedBarcode, OCRLineObservation, SensitiveBoxMatch,
+};
 use msnip_core::{
-    ANNOTATION_PRESET_COLORS, Annotation, AnnotationDocument, AnnotationStyle,
+    ANNOTATION_PRESET_COLORS, Annotation, AnnotationDocument, AnnotationPayload, AnnotationStyle,
     BackdropAspectRatio, BackdropStyle, CaptureExportFormat, CaptureWatermarkConfig,
-    ColorCopyFormat, PixelSampler, Point, Rect, Rgba, ToolKind, WatermarkStyle,
+    ColorCopyFormat, PixelSampler, Point, Rect, Rgba, Size, ToolKind, WatermarkStyle,
 };
 use msnip_platform::CapturedFrame;
 use msnip_render::{ExportRequest, bake_and_encode, bake_export_image};
+
+// ============================================================================
+// Decoupled Backend Hooks (wired by `msnip-app` without circular crate deps)
+// ============================================================================
+
+/// Cropped selection RGBA8 payload passed to OCR / LaTeX / Redaction / Barcode hooks.
+#[derive(Debug, Clone)]
+pub struct CaptureCropPayload {
+    pub rgba: Arc<[u8]>,
+    pub width: u32,
+    pub height: u32,
+    pub scale_factor: f64,
+    pub selection: Rect,
+    pub screen_size_pt: Size,
+    pub is_long_image: bool,
+}
+
+impl CaptureCropPayload {
+    pub fn image_size_pt(&self) -> Size {
+        let s = self.scale_factor.max(1.0);
+        Size::new(self.width as f64 / s, self.height as f64 / s)
+    }
+}
+
+/// Structured output returned by the registered OCR backend hook (`VisionWorkerHost`).
+#[derive(Debug, Clone, Default)]
+pub struct OcrHookResult {
+    pub observations: Vec<OCRLineObservation>,
+    pub barcodes: Vec<DetectedBarcode>,
+    pub sensitive_matches: Vec<SensitiveBoxMatch>,
+    pub engine_label: String,
+}
+
+/// Structured output returned by the registered LaTeX backend hook.
+#[derive(Debug, Clone, Default)]
+pub struct LatexHookResult {
+    pub latex: String,
+    pub engine_label: String,
+}
+
+type OcrHook = Box<dyn Fn(CaptureCropPayload) -> Result<OcrHookResult, String> + Send + Sync>;
+type LatexHook = Box<dyn Fn(CaptureCropPayload) -> Result<LatexHookResult, String> + Send + Sync>;
+type RedactHook =
+    Box<dyn Fn(CaptureCropPayload) -> Result<Vec<SensitiveBoxMatch>, String> + Send + Sync>;
+type BarcodeHook =
+    Box<dyn Fn(CaptureCropPayload) -> Result<Vec<DetectedBarcode>, String> + Send + Sync>;
+type LongshotHook = Box<dyn Fn(Rect) -> Result<String, String> + Send + Sync>;
+type OpenUrlHook = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+static OCR_HOOK: OnceLock<OcrHook> = OnceLock::new();
+static LATEX_HOOK: OnceLock<LatexHook> = OnceLock::new();
+static REDACT_HOOK: OnceLock<RedactHook> = OnceLock::new();
+static BARCODE_HOOK: OnceLock<BarcodeHook> = OnceLock::new();
+static LONGSHOT_HOOK: OnceLock<LongshotHook> = OnceLock::new();
+static OPEN_URL_HOOK: OnceLock<OpenUrlHook> = OnceLock::new();
+
+pub fn register_ocr_hook(
+    hook: impl Fn(CaptureCropPayload) -> Result<OcrHookResult, String> + Send + Sync + 'static,
+) {
+    let _ = OCR_HOOK.set(Box::new(hook));
+}
+
+pub fn register_latex_hook(
+    hook: impl Fn(CaptureCropPayload) -> Result<LatexHookResult, String> + Send + Sync + 'static,
+) {
+    let _ = LATEX_HOOK.set(Box::new(hook));
+}
+
+pub fn register_redact_hook(
+    hook: impl Fn(CaptureCropPayload) -> Result<Vec<SensitiveBoxMatch>, String> + Send + Sync + 'static,
+) {
+    let _ = REDACT_HOOK.set(Box::new(hook));
+}
+
+pub fn register_barcode_hook(
+    hook: impl Fn(CaptureCropPayload) -> Result<Vec<DetectedBarcode>, String> + Send + Sync + 'static,
+) {
+    let _ = BARCODE_HOOK.set(Box::new(hook));
+}
+
+pub fn register_longshot_hook(
+    hook: impl Fn(Rect) -> Result<String, String> + Send + Sync + 'static,
+) {
+    let _ = LONGSHOT_HOOK.set(Box::new(hook));
+}
+
+pub fn register_open_url_hook(hook: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static) {
+    let _ = OPEN_URL_HOOK.set(Box::new(hook));
+}
+
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    if let Some(hook) = OPEN_URL_HOOK.get() {
+        return hook(url);
+    }
+    msnip_platform::write_text_clipboard(url)
+}
 
 /// Compact reactive snapshot pushed into NSH signals for the dual-layer toolbar.
 #[derive(Debug, Clone, PartialEq)]
@@ -604,5 +704,186 @@ impl CaptureSessionStore {
         )?;
         msnip_render::purge_text_caches();
         Ok(format!("已保存 {}", path.display()))
+    }
+
+    /// Crops the active selection into tightly-packed RGBA8 bytes for OCR / LaTeX /
+    /// Redaction / Barcode recognition hooks.
+    pub fn crop_selection_rgba(&self) -> Result<CaptureCropPayload, String> {
+        self.read(|s| {
+            let sel = s.selection.unwrap_or_else(|| {
+                Rect::new(0.0, 0.0, s.frame.width as f64, s.frame.height as f64)
+            });
+            let scale = s.frame.scale_factor.max(1.0);
+            let req = ExportRequest {
+                sampler: &s.sampler,
+                selection: sel,
+                image_scale: scale,
+                annotations: s.doc.objects(),
+                corner_radius_pt: 0.0,
+                backdrop_style: BackdropStyle::None,
+                backdrop_aspect_ratio: BackdropAspectRatio::Auto,
+                watermark_style: WatermarkStyle::None,
+                watermark_text: "",
+                watermark_opacity: 0.0,
+                watermark_size_scale: 1.0,
+            };
+            let baked = bake_export_image(&req).ok_or_else(|| "选区裁切失败".to_owned())?;
+            let w = baked.width as u32;
+            let h = baked.height as u32;
+            let is_long = h > w.saturating_mul(3) || w > h.saturating_mul(3);
+            Ok(CaptureCropPayload {
+                rgba: Arc::from(baked.data),
+                width: w,
+                height: h,
+                scale_factor: baked.scale_factor,
+                selection: sel,
+                screen_size_pt: Size::new(s.viewport_w.max(1.0), s.viewport_h.max(1.0)),
+                is_long_image: is_long,
+            })
+        })
+    }
+
+    /// Maps normalized Vision bottom-left `SensitiveBoxMatch` rectangles onto
+    /// the current selection and commits undoable redaction annotations atomically.
+    pub fn apply_sensitive_redactions(
+        &self,
+        matches: &[SensitiveBoxMatch],
+        style_pref: RedactionStylePreference,
+    ) -> ToolbarUiState {
+        self.write(|s| {
+            if matches.is_empty() {
+                return s.ui_snapshot();
+            }
+            let sel = s.selection.unwrap_or_else(|| {
+                Rect::new(0.0, 0.0, s.frame.width as f64, s.frame.height as f64)
+            });
+            s.doc.begin_transaction();
+            let mut changed = false;
+            for m in matches {
+                if m.rect.width <= 0.001 || m.rect.height <= 0.001 {
+                    continue;
+                }
+                let nx = m.rect.min_x().clamp(0.0, 1.0);
+                let ny = m.rect.min_y().clamp(0.0, 1.0);
+                let nw = m.rect.width.clamp(0.0, 1.0 - nx);
+                let nh = m.rect.height.clamp(0.0, 1.0 - ny);
+                let canvas_rect = Rect::new(
+                    sel.min_x() + nx * sel.width,
+                    sel.min_y() + (1.0 - (ny + nh)) * sel.height,
+                    nw * sel.width,
+                    nh * sel.height,
+                );
+                let mut ann_style = s.style;
+                let payload = match style_pref {
+                    RedactionStylePreference::Mosaic => AnnotationPayload::Mosaic(canvas_rect),
+                    RedactionStylePreference::Blur => AnnotationPayload::GaussianBlur(canvas_rect),
+                    RedactionStylePreference::Solid | RedactionStylePreference::AutoFill => {
+                        ann_style.color = Rgba(0x181B22FF);
+                        ann_style.line_width = canvas_rect.height.max(6.0);
+                        AnnotationPayload::Rect(canvas_rect)
+                    }
+                };
+                s.doc.append_without_history(Annotation::new(payload, ann_style));
+                changed = true;
+            }
+            s.doc.commit_transaction(changed);
+            s.ui_snapshot()
+        })
+    }
+
+    pub fn invoke_ocr_hook(&self, crop: CaptureCropPayload) -> Result<OcrHookResult, String> {
+        if let Some(hook) = OCR_HOOK.get() {
+            return hook(crop);
+        }
+        Ok(OcrHookResult {
+            observations: Vec::new(),
+            barcodes: Vec::new(),
+            sensitive_matches: Vec::new(),
+            engine_label: "Offline".to_owned(),
+        })
+    }
+
+    pub fn invoke_latex_hook(&self, crop: CaptureCropPayload) -> Result<LatexHookResult, String> {
+        if let Some(hook) = LATEX_HOOK.get() {
+            return hook(crop);
+        }
+        Ok(LatexHookResult {
+            latex: String::new(),
+            engine_label: "Offline".to_owned(),
+        })
+    }
+
+    pub fn invoke_redact_hook(
+        &self,
+        crop: CaptureCropPayload,
+    ) -> Result<Vec<SensitiveBoxMatch>, String> {
+        if let Some(hook) = REDACT_HOOK.get() {
+            return hook(crop);
+        }
+        Ok(Vec::new())
+    }
+
+    pub fn invoke_barcode_hook(
+        &self,
+        crop: CaptureCropPayload,
+    ) -> Result<Vec<DetectedBarcode>, String> {
+        if let Some(hook) = BARCODE_HOOK.get() {
+            return hook(crop);
+        }
+        Ok(Vec::new())
+    }
+
+    pub fn invoke_longshot_hook(&self) -> Result<String, String> {
+        let sel = self.read(|s| {
+            s.selection.unwrap_or_else(|| {
+                Rect::new(0.0, 0.0, s.frame.width as f64, s.frame.height as f64)
+            })
+        });
+        if let Some(hook) = LONGSHOT_HOOK.get() {
+            return hook(sel);
+        }
+        Ok(format!(
+            "长截图就绪 ({}×{} px)",
+            sel.width.round() as i32,
+            sel.height.round() as i32
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use msnip_core::ocr::SensitiveMatchKind;
+
+    #[test]
+    fn apply_sensitive_redactions_is_single_undoable_transaction() {
+        let store = CaptureSessionStore {
+            inner: RwLock::new(CaptureSession::new()),
+            toolbar_hovered: AtomicBool::new(false),
+        };
+        store.write(|s| {
+            s.selection = Some(Rect::new(100.0, 100.0, 400.0, 200.0));
+        });
+        let matches = vec![
+            SensitiveBoxMatch::new(
+                SensitiveMatchKind::Email,
+                Rect::new(0.1, 0.5, 0.4, 0.1),
+                "a@b.com",
+            ),
+            SensitiveBoxMatch::new(
+                SensitiveMatchKind::Phone,
+                Rect::new(0.1, 0.2, 0.3, 0.1),
+                "13800138000",
+            ),
+        ];
+        let snap = store.apply_sensitive_redactions(&matches, RedactionStylePreference::Mosaic);
+        assert!(snap.can_undo);
+        assert!(snap.has_annotations);
+        assert_eq!(store.read(|s| s.doc.objects().len()), 2);
+
+        // Single undo reverts both redaction annotations at once
+        let undone = store.undo();
+        assert!(!undone.has_annotations);
+        assert_eq!(store.read(|s| s.doc.objects().len()), 0);
     }
 }

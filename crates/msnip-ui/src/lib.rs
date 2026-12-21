@@ -1,6 +1,8 @@
 //! Shared Pure-Rust NSH UI layer for MSnip-RS.
 
 pub mod capture_session;
+pub mod latex_panel;
+pub mod ocr_panel;
 pub mod pin_pool;
 pub mod settings;
 pub mod settings_tabs;
@@ -10,7 +12,16 @@ pub mod theme_bridge;
 pub mod toolbar;
 pub mod workbench;
 
-pub use capture_session::{CaptureSession, CaptureSessionStore, ToolbarUiState};
+pub use capture_session::{
+    CaptureCropPayload, CaptureSession, CaptureSessionStore, LatexHookResult, OcrHookResult,
+    ToolbarUiState, open_external_url, register_barcode_hook, register_latex_hook,
+    register_longshot_hook, register_ocr_hook, register_open_url_hook, register_redact_hook,
+};
+pub use latex_panel::{LatexPanelState, latex_panel_window};
+pub use ocr_panel::{
+    OcrPanelState, OcrViewTab, SilentOcrToastState, decide_ocr_presentation, ocr_dual_pane_window,
+    should_escalate_to_dual, silent_ocr_toast_window,
+};
 pub use pin_pool::{PIN_POOL_SLOTS, PinItem, PinPoolStore};
 pub use settings::SettingsTab;
 pub use theme_bridge::{
