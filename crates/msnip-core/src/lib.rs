@@ -15,6 +15,7 @@ pub mod document;
 pub mod export_models;
 pub mod geometry;
 pub mod i18n;
+pub mod ocr;
 pub mod pin_and_shelf;
 pub mod snap;
 pub mod theme;
