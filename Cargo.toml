@@ -6,6 +6,7 @@ members = [
     "crates/msnip-platform",
     "crates/msnip-ui",
     "crates/msnip-app",
+    "crates/msnip-replay",
 ]
 
 [workspace.package]
