@@ -17,6 +17,7 @@ pub mod geometry;
 pub mod i18n;
 pub mod ocr;
 pub mod pin_and_shelf;
+pub mod scroll;
 pub mod snap;
 pub mod theme;
 pub mod visual_detector;
