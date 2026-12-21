@@ -1,9 +1,9 @@
 //! WYSIWYG Cairo + `msnip_render` drawing pipeline for `LinuxCaptureSurface`.
 //!
 //! Renders the frozen desktop screenshot, dim mask (with rounded-corner cutout),
-//! all 12 annotation tools + live draft via `msnip_render::draw_annotations`
+//! cached WYSIWYG annotations + live draft via `msnip_render::draw_annotations`
 //! (100% pixel-identical to export), live watermark preview, secondary handles,
-//! 8 selection resize handles, 4-way HUD dimension pill, 4-way `PixelCaliper`,
+//! 8 selection resize handles, clean 4-way HUD dimension pill, 4-way `PixelCaliper`,
 //! and crisp 15×7 nearest-neighbor Magnifier Loupe.
 
 #![cfg(target_os = "linux")]
@@ -16,15 +16,41 @@ use msnip_ui::CaptureSession;
 use nsh_platform_linux::gtk4::cairo;
 use tiny_skia::Pixmap;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnnotationCacheKey {
+    session_rev: u64,
+    draft_seq: u64,
+    sel_x: i32,
+    sel_y: i32,
+    sel_w: u32,
+    sel_h: u32,
+    watermark: u8,
+    corner_radius_10x: i32,
+}
+
+#[derive(Default)]
+pub struct AnnotationLayerCache {
+    key: Option<AnnotationCacheKey>,
+    surface: Option<cairo::ImageSurface>,
+}
+
+impl AnnotationLayerCache {
+    pub fn clear(&mut self) {
+        self.key = None;
+        self.surface = None;
+    }
+}
+
 pub struct DrawContext<'a> {
     pub session: &'a CaptureSession,
     pub cached_surface: Option<&'a cairo::ImageSurface>,
     pub mouse_pos: Option<Point>,
     pub spring_rect: Option<Rect>,
-    pub fps_ema: f64,
+    pub draft_seq: u64,
+    pub ann_cache: &'a mut AnnotationLayerCache,
 }
 
-pub fn draw_capture_surface(cr: &cairo::Context, dc: &DrawContext<'_>, w: f64, h: f64) {
+pub fn draw_capture_surface(cr: &cairo::Context, dc: &mut DrawContext<'_>, w: f64, h: f64) {
     let fw = dc.session.frame.width.max(1) as f64;
     let fh = dc.session.frame.height.max(1) as f64;
     let sx = w / fw;
@@ -55,13 +81,13 @@ pub fn draw_capture_surface(cr: &cairo::Context, dc: &DrawContext<'_>, w: f64, h
         let _ = cr.fill();
         let _ = cr.restore();
 
-        // 3) WYSIWYG annotations + live draft + live watermark inside selection via msnip_render
+        // 3) Cached WYSIWYG annotations + live draft + live watermark inside selection
         if dc.session.selection.is_some()
             && (!dc.session.doc.is_empty()
                 || dc.session.draft.is_some()
                 || dc.session.watermark_style != WatermarkStyle::None)
         {
-            draw_wysiwyg_annotations_overlay(cr, dc.session, fr, wr, cr_w);
+            draw_wysiwyg_annotations_overlay(cr, dc.session, fr, wr, cr_w, dc.draft_seq, dc.ann_cache);
         }
 
         // 4) Crisp MSnip Cobalt border (#4F90FF)
@@ -118,14 +144,10 @@ pub fn draw_capture_surface(cr: &cairo::Context, dc: &DrawContext<'_>, w: f64, h
             }
         }
 
-        // 7) 4-way HUD dimension pill
-        let label = format!(
-            "{} × {} px · {:.0}fps",
-            fr.width.round() as i32,
-            fr.height.round() as i32,
-            dc.fps_ema
-        );
-        let pill_sz = Size::new(156.0, 22.0);
+        // 7) Clean 4-way HUD dimension pill
+        let label = format!("{} × {}", fr.width.round() as i32, fr.height.round() as i32);
+        let pill_w = (label.len() as f64 * 6.8 + 16.0).max(74.0);
+        let pill_sz = Size::new(pill_w, 22.0);
         let pill_origin = Geometry::hud_pill_origin(
             pill_sz,
             wr,
@@ -136,11 +158,7 @@ pub fn draw_capture_surface(cr: &cairo::Context, dc: &DrawContext<'_>, w: f64, h
             7.0,
         );
         let _ = cr.save();
-        cairo_rounded_rect(
-            cr,
-            Rect::from_origin_size(pill_origin, pill_sz),
-            6.0,
-        );
+        cairo_rounded_rect(cr, Rect::from_origin_size(pill_origin, pill_sz), 6.0);
         cr.set_source_rgba(0.08, 0.10, 0.14, 0.88);
         let _ = cr.fill();
         cr.set_source_rgba(0.95, 0.96, 0.99, 1.0);
@@ -189,69 +207,94 @@ fn draw_wysiwyg_annotations_overlay(
     fr: Rect,
     wr: Rect,
     cr_w: f64,
+    draft_seq: u64,
+    cache: &mut AnnotationLayerCache,
 ) {
     let pw = (fr.width.round() as u32).clamp(1, 8192);
     let ph = (fr.height.round() as u32).clamp(1, 8192);
-    let Some(mut pm) = Pixmap::new(pw, ph) else {
-        return;
+    let key = AnnotationCacheKey {
+        session_rev: session.revision,
+        draft_seq,
+        sel_x: fr.x.round() as i32,
+        sel_y: fr.y.round() as i32,
+        sel_w: pw,
+        sel_h: ph,
+        watermark: match session.watermark_style {
+            WatermarkStyle::None => 0,
+            WatermarkStyle::Corner => 1,
+            WatermarkStyle::Tiled => 2,
+        },
+        corner_radius_10x: (session.corner_radius_pt * 10.0).round() as i32,
     };
 
-    msnip_render::draw_annotations(
-        &mut pm.as_mut(),
-        session.doc.objects(),
-        session.draft.as_ref(),
-        None,
-        Some(&session.sampler),
-        Point::new(fr.x, fr.y),
-        1.0,
-    );
+    if cache.key.as_ref() != Some(&key) || cache.surface.is_none() {
+        let Some(mut pm) = Pixmap::new(pw, ph) else {
+            return;
+        };
 
-    if session.watermark_style != WatermarkStyle::None {
-        let is_dark = CaptureWatermarkConfig::estimate_is_dark(&session.sampler, fr, 1.0);
-        let ts = msnip_platform::local_timestamp_parts();
-        let wm_text = session
-            .watermark_config
-            .resolved_text(Some((ts.year, ts.month, ts.day)));
-        msnip_render::draw_watermark(
+        msnip_render::draw_annotations(
             &mut pm.as_mut(),
-            &wm_text,
-            session.watermark_style,
+            session.doc.objects(),
+            session.draft.as_ref(),
+            None,
+            Some(&session.sampler),
+            Point::new(fr.x, fr.y),
             1.0,
-            is_dark,
-            session.watermark_config.opacity,
-            session.watermark_config.size_scale,
-            session.corner_radius_pt,
         );
-    }
 
-    // Convert premultiplied RGBA -> little-endian Cairo ARGB32 (BGRA premultiplied)
-    let Ok(mut surf) = cairo::ImageSurface::create(cairo::Format::ARgb32, pw as i32, ph as i32)
-    else {
-        return;
-    };
-    let stride = surf.stride() as usize;
-    {
-        let Ok(mut data) = surf.data() else { return };
-        let src = pm.data();
-        let row_bytes = pw as usize * 4;
-        for y in 0..ph as usize {
-            let srow = &src[y * row_bytes..(y + 1) * row_bytes];
-            let drow = &mut data[y * stride..y * stride + row_bytes];
-            for (s, d) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = s[3];
+        if session.watermark_style != WatermarkStyle::None {
+            let is_dark = CaptureWatermarkConfig::estimate_is_dark(&session.sampler, fr, 1.0);
+            let ts = msnip_platform::local_timestamp_parts();
+            let wm_text = session
+                .watermark_config
+                .resolved_text(Some((ts.year, ts.month, ts.day)));
+            msnip_render::draw_watermark(
+                &mut pm.as_mut(),
+                &wm_text,
+                session.watermark_style,
+                1.0,
+                is_dark,
+                session.watermark_config.opacity,
+                session.watermark_config.size_scale,
+                session.corner_radius_pt,
+            );
+        }
+
+        // Convert premultiplied RGBA -> little-endian Cairo ARGB32 (BGRA premultiplied)
+        let Ok(mut surf) = cairo::ImageSurface::create(cairo::Format::ARgb32, pw as i32, ph as i32)
+        else {
+            return;
+        };
+        let stride = surf.stride() as usize;
+        {
+            let Ok(mut data) = surf.data() else { return };
+            let src = pm.data();
+            let row_bytes = pw as usize * 4;
+            for y in 0..ph as usize {
+                let srow = &src[y * row_bytes..(y + 1) * row_bytes];
+                let drow = &mut data[y * stride..y * stride + row_bytes];
+                for (s, d) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
+                }
             }
         }
+        cache.key = Some(key);
+        cache.surface = Some(surf);
     }
+
+    let Some(ref surf) = cache.surface else {
+        return;
+    };
 
     let _ = cr.save();
     cairo_rounded_rect(cr, wr, cr_w);
     cr.clip();
     cr.translate(wr.x, wr.y);
     cr.scale(wr.width / pw as f64, wr.height / ph as f64);
-    let _ = cr.set_source_surface(&surf, 0.0, 0.0);
+    let _ = cr.set_source_surface(surf, 0.0, 0.0);
     let _ = cr.paint();
     let _ = cr.restore();
 }
@@ -283,9 +326,11 @@ fn draw_magnifier_loupe(
         (my - 20.0 - lh).max(8.0)
     };
 
+    let _ = cr.save();
+    cairo_rounded_rect(cr, Rect::new(lx - 1.0, ly - 1.0, lw + 2.0, lh + 2.0), 6.0);
     cr.set_source_rgba(0.08, 0.10, 0.14, 0.94);
-    cr.rectangle(lx - 1.0, ly - 1.0, lw + 2.0, lh + 2.0);
     let _ = cr.fill();
+    let _ = cr.restore();
 
     let cx = mp.x.round() as i32;
     let cy = mp.y.round() as i32;

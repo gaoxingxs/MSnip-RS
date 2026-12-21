@@ -107,6 +107,15 @@ pub fn probe() -> LayerShellProbe {
     }
 }
 
+/// Returns true only when `libgtk4-layer-shell` is loaded AND its Wayland
+/// `zwlr_layer_shell_v1` integration is actually active for this GTK display.
+pub fn is_runtime_supported() -> bool {
+    let Some(api) = load_api() else {
+        return false;
+    };
+    unsafe { (api.is_supported)() != 0 }
+}
+
 /// Elevates an unrealized `gtk4::Window` into a fullscreen Wayland overlay
 /// surface (`ZWLR_LAYER_SHELL_LAYER_OVERLAY`) covering all 4 screen edges.
 #[allow(dead_code)]

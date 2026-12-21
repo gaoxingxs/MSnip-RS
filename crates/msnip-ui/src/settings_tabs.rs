@@ -166,14 +166,42 @@ pub fn lang_btn(
     label: &'static str,
     target: InterfaceLanguage,
 ) -> impl IntoElement {
-    pill_btn(
-        theme,
-        move || label.to_owned(),
-        false,
-        move || {
+    view()
+        .h(px(26.0))
+        .px_2()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(move || to_hsla(theme.geek().border))
+        .bg(move || {
+            let cur = cfg.get().language;
+            let active = cur == target
+                || (cur == InterfaceLanguage::System
+                    && matches!(
+                        (
+                            cur.resolve(std::env::var("LANG").ok().as_deref()),
+                            target
+                        ),
+                        (ResolvedLanguage::ZhHans, InterfaceLanguage::ZhHans)
+                            | (ResolvedLanguage::ZhHant, InterfaceLanguage::ZhHant)
+                            | (ResolvedLanguage::En, InterfaceLanguage::En)
+                    ));
+            if active {
+                to_hsla(theme.geek().accent_soft)
+            } else {
+                to_hsla(theme.geek().control_bg)
+            }
+        })
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::Pointer)
+        .on_press(move || {
             cfg.set(ConfigStore::global().update(|c| c.language = target));
-        },
-    )
+        })
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .text_color(move || to_hsla(theme.geek().ink_primary)),
+        )
 }
 
 pub fn fmt_btn(

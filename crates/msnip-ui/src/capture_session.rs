@@ -1,6 +1,7 @@
 //! Shared thread-safe capture session state bridging the NSH UI toolbar and
 //! the 120Hz `NativeComponent` (`msnip.surface`) with zero image copying.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use msnip_core::{
@@ -17,10 +18,15 @@ pub struct ToolbarUiState {
     pub revision: u64,
     pub frame_gen: u64,
     pub selection_active: bool,
+    pub is_dragging_new: bool,
     pub sel_x: i32,
     pub sel_y: i32,
     pub sel_w: i32,
     pub sel_h: i32,
+    pub frame_w: f64,
+    pub frame_h: f64,
+    pub viewport_w: f64,
+    pub viewport_h: f64,
     pub active_tool: Option<ToolKind>,
     pub last_shape_tool: ToolKind,
     pub last_brush_tool: ToolKind,
@@ -52,10 +58,15 @@ impl Default for ToolbarUiState {
             revision: 0,
             frame_gen: 0,
             selection_active: false,
+            is_dragging_new: false,
             sel_x: 0,
             sel_y: 0,
             sel_w: 0,
             sel_h: 0,
+            frame_w: 1440.0,
+            frame_h: 900.0,
+            viewport_w: 1440.0,
+            viewport_h: 900.0,
             active_tool: None,
             last_shape_tool: ToolKind::Rect,
             last_brush_tool: ToolKind::Pen,
@@ -90,6 +101,9 @@ pub struct CaptureSession {
     pub frame: Arc<CapturedFrame>,
     pub sampler: PixelSampler,
     pub selection: Option<Rect>,
+    pub is_dragging_new: bool,
+    pub viewport_w: f64,
+    pub viewport_h: f64,
     pub doc: AnnotationDocument,
     pub draft: Option<Annotation>,
     pub selected_annotation: Option<usize>,
@@ -119,12 +133,17 @@ impl CaptureSession {
     fn new() -> Self {
         let frame = Arc::new(msnip_platform::synthetic_demo_frame(1440, 900));
         let sampler = frame.to_sampler();
+        let fw = frame.width as f64;
+        let fh = frame.height as f64;
         Self {
             frame_gen: 1,
             revision: 1,
             frame,
             sampler,
             selection: None,
+            is_dragging_new: false,
+            viewport_w: fw,
+            viewport_h: fh,
             doc: AnnotationDocument::new(),
             draft: None,
             selected_annotation: None,
@@ -162,10 +181,15 @@ impl CaptureSession {
             revision: self.revision,
             frame_gen: self.frame_gen,
             selection_active: self.selection.is_some(),
+            is_dragging_new: self.is_dragging_new,
             sel_x: sel.x.round() as i32,
             sel_y: sel.y.round() as i32,
             sel_w: sel.width.round() as i32,
             sel_h: sel.height.round() as i32,
+            frame_w: self.frame.width.max(1) as f64,
+            frame_h: self.frame.height.max(1) as f64,
+            viewport_w: self.viewport_w.max(1.0),
+            viewport_h: self.viewport_h.max(1.0),
             active_tool: self.active_tool,
             last_shape_tool: self.last_shape_tool,
             last_brush_tool: self.last_brush_tool,
@@ -219,6 +243,7 @@ impl CaptureSession {
 
 pub struct CaptureSessionStore {
     inner: RwLock<CaptureSession>,
+    toolbar_hovered: AtomicBool,
 }
 
 impl CaptureSessionStore {
@@ -226,7 +251,24 @@ impl CaptureSessionStore {
         static INSTANCE: OnceLock<CaptureSessionStore> = OnceLock::new();
         INSTANCE.get_or_init(|| Self {
             inner: RwLock::new(CaptureSession::new()),
+            toolbar_hovered: AtomicBool::new(false),
         })
+    }
+
+    pub fn set_toolbar_hovered(&self, hovered: bool) {
+        self.toolbar_hovered.store(hovered, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if logical overlay coordinates `(x, y)` hit the floating toolbar
+    /// or its secondary style subbar, so canvas pointer handlers must ignore the event.
+    pub fn is_toolbar_hit(&self, logical_x: f64, logical_y: f64) -> bool {
+        if self.toolbar_hovered.load(Ordering::Relaxed) {
+            return true;
+        }
+        let state = self.ui_snapshot();
+        let (main_r, sub_r) = crate::toolbar::toolbar_hit_rects(&state);
+        let pt = Point::new(logical_x, logical_y);
+        main_r.is_some_and(|r| r.contains_point(pt)) || sub_r.is_some_and(|r| r.contains_point(pt))
     }
 
     pub fn read<R>(&self, f: impl FnOnce(&CaptureSession) -> R) -> R {
@@ -252,11 +294,16 @@ impl CaptureSessionStore {
     }
 
     pub fn reset_with_frame(&self, frame: CapturedFrame, frontmost_app: Option<String>) -> ToolbarUiState {
+        self.toolbar_hovered.store(false, Ordering::Relaxed);
         self.write(|s| {
+            let scale = frame.scale_factor.max(1.0);
             s.frame_gen = s.frame_gen.wrapping_add(1);
             s.sampler = frame.to_sampler();
+            s.viewport_w = frame.width as f64 / scale;
+            s.viewport_h = frame.height as f64 / scale;
             s.frame = Arc::new(frame);
             s.selection = None;
+            s.is_dragging_new = false;
             s.doc = AnnotationDocument::new();
             s.draft = None;
             s.selected_annotation = None;
@@ -264,6 +311,21 @@ impl CaptureSessionStore {
             s.eyedropper_active = false;
             s.frontmost_app_id = frontmost_app;
             s.ui_snapshot()
+        })
+    }
+
+    pub fn set_viewport_size(&self, w: f64, h: f64) -> bool {
+        if w <= 1.0 || h <= 1.0 {
+            return false;
+        }
+        self.write_silent(|s| {
+            if (s.viewport_w - w).abs() > 0.5 || (s.viewport_h - h).abs() > 0.5 {
+                s.viewport_w = w;
+                s.viewport_h = h;
+                true
+            } else {
+                false
+            }
         })
     }
 

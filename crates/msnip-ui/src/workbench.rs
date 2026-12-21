@@ -5,16 +5,60 @@
 //! - 8 On-Demand Floating Desktop Pin Windows (`WindowKind::Panel`)
 //! - System Tray + Global Shortcuts (`Alt+A` capture, `Alt+Q` top shelf, `Alt+T` toggle pins)
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
 use msnip_core::{AppearanceMode, Rgba as CoreRgba, TopShelfTriggerMode};
 use msnip_platform::{ConfigStore, DesktopEnvironmentInfo};
 use nsh_core::desktop::{
-    TitleBarOptions, TitleBarStyle, WindowAttributes, WindowKind, WindowLevel, WindowMode,
-    WindowPointerEvents,
+    QuitMode, TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrameStyle,
+    WindowKind, WindowLevel, WindowMode, WindowPointerEvents,
 };
 use nsh_core::element::desktop::{
-    MenuItem, quit, register_global_shortcut, set_tray, tray, window as app_window,
+    MenuItem, quit, register_global_shortcut, set_quit_mode, set_tray, tray, window as app_window,
 };
 use nsh_core::prelude::*;
+
+/// Minimal zero-dependency async timer future for NSH `spawn(...)` tasks.
+fn sleep_ms(ms: u64) -> impl Future<Output = ()> {
+    struct Sleep {
+        done: Arc<Mutex<(bool, Option<Waker>)>>,
+    }
+    impl Future for Sleep {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            let mut st = self.done.lock().unwrap_or_else(|e| e.into_inner());
+            if st.0 {
+                Poll::Ready(())
+            } else {
+                st.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+    let done = Arc::new(Mutex::new((false, None::<Waker>)));
+    let done_bg = Arc::clone(&done);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(ms));
+        let waker = {
+            let mut st = done_bg.lock().unwrap_or_else(|e| e.into_inner());
+            st.0 = true;
+            st.1.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    });
+    Sleep { done }
+}
+
+/// Inline monochrome viewfinder SVG template icon for the system tray.
+/// Automatically rasterized at 16/24/32px ARGB32 `IconPixmap` on Linux StatusNotifierItem
+/// and tinted white/black to match the desktop panel color scheme.
+const MSNIP_TRAY_ICON_URI: &str = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIzMiIgaGVpZ2h0PSIzMiIgdmlld0JveD0iMCAwIDMyIDMyIiBmaWxsPSJub25lIj48cGF0aCBkPSJNNSAxMlY4YTMgMyAwIDAgMSAzLTNoNE0yMCA1aDRhMyAzIDAgMCAxIDMgM3Y0TTI3IDIwdjRhMyAzIDAgMCAxLTMgM2gtNE0xMiAyN0g4YTMgMyAwIDAgMS0zLTN2LTQiIHN0cm9rZT0iIzAwMCIgc3Ryb2tlLXdpZHRoPSIyLjgiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjxyZWN0IHg9IjExIiB5PSIxMSIgd2lkdGg9IjEwIiBoZWlnaHQ9IjEwIiByeD0iMi4yIiBzdHJva2U9IiMwMDAiIHN0cm9rZS13aWR0aD0iMi4yIi8+PGNpcmNsZSBjeD0iMTYiIGN5PSIxNiIgcj0iMi4yIiBmaWxsPSIjMDAwIi8+PC9zdmc+";
 
 use crate::capture_session::{CaptureSessionStore, ToolbarUiState};
 use crate::pin_pool::{PIN_POOL_SLOTS, PinPoolStore, pin_window_slot};
@@ -45,26 +89,61 @@ pub fn App() -> impl IntoElement {
     let env_info = DesktopEnvironmentInfo::detect();
     let caps = runtime_capabilities();
 
-    let trigger_capture = move |use_live: bool| {
+    let trigger_capture_instant = move |use_live: bool| {
         let frame = if use_live {
             msnip_platform::capture_primary_screen()
         } else {
             msnip_platform::synthetic_demo_frame(1440, 900)
         };
-        let label = frame.source_label.clone();
         let next = CaptureSessionStore::global().reset_with_frame(frame, None);
         ui_state.set(next);
         overlay_open.set(true);
-        toast_msg.set(Some(format!("已冻结画面 · {label}")));
     };
 
-    // System Tray
+    // When triggered from Settings or Top Shelf, hide MSnip's own UI first so it is
+    // not captured in the frozen screenshot; Tray & Alt+A stay 0ms instant.
+    let trigger_capture_from_ui = move |use_live: bool| {
+        let had_ui = use_live && (settings_open.get() || shelf_open.get());
+        if had_ui {
+            settings_open.set(false);
+            shelf_open.set(false);
+            spawn(async move {
+                sleep_ms(110).await;
+                trigger_capture_instant(true);
+            });
+        } else {
+            trigger_capture_instant(use_live);
+        }
+    };
+
+    // Auto-dismiss floating Toast HUD after the configured duration (default 2.0s).
+    let toast_seq = stored(0u64);
+    effect(move || {
+        if toast_msg.get().is_some() {
+            let seq = toast_seq.get().wrapping_add(1);
+            toast_seq.replace(seq);
+            let ms = (cfg.get().toast_duration_seconds.clamp(0.8, 8.0) * 1000.0).round() as u64;
+            spawn(async move {
+                sleep_ms(ms).await;
+                if toast_seq.get() == seq {
+                    toast_msg.set(None);
+                }
+            });
+        }
+    });
+
+    // Keep running in the system tray when the Settings window is closed.
+    set_quit_mode(QuitMode::Explicit);
+
+    // System Tray with inline viewfinder template icon (left-click captures immediately; right-click opens menu)
     set_tray(
         tray()
-            .tooltip("MSnip-RS")
+            .icon(MSNIP_TRAY_ICON_URI)
+            .tooltip("MSnip-RS · 左键区域截图 / 右键菜单")
+            .on_click(move |_| trigger_capture_instant(true))
             .menu([
-                MenuItem::new("区域截图 (Alt+A)").on_select(move || trigger_capture(true)),
-                MenuItem::new("打开高分测试场景").on_select(move || trigger_capture(false)),
+                MenuItem::new("区域截图 (Alt+A)").on_select(move || trigger_capture_instant(true)),
+                MenuItem::new("打开高分测试场景").on_select(move || trigger_capture_instant(false)),
                 MenuItem::separator(),
                 MenuItem::new("顶部暂存架 (Alt+Q)")
                     .on_select(move || shelf_open.update(|v| *v = !*v)),
@@ -80,7 +159,7 @@ pub fn App() -> impl IntoElement {
     );
 
     // Global Shortcuts (`Alt+A` capture, `Alt+Q` shelf, `Alt+T` toggle pins)
-    let cap_ans = register_global_shortcut("alt+a", move || trigger_capture(true));
+    let cap_ans = register_global_shortcut("alt+a", move || trigger_capture_instant(true));
     let _shelf_ans = register_global_shortcut("alt+q", move || shelf_open.update(|v| *v = !*v));
     let _pins_ans = register_global_shortcut("alt+t", move || pins_hidden.update(|v| *v = !*v));
     spawn(async move {
@@ -92,10 +171,11 @@ pub fn App() -> impl IntoElement {
         });
     });
 
-    // 1) 4-Tab Geek Settings Center Window
+    // 1) 4-Tab Geek Settings Center Window (app-drawn sleek window controls)
     let mut main_attrs = WindowAttributes::default();
     let mut tb = TitleBarOptions::default();
     tb.style = TitleBarStyle::Hidden;
+    tb.controls = TitleBarControls::App;
     tb.height = Some(px(46.0));
     main_attrs.title_bar = Some(tb);
 
@@ -103,7 +183,7 @@ pub fn App() -> impl IntoElement {
         .id("main")
         .kind(WindowKind::Normal)
         .title("MSnip-RS")
-        .default_size(size(px(840.0), px(620.0)))
+        .default_size(size(px(860.0), px(640.0)))
         .attributes(main_attrs)
         .open(settings_open)
         .on_open_change(move |e| settings_open.set(e.open))
@@ -121,14 +201,25 @@ pub fn App() -> impl IntoElement {
                 pins_hidden,
                 shelf_open,
                 history_rev,
-                trigger_capture,
+                trigger_capture_from_ui,
             )
         });
 
-    // 2) Fullscreen Frozen Capture Overlay Window
+    // 2) Fullscreen Frozen Capture Overlay Window (frameless, no titlebar)
+    let mut ov_tb = TitleBarOptions::default();
+    ov_tb.style = TitleBarStyle::Hidden;
+    ov_tb.controls = TitleBarControls::App;
+    ov_tb.height = Some(px(0.0));
+
     let mut ov_attrs = WindowAttributes::default();
+    ov_attrs.frame = Some(WindowFrameStyle::None);
+    ov_attrs.title_bar = Some(ov_tb);
     ov_attrs.level = Some(WindowLevel::ScreenSaver);
     ov_attrs.pointer_events = Some(WindowPointerEvents::Auto);
+    ov_attrs.resizable = Some(true);
+    ov_attrs.maximizable = Some(true);
+    ov_attrs.focusable = Some(true);
+    ov_attrs.closable = Some(true);
     ov_attrs.transparent = Some(true);
     ov_attrs.shadow = Some(false);
     ov_attrs.close_on_escape = Some(false);
@@ -138,6 +229,7 @@ pub fn App() -> impl IntoElement {
         .id("capture-overlay")
         .kind(WindowKind::Overlay)
         .title("MSnip Capture Overlay")
+        .default_size(size(px(1920.0), px(1080.0)))
         .default_mode(WindowMode::FullScreen)
         .attributes(ov_attrs)
         .open(overlay_open)
@@ -161,16 +253,71 @@ pub fn App() -> impl IntoElement {
         history_rev,
         pin_rev,
         toast_msg,
-        move || trigger_capture(true),
+        move || trigger_capture_from_ui(true),
         move || settings_open.set(true),
     );
 
-    // 4) 8 On-Demand Floating Desktop Pin Window Slots
-    let mut root = view().child(main_win).child(overlay_win).child(shelf_win);
+    // 4) Non-focusing Floating Toast HUD (gives instant feedback even when Settings is closed)
+    let toast_win = floating_toast_window(theme, toast_msg);
+
+    // 5) 8 On-Demand Floating Desktop Pin Window Slots
+    let mut root = view()
+        .child(main_win)
+        .child(overlay_win)
+        .child(shelf_win)
+        .child(toast_win);
     for slot in 0..PIN_POOL_SLOTS {
         root = root.child(pin_window_slot(slot, theme, pin_rev, pins_hidden, toast_msg));
     }
     root
+}
+
+fn floating_toast_window(theme: ThemeSignals, toast_msg: Signal<Option<String>>) -> impl IntoElement {
+    let mut tb = TitleBarOptions::default();
+    tb.style = TitleBarStyle::Hidden;
+    tb.controls = TitleBarControls::App;
+    tb.height = Some(px(0.0));
+
+    let mut attrs = WindowAttributes::default();
+    attrs.frame = Some(WindowFrameStyle::None);
+    attrs.title_bar = Some(tb);
+    attrs.level = Some(WindowLevel::Floating);
+    attrs.transparent = Some(true);
+    attrs.shadow = Some(false);
+    attrs.resizable = Some(false);
+    attrs.focusable = Some(false);
+    attrs.activate = Some(false);
+    attrs.pointer_events = Some(WindowPointerEvents::None);
+
+    app_window()
+        .id("toast-hud")
+        .kind(WindowKind::Panel)
+        .title("MSnip Toast")
+        .default_size(size(px(340.0), px(44.0)))
+        .attributes(attrs)
+        .open(move || toast_msg.get().is_some())
+        .content(move || {
+            view()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .p_1()
+                .bg(to_hsla(CoreRgba(0x00000000)))
+                .child(
+                    crate::theme_bridge::geek_card(theme, 10.0)
+                        .h(px(34.0))
+                        .px_4()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text(move || toast_msg.get().unwrap_or_default())
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || to_hsla(theme.geek().ink_primary)),
+                        ),
+                )
+        })
 }
 
 fn capture_overlay_view(

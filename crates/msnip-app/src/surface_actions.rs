@@ -117,6 +117,10 @@ pub fn handle_key_pressed(
     }
     if ctrl {
         match key.to_unicode().map(|c| c.to_ascii_lowercase()) {
+            Some('c') => {
+                handle_canvas_action(CanvasAction::Copy, shift, mouse_pos, ctx);
+                return (glib::Propagation::Stop, false);
+            }
             Some('z') if shift => {
                 store.redo();
                 ctx.emit("sync", serde_json::json!({}));
@@ -177,7 +181,7 @@ pub fn handle_key_pressed(
     (glib::Propagation::Proceed, false)
 }
 
-fn handle_escape_progressive() -> (bool, bool) {
+pub fn handle_escape_progressive() -> (bool, bool) {
     CaptureSessionStore::global().write(|s| {
         if s.eyedropper_active {
             s.eyedropper_active = false;
@@ -323,17 +327,13 @@ pub fn rgba_to_cairo_surface(frame: &CapturedFrame) -> Option<cairo::ImageSurfac
     let stride = surface.stride() as usize;
     {
         let mut data = surface.data().ok()?;
-        let src = &frame.rgba;
-        for y in 0..frame.height {
-            let src_row = &src[y * frame.width * 4..(y + 1) * frame.width * 4];
-            let dst_row = &mut data[y * stride..y * stride + frame.width * 4];
-            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 255;
-            }
-        }
+        msnip_platform::swizzle_rgba_to_bgra_opaque(
+            &frame.rgba,
+            frame.width,
+            frame.height,
+            &mut data,
+            stride,
+        );
     }
     Some(surface)
 }

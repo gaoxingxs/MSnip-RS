@@ -45,6 +45,10 @@ pub fn register_linux_clipboard() {
         };
         clipboard
             .set_content(Some(&provider))
-            .map_err(|e| format!("gdk clipboard set_content failed: {e}"))
+            .map_err(|e| format!("gdk clipboard set_content failed: {e}"))?;
+        // Roundtrip with the Wayland compositor so wl_data_device.set_selection is
+        // committed before the capture overlay window unmaps.
+        display.sync();
+        Ok(())
     });
 }

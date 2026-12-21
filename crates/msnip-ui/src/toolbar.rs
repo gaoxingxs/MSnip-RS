@@ -16,6 +16,116 @@ use nsh_core::prelude::*;
 use crate::capture_session::{CaptureSessionStore, ToolbarUiState};
 use crate::theme_bridge::{ThemeSignals, geek_card, to_hsla};
 
+/// Computed logical placement of the floating dual toolbar anchored to the selection rect.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToolbarPlacement {
+    pub visible: bool,
+    pub left: f32,
+    pub top: f32,
+    pub subbar_above: bool,
+    pub align_end: bool,
+}
+
+pub fn compute_toolbar_placement(state: &ToolbarUiState) -> ToolbarPlacement {
+    if !state.selection_active || state.is_dragging_new || state.sel_w < 4 || state.sel_h < 4 {
+        return ToolbarPlacement {
+            visible: false,
+            left: 0.0,
+            top: 0.0,
+            subbar_above: false,
+            align_end: true,
+        };
+    }
+
+    let vw = if state.viewport_w > 1.0 {
+        state.viewport_w
+    } else {
+        state.frame_w.max(1.0)
+    };
+    let vh = if state.viewport_h > 1.0 {
+        state.viewport_h
+    } else {
+        state.frame_h.max(1.0)
+    };
+    let sx = vw / state.frame_w.max(1.0);
+    let sy = vh / state.frame_h.max(1.0);
+
+    let sel_t = state.sel_y as f64 * sy;
+    let sel_r = (state.sel_x + state.sel_w) as f64 * sx;
+    let sel_b = (state.sel_y + state.sel_h) as f64 * sy;
+
+    let has_undo = state.can_undo || state.can_redo;
+    let main_w: f64 = if has_undo { 690.0 } else { 624.0 };
+    let main_h: f64 = 36.0;
+    let has_sub = state.active_tool.is_some();
+    let sub_h: f64 = if has_sub { 34.0 + 6.0 } else { 0.0 };
+    let total_h = main_h + sub_h;
+    let gap = 10.0;
+    let margin = 10.0;
+
+    // Right-align to selection's right edge (matching macOS MSnip OverlayToolbarLayout),
+    // clamped cleanly within the overlay viewport safe area.
+    let max_left = (vw - main_w - margin).max(margin);
+    let raw_left = sel_r - main_w;
+    let left = raw_left.clamp(margin, max_left);
+    let align_end = raw_left >= margin;
+
+    // Prefer below selection -> flip above selection -> dock inside bottom-right of full-screen selection.
+    let below_top = sel_b + gap;
+    let above_top = sel_t - gap - total_h;
+    let (top, subbar_above) = if below_top + total_h + margin <= vh {
+        (below_top, false)
+    } else if above_top >= margin {
+        (above_top, true)
+    } else {
+        let inside_top = (sel_b - total_h - 12.0).clamp(margin, (vh - total_h - margin).max(margin));
+        (inside_top, true)
+    };
+
+    ToolbarPlacement {
+        visible: true,
+        left: left.round() as f32,
+        top: top.round() as f32,
+        subbar_above,
+        align_end,
+    }
+}
+
+/// Logical hit-test rectangles `(main_bar, style_subbar)` with 4pt padding so
+/// canvas pointer gestures never swallow or leak clicks intended for the floating toolbar.
+pub fn toolbar_hit_rects(state: &ToolbarUiState) -> (Option<msnip_core::Rect>, Option<msnip_core::Rect>) {
+    let p = compute_toolbar_placement(state);
+    if !p.visible {
+        return (None, None);
+    }
+    let has_undo = state.can_undo || state.can_redo;
+    let main_w: f64 = if has_undo { 690.0 } else { 624.0 };
+    let main_h: f64 = 36.0;
+    let has_sub = state.active_tool.is_some();
+    let sub_h: f64 = 34.0;
+    let gap: f64 = 6.0;
+    let pad: f64 = 4.0;
+    let x = p.left as f64;
+    let y = p.top as f64;
+
+    if has_sub {
+        let (main_y, sub_y) = if p.subbar_above {
+            (y + sub_h + gap, y)
+        } else {
+            (y, y + main_h + gap)
+        };
+        (
+            Some(msnip_core::Rect::new(x - pad, main_y - pad, main_w + pad * 2.0, main_h + pad * 2.0)),
+            Some(msnip_core::Rect::new(x - pad, sub_y - pad, main_w + pad * 2.0, sub_h + pad * 2.0)),
+        )
+    } else {
+        (
+            Some(msnip_core::Rect::new(x - pad, y - pad, main_w + pad * 2.0, main_h + pad * 2.0)),
+            None,
+        )
+    }
+}
+
 pub fn floating_dual_toolbar(
     theme: ThemeSignals,
     ui_state: Signal<ToolbarUiState>,
@@ -27,31 +137,46 @@ pub fn floating_dual_toolbar(
 ) -> impl IntoElement {
     let sync = move |next: ToolbarUiState| ui_state.set(next);
 
-    view()
-        .absolute()
-        .bottom(px(24.0))
-        .left(px(0.0))
-        .right(px(0.0))
-        .flex_col()
-        .items_center()
-        .gap_2()
-        .pointer_events(PointerEvents::BoxNone)
-        // Secondary Style Subbar (revealed smoothly when any annotation tool is active)
-        .child(when(
-            move || ui_state.get().active_tool.is_some(),
-            move || style_subbar(theme, ui_state),
-        ))
-        // Primary 34pt Floating Toolbar
-        .child(
-            geek_card(theme, 8.5)
-                .h(px(36.0))
-                .px_2()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .transition_all()
-                .duration(110.0)
-                .ease_bezier(0.22, 1.0, 0.36, 1.0)
+    when(
+        move || compute_toolbar_placement(&ui_state.get()).visible,
+        move || {
+            view()
+                .absolute()
+                .left(move || px(compute_toolbar_placement(&ui_state.get()).left))
+                .top(move || px(compute_toolbar_placement(&ui_state.get()).top))
+                .flex_col()
+                .style_when(
+                    move || compute_toolbar_placement(&ui_state.get()).align_end,
+                    |s| s.items_end(),
+                )
+                .style_when(
+                    move || !compute_toolbar_placement(&ui_state.get()).align_end,
+                    |s| s.items_start(),
+                )
+                .gap(px(6.0))
+                .pointer_events(PointerEvents::BoxNone)
+                // Secondary Style Subbar ABOVE main bar when anchored above/inside selection
+                .child(when(
+                    move || {
+                        let s = ui_state.get();
+                        s.active_tool.is_some() && compute_toolbar_placement(&s).subbar_above
+                    },
+                    move || style_subbar(theme, ui_state),
+                ))
+                // Primary 36pt Floating Toolbar
+                .child(
+                    geek_card(theme, 8.5)
+                        .h(px(36.0))
+                        .px_2()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.0))
+                        .on_mouse_enter(move |_: &MouseEvent| {
+                            CaptureSessionStore::global().set_toolbar_hovered(true);
+                        })
+                        .on_mouse_leave(move |_: &MouseEvent| {
+                            CaptureSessionStore::global().set_toolbar_hovered(false);
+                        })
                 // 0) Progressive left-expanding Undo / Redo (only shown when stack is non-empty)
                 .child(when(
                     move || {
@@ -62,7 +187,7 @@ pub fn floating_dual_toolbar(
                         view()
                             .flex_row()
                             .items_center()
-                            .gap_1()
+                            .gap(px(2.0))
                             .child(tool_btn(
                                 theme,
                                 move || "↶",
@@ -321,6 +446,16 @@ pub fn floating_dual_toolbar(
                         ),
                 ),
         )
+        // Secondary Style Subbar BELOW main bar when anchored below selection
+        .child(when(
+            move || {
+                let s = ui_state.get();
+                s.active_tool.is_some() && !compute_toolbar_placement(&s).subbar_above
+            },
+            move || style_subbar(theme, ui_state),
+        ))
+        },
+    )
 }
 
 fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl IntoElement {
@@ -332,9 +467,12 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
         .flex_row()
         .items_center()
         .gap_2()
-        .transition_all()
-        .duration(110.0)
-        .ease_bezier(0.22, 1.0, 0.36, 1.0)
+        .on_mouse_enter(move |_: &MouseEvent| {
+            CaptureSessionStore::global().set_toolbar_hovered(true);
+        })
+        .on_mouse_leave(move |_: &MouseEvent| {
+            CaptureSessionStore::global().set_toolbar_hovered(false);
+        })
         // Sub-variant switcher for Shape / Brush / Redact / Text groups
         .child(when(
             move || {
@@ -642,7 +780,7 @@ fn tool_btn(
 ) -> impl IntoElement {
     view()
         .h(px(26.0))
-        .px_2()
+        .px(px(6.0))
         .rounded(px(5.5))
         .border_curve(BorderCurve::Continuous)
         .items_center()
@@ -659,7 +797,7 @@ fn tool_btn(
         .on_press(on_press)
         .child(
             text(label)
-                .text_size(px(12.0))
+                .text_size(px(11.5))
                 .text_color(move || {
                     if active() {
                         to_hsla(theme.geek().accent)
@@ -678,7 +816,7 @@ fn tool_btn_owned(
 ) -> impl IntoElement {
     view()
         .h(px(26.0))
-        .px_2()
+        .px(px(6.0))
         .rounded(px(5.5))
         .border_curve(BorderCurve::Continuous)
         .items_center()
@@ -695,7 +833,7 @@ fn tool_btn_owned(
         .on_press(on_press)
         .child(
             text(label)
-                .text_size(px(12.0))
+                .text_size(px(11.5))
                 .text_color(move || {
                     if active() {
                         to_hsla(theme.geek().accent)
@@ -704,4 +842,63 @@ fn tool_btn_owned(
                     }
                 }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_hides_without_selection_or_while_dragging_new() {
+        let mut s = ToolbarUiState::default();
+        assert!(!compute_toolbar_placement(&s).visible);
+
+        s.selection_active = true;
+        s.is_dragging_new = true;
+        s.sel_x = 100;
+        s.sel_y = 100;
+        s.sel_w = 400;
+        s.sel_h = 300;
+        assert!(!compute_toolbar_placement(&s).visible);
+
+        s.is_dragging_new = false;
+        let p = compute_toolbar_placement(&s);
+        assert!(p.visible);
+        assert!(!p.subbar_above);
+        assert!((p.top - 410.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn toolbar_flips_above_near_bottom_and_docks_inside_fullscreen() {
+        let mut s = ToolbarUiState::default();
+        s.selection_active = true;
+        s.frame_w = 2560.0;
+        s.frame_h = 1440.0;
+        s.viewport_w = 1280.0;
+        s.viewport_h = 720.0;
+        // Selection near bottom of 2560x1440 frame -> logical y=600..700
+        s.sel_x = 800;
+        s.sel_y = 1200;
+        s.sel_w = 1200;
+        s.sel_h = 200;
+        let p = compute_toolbar_placement(&s);
+        assert!(p.visible);
+        assert!(p.subbar_above);
+        assert!(p.top < 600.0);
+
+        // Fullscreen selection -> docks inside bottom
+        s.sel_x = 0;
+        s.sel_y = 0;
+        s.sel_w = 2560;
+        s.sel_h = 1440;
+        let p_full = compute_toolbar_placement(&s);
+        assert!(p_full.visible);
+        assert!(p_full.subbar_above);
+        assert!(p_full.top >= 10.0 && p_full.top <= 720.0 - 36.0);
+
+        // Hit rects cover both main bar and active style subbar
+        s.active_tool = Some(ToolKind::Rect);
+        let (main_r, sub_r) = toolbar_hit_rects(&s);
+        assert!(main_r.is_some() && sub_r.is_some());
+    }
 }

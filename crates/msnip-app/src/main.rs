@@ -7,6 +7,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 #[cfg(target_os = "linux")]
+mod capture_linux;
+#[cfg(target_os = "linux")]
 mod clipboard_linux;
 #[cfg(target_os = "linux")]
 mod layer_shell_linux;
@@ -51,6 +53,7 @@ fn main() -> impl std::process::Termination {
         if let Err(err) = msnip_platform::ensure_linux_desktop_entry("top.xy.msnip") {
             log::warn!("Could not write top.xy.msnip.desktop entry: {err}");
         }
+        capture_linux::register_linux_capture();
         clipboard_linux::register_linux_clipboard();
 
         let probe = layer_shell_linux::probe();
@@ -71,13 +74,33 @@ fn main() -> impl std::process::Termination {
         });
     }
 
+    let mut win_grant = nsh_core::access::WindowsGrant::default();
+    win_grant.overlay = true;
+    win_grant.levels = vec![
+        nsh_core::desktop::WindowLevel::Normal,
+        nsh_core::desktop::WindowLevel::Floating,
+        nsh_core::desktop::WindowLevel::AboveDock,
+        nsh_core::desktop::WindowLevel::DesktopIcon,
+        nsh_core::desktop::WindowLevel::ScreenSaver,
+    ];
+    let mut capabilities = nsh_core::access::Capabilities::all();
+    capabilities.windows = Some(win_grant);
+
+    let mut app_opts = nsh_core::desktop::ApplicationOptions::default();
+    app_opts.quit_mode = nsh_core::desktop::QuitMode::Explicit;
+
+    let root = platform::Root::of::<msnip_ui::App>()
+        .app_id("top.xy.msnip")
+        .capabilities(capabilities)
+        .application(app_opts);
+
     platform::run_app(
-        platform::AppSource::Rust(platform::Root::of::<msnip_ui::App>()),
+        platform::AppSource::Rust(root),
         platform::AppOptions {
             title: "MSnip-RS".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             app_id: "top.xy.msnip".to_owned(),
-            size: (820, 580),
+            size: (860, 620),
             ..Default::default()
         },
     )

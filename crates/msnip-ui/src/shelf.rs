@@ -6,7 +6,10 @@
 
 use msnip_core::{CaptureHistoryEntry, Rgba as CoreRgba};
 use msnip_platform::{CaptureHistoryRing, ConfigStore, ShelfStore};
-use nsh_core::desktop::{WindowAttributes, WindowKind, WindowLevel, WindowPointerEvents};
+use nsh_core::desktop::{
+    TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrameStyle,
+    WindowKind, WindowLevel, WindowPointerEvents,
+};
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 
@@ -22,10 +25,18 @@ pub fn top_shelf_window(
     on_capture: impl Fn() + Copy + 'static,
     on_open_settings: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
+    let mut tb = TitleBarOptions::default();
+    tb.style = TitleBarStyle::Hidden;
+    tb.controls = TitleBarControls::App;
+    tb.height = Some(px(0.0));
+
     let mut attrs = WindowAttributes::default();
+    attrs.frame = Some(WindowFrameStyle::None);
+    attrs.title_bar = Some(tb);
     attrs.level = Some(WindowLevel::Floating);
     attrs.transparent = Some(true);
-    attrs.shadow = Some(true);
+    attrs.shadow = Some(false);
+    attrs.resizable = Some(false);
     attrs.activate = Some(false);
     attrs.pointer_events = Some(WindowPointerEvents::Auto);
     attrs.close_on_escape = Some(true);
@@ -34,102 +45,130 @@ pub fn top_shelf_window(
         .id("top-shelf")
         .kind(WindowKind::Panel)
         .title("MSnip Shelf")
-        .default_size(size(px(860.0), px(98.0)))
+        .default_size(size(px(860.0), px(108.0)))
         .attributes(attrs)
         .open(shelf_open)
         .on_open_change(move |e| shelf_open.set(e.open))
         .content(move || {
-            geek_card(theme, 12.0)
+            view()
                 .flex_1()
-                .h(px(98.0))
-                .p_2()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .window_drag(true)
-                // Horizontal history card strip
+                .p_1()
+                .bg(to_hsla(CoreRgba(0x00000000)))
                 .child(
-                    view()
+                    geek_card(theme, 14.0)
                         .flex_1()
-                        .h_full()
+                        .h(px(100.0))
+                        .px_3()
+                        .py_2()
                         .flex_row()
                         .items_center()
-                        .gap_2()
-                        .overflow_hidden()
-                        .window_drag(false)
-                        .child(dynamic(move || {
-                            let _ = history_rev.get();
-                            let entries = CaptureHistoryRing::global().entries();
-                            let custom = ShelfStore::global().items();
-                            if entries.is_empty() && custom.is_empty() {
-                                return view()
-                                    .flex_1()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        text("暂无最近截图 — 按 Alt+A 截屏后自动入架")
-                                            .text_size(px(12.0))
-                                            .text_color(move || to_hsla(theme.geek().ink_muted)),
-                                    );
-                            }
+                        .gap_3()
+                        .window_drag(true)
+                        // Subtle left drag grip
+                        .child(
+                            view()
+                                .w(px(4.0))
+                                .h(px(32.0))
+                                .rounded_full()
+                                .bg(move || to_hsla(theme.geek().border_strong)),
+                        )
+                        // Horizontal history card strip
+                        .child(
+                            view()
+                                .flex_1()
+                                .h_full()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .overflow_hidden()
+                                .window_drag(false)
+                                .child(dynamic(move || {
+                                    let _ = history_rev.get();
+                                    let entries = CaptureHistoryRing::global().entries();
+                                    let custom = ShelfStore::global().items();
+                                    if entries.is_empty() && custom.is_empty() {
+                                        return view()
+                                            .flex_1()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap_2()
+                                            .child(
+                                                text("暂无最近截图")
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(move || {
+                                                        to_hsla(theme.geek().ink_secondary)
+                                                    }),
+                                            )
+                                            .child(
+                                                text("按 Alt+A 或点击右侧「截屏」后自动入架")
+                                                    .text_size(px(11.5))
+                                                    .text_color(move || {
+                                                        to_hsla(theme.geek().ink_muted)
+                                                    }),
+                                            );
+                                    }
 
-                            let mut strip = view().flex_1().h_full().flex_row().items_center().gap_2();
-                            for entry in entries.into_iter().take(6) {
-                                strip = strip.child(history_card(
-                                    theme,
-                                    entry,
-                                    history_rev,
-                                    pin_rev,
-                                    toast_msg,
-                                ));
-                            }
-                            strip
-                        })),
-                )
-                // Right 116pt compact 3-row action rail
-                .child(
-                    view()
-                        .w(px(116.0))
-                        .h_full()
-                        .pl_2()
-                        .border_l(px(1.0))
-                        .border_color(move || to_hsla(theme.geek().divider))
-                        .flex_col()
-                        .justify_between()
-                        .window_drag(false)
-                        .child(
-                            view()
-                                .flex_row()
-                                .gap_1()
-                                .child(rail_btn(theme, "截屏", true, move || {
-                                    shelf_open.set(false);
-                                    on_capture();
-                                }))
-                                .child(rail_btn(theme, "收起", false, move || {
-                                    shelf_open.set(false);
+                                    let mut strip =
+                                        view().flex_1().h_full().flex_row().items_center().gap_2();
+                                    for entry in entries.into_iter().take(6) {
+                                        strip = strip.child(history_card(
+                                            theme,
+                                            entry,
+                                            history_rev,
+                                            pin_rev,
+                                            toast_msg,
+                                        ));
+                                    }
+                                    strip
                                 })),
                         )
+                        // Right 132pt compact action rail (2 button rows + footer count)
                         .child(
                             view()
-                                .flex_row()
-                                .gap_1()
-                                .child(rail_btn(theme, "清空", false, move || {
-                                    CaptureHistoryRing::global().clear_all();
-                                    history_rev.update(|v| *v = v.wrapping_add(1));
-                                    toast_msg.set(Some("已清空截图历史".into()));
-                                }))
-                                .child(rail_btn(theme, "设置", false, move || {
-                                    on_open_settings();
-                                })),
-                        )
-                        .child(
-                            text(move || {
-                                let _ = history_rev.get();
-                                let n = CaptureHistoryRing::global().entries().len();
-                                format!("共 {n} 张最近截图")
-                            })
-                            .text_size(px(10.5))
-                            .text_color(move || to_hsla(theme.geek().ink_muted)),
+                                .w(px(132.0))
+                                .h_full()
+                                .pl_3()
+                                .border_l(px(1.0))
+                                .border_color(move || to_hsla(theme.geek().divider))
+                                .flex_col()
+                                .justify_between()
+                                .window_drag(false)
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .gap_1()
+                                        .child(rail_btn(theme, "截屏", true, move || {
+                                            shelf_open.set(false);
+                                            on_capture();
+                                        }))
+                                        .child(rail_btn(theme, "收起", false, move || {
+                                            shelf_open.set(false);
+                                        })),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .gap_1()
+                                        .child(rail_btn(theme, "清空", false, move || {
+                                            CaptureHistoryRing::global().clear_all();
+                                            history_rev.update(|v| *v = v.wrapping_add(1));
+                                            toast_msg.set(Some("已清空截图历史".into()));
+                                        }))
+                                        .child(rail_btn(theme, "设置", false, move || {
+                                            on_open_settings();
+                                        })),
+                                )
+                                .child(
+                                    text(move || {
+                                        let _ = history_rev.get();
+                                        let n = CaptureHistoryRing::global().entries().len();
+                                        format!("共 {n} 张最近截图")
+                                    })
+                                    .text_size(px(10.5))
+                                    .text_color(move || to_hsla(theme.geek().ink_muted)),
+                                ),
                         ),
                 )
         })
@@ -143,6 +182,7 @@ fn history_card(
     toast_msg: Signal<Option<String>>,
 ) -> impl IntoElement {
     let id_thumb = entry.id.clone();
+    let entry_thumb_copy = entry.clone();
     let entry_copy = entry.clone();
     let entry_pin = entry.clone();
     let id_del = entry.id.clone();
@@ -160,11 +200,26 @@ fn history_card(
         .flex_col()
         .justify_between()
         .child(
-            native("msnip.thumb")
-                .prop("entryId", serde_json::json!(id_thumb))
+            view()
                 .flex_1()
                 .w_full()
-                .rounded(px(5.0)),
+                .rounded(px(5.0))
+                .cursor(Cursor::Pointer)
+                .on_press(move || {
+                    if let Some(png) = CaptureHistoryRing::global().read_entry_png(&entry_thumb_copy) {
+                        match msnip_platform::write_image_smart(png, None, true, false) {
+                            Ok(_) => toast_msg.set(Some("已复制历史截图".into())),
+                            Err(e) => toast_msg.set(Some(e)),
+                        }
+                    }
+                })
+                .child(
+                    native("msnip.thumb")
+                        .prop("entryId", serde_json::json!(id_thumb))
+                        .flex_1()
+                        .w_full()
+                        .h_full(),
+                ),
         )
         .child(
             view()

@@ -9,7 +9,8 @@ use msnip_core::{
     TopShelfTriggerMode,
 };
 use msnip_platform::{CaptureHistoryRing, ConfigStore, DesktopEnvironmentInfo};
-use nsh_core::element::input;
+use nsh_core::desktop::WindowControl;
+use nsh_core::element::{input, scroll};
 use nsh_core::prelude::*;
 
 use crate::pin_pool::PinPoolStore;
@@ -52,11 +53,48 @@ pub fn settings_center_view(
         .flex_1()
         .flex_col()
         .bg(move || to_hsla(theme.geek().window_bg))
-        // Custom 44pt draggable titlebar with 4 Geek tabs
+        .style_when(
+            move || theme.surface.get() == SurfaceStyle::Frosted && theme.dark.get(),
+            |s| {
+                s.bg_linear_to_br()
+                    .gradient_from(to_hsla(CoreRgba(0x131722FF)))
+                    .gradient_via(to_hsla(CoreRgba(0x10131AFF)))
+                    .gradient_to(to_hsla(CoreRgba(0x161C29FF)))
+            },
+        )
+        .style_when(
+            move || theme.surface.get() == SurfaceStyle::Frosted && !theme.dark.get(),
+            |s| {
+                s.bg_linear_to_br()
+                    .gradient_from(to_hsla(CoreRgba(0xE8EEF8FF)))
+                    .gradient_via(to_hsla(CoreRgba(0xEEF2F9FF)))
+                    .gradient_to(to_hsla(CoreRgba(0xE4ECF7FF)))
+            },
+        )
+        .style_when(
+            move || theme.surface.get() == SurfaceStyle::LiquidGlass && theme.dark.get(),
+            |s| {
+                s.bg_linear_to_br()
+                    .gradient_from(to_hsla(CoreRgba(0x101829FF)))
+                    .gradient_via(to_hsla(CoreRgba(0x0D121DFF)))
+                    .gradient_to(to_hsla(CoreRgba(0x142138FF)))
+            },
+        )
+        .style_when(
+            move || theme.surface.get() == SurfaceStyle::LiquidGlass && !theme.dark.get(),
+            |s| {
+                s.bg_linear_to_br()
+                    .gradient_from(to_hsla(CoreRgba(0xDCE8FAFF)))
+                    .gradient_via(to_hsla(CoreRgba(0xEAF0FAFF)))
+                    .gradient_to(to_hsla(CoreRgba(0xDCE6F8FF)))
+            },
+        )
+        // Custom 46pt draggable titlebar with 4 Geek tabs + sleek custom window controls
         .child(
             view()
                 .h(px(46.0))
-                .px_4()
+                .pl_4()
+                .pr_3()
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -105,76 +143,127 @@ pub fn settings_center_view(
                             theme,
                             move || MSnipL10n::tr(lang(), "区域截图"),
                             move || trigger_capture(true),
-                        )),
+                        ))
+                        .child(
+                            view()
+                                .w(px(1.0))
+                                .h(px(16.0))
+                                .mx_1()
+                                .bg(move || to_hsla(theme.geek().divider)),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(win_ctrl_btn(theme, "−", WindowControl::Minimize, false))
+                                .child(win_ctrl_btn(theme, "□", WindowControl::Maximize, false))
+                                .child(win_ctrl_btn(theme, "×", WindowControl::Close, true)),
+                        ),
                 ),
         )
         // Main scrollable content area
         .child(
-            view()
+            scroll()
                 .flex_1()
-                .p_5()
-                .gap_3()
-                .flex_col()
-                .child(when(
-                    move || tab.get() == SettingsTab::General,
-                    move || {
-                        general_tab(
-                            theme,
-                            cfg,
-                            lang,
-                            note_draft,
-                            pin_rev,
-                            pins_hidden,
-                            shelf_open,
-                            history_rev,
-                            toast_msg,
-                            trigger_capture,
-                        )
-                    },
-                ))
-                .child(when(
-                    move || tab.get() == SettingsTab::Shortcuts,
-                    move || shortcuts_tab(theme, lang, shortcut_status),
-                ))
-                .child(when(
-                    move || tab.get() == SettingsTab::AiTranslate,
-                    move || ai_tab(theme, lang),
-                ))
-                .child(when(
-                    move || tab.get() == SettingsTab::About,
-                    move || about_tab(theme, lang, env_info.clone(), caps.clone(), cfg, toast_msg),
-                ))
-                // Bottom floating Toast bar
-                .child(when(
-                    move || toast_msg.get().is_some(),
-                    move || {
-                        let msg = toast_msg.get().unwrap_or_default();
-                        view()
-                            .px_4()
-                            .py_2()
-                            .rounded(px(11.0))
-                            .border_curve(BorderCurve::Continuous)
-                            .border_1()
-                            .border_color(move || to_hsla(theme.geek().border_strong))
-                            .bg(move || to_hsla(theme.geek().card_bg))
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .transition_all()
-                            .duration(200.0)
-                            .child(
-                                text(msg)
-                                    .text_size(px(12.0))
-                                    .text_color(move || to_hsla(theme.geek().ink_primary)),
-                            )
-                            .child(pill_btn(
-                                theme,
-                                move || MSnipL10n::tr(lang(), "关闭"),
-                                false,
-                                move || toast_msg.set(None),
-                            ))
-                    },
-                )),
+                .child(
+                    view()
+                        .p_5()
+                        .gap_3()
+                        .flex_col()
+                        .child(when(
+                            move || tab.get() == SettingsTab::General,
+                            move || {
+                                general_tab(
+                                    theme,
+                                    cfg,
+                                    lang,
+                                    note_draft,
+                                    pin_rev,
+                                    pins_hidden,
+                                    shelf_open,
+                                    history_rev,
+                                    toast_msg,
+                                    trigger_capture,
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || tab.get() == SettingsTab::Shortcuts,
+                            move || shortcuts_tab(theme, lang, shortcut_status),
+                        ))
+                        .child(when(
+                            move || tab.get() == SettingsTab::AiTranslate,
+                            move || ai_tab(theme, lang),
+                        ))
+                        .child(when(
+                            move || tab.get() == SettingsTab::About,
+                            move || {
+                                about_tab(theme, lang, env_info.clone(), caps.clone(), cfg, toast_msg)
+                            },
+                        ))
+                        // Bottom floating Toast bar
+                        .child(when(
+                            move || toast_msg.get().is_some(),
+                            move || {
+                                let msg = toast_msg.get().unwrap_or_default();
+                                view()
+                                    .px_4()
+                                    .py_2()
+                                    .rounded(px(11.0))
+                                    .border_curve(BorderCurve::Continuous)
+                                    .border_1()
+                                    .border_color(move || to_hsla(theme.geek().border_strong))
+                                    .bg(move || to_hsla(theme.geek().card_bg))
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .transition_all()
+                                    .duration(200.0)
+                                    .child(
+                                        text(msg)
+                                            .text_size(px(12.0))
+                                            .text_color(move || to_hsla(theme.geek().ink_primary)),
+                                    )
+                                    .child(pill_btn(
+                                        theme,
+                                        move || MSnipL10n::tr(lang(), "关闭"),
+                                        false,
+                                        move || toast_msg.set(None),
+                                    ))
+                            },
+                        )),
+                ),
+        )
+}
+
+fn win_ctrl_btn(
+    theme: ThemeSignals,
+    glyph: &'static str,
+    control: WindowControl,
+    danger: bool,
+) -> impl IntoElement {
+    view()
+        .size(px(26.0))
+        .rounded(px(7.0))
+        .border_curve(BorderCurve::Continuous)
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::Pointer)
+        .window_control(control)
+        .hover(move |s| {
+            if danger {
+                s.bg(to_hsla(CoreRgba(0xE81123D8)))
+            } else {
+                s.bg(to_hsla(theme.geek().control_hover))
+            }
+        })
+        .active(|s| s.scale(0.94))
+        .child(
+            text(glyph)
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || to_hsla(theme.geek().ink_secondary)),
         )
 }
 
@@ -213,11 +302,14 @@ fn general_tab(
                         .child(
                             view()
                                 .flex_row()
+                                .p_1()
                                 .gap_1()
-                                .child(pill_btn(
+                                .rounded(px(8.0))
+                                .bg(move || to_hsla(theme.geek().seg_track_bg))
+                                .child(seg_btn(
                                     theme,
                                     move || MSnipL10n::tr(lang(), "暗黑"),
-                                    true,
+                                    move || dark_sig.get(),
                                     move || {
                                         dark_sig.set(true);
                                         cfg.set(ConfigStore::global().update(|c| {
@@ -225,10 +317,10 @@ fn general_tab(
                                         }));
                                     },
                                 ))
-                                .child(pill_btn(
+                                .child(seg_btn(
                                     theme,
                                     move || MSnipL10n::tr(lang(), "明亮"),
-                                    false,
+                                    move || !dark_sig.get(),
                                     move || {
                                         dark_sig.set(false);
                                         cfg.set(ConfigStore::global().update(|c| {

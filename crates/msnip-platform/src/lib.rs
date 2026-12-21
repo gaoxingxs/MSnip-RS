@@ -6,8 +6,19 @@ pub mod config_store;
 pub mod history;
 pub mod save;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use msnip_core::PixelSampler;
+
+type NativeCaptureHook = Box<dyn Fn() -> Option<CapturedFrame> + Send + Sync>;
+static NATIVE_CAPTURE_HOOK: OnceLock<NativeCaptureHook> = OnceLock::new();
+
+/// Registers a fast OS-native screen capture backend (e.g. KDE KWin ScreenShot2 D-Bus
+/// on Linux Wayland) invoked before external CLI fallbacks.
+pub fn register_native_capture_hook(
+    hook: impl Fn() -> Option<CapturedFrame> + Send + Sync + 'static,
+) {
+    let _ = NATIVE_CAPTURE_HOOK.set(Box::new(hook));
+}
 
 pub use clipboard::{
     ClipboardFileBox, ClipboardPayload, build_smart_image_payload, register_native_clipboard_hook,
@@ -68,10 +79,17 @@ impl DesktopEnvironmentInfo {
 
 /// Captures the current screen into an RGBA buffer.
 ///
-/// On KDE Plasma Wayland, invokes non-interactive `spectacle -b -n -f -o <tmp>`
-/// when available (fast, zero dialog); on wlroots falls back to `grim`;
-/// otherwise produces a high-contrast synthetic desktop scene for M0 testing.
+/// Order of preference on Linux:
+/// 1. Registered native hook (e.g. `org.kde.KWin.ScreenShot2` D-Bus pipe, ~25–40ms)
+/// 2. `spectacle -b -n -m -o <tmp.ppm>` / PNG fallback
+/// 3. `grim` on wlroots compositors
+/// 4. Deterministic synthetic scene fallback
 pub fn capture_primary_screen() -> CapturedFrame {
+    if let Some(hook) = NATIVE_CAPTURE_HOOK.get()
+        && let Some(frame) = hook()
+    {
+        return frame;
+    }
     #[cfg(target_os = "linux")]
     {
         if let Some(frame) = try_linux_cli_capture() {
@@ -84,30 +102,103 @@ pub fn capture_primary_screen() -> CapturedFrame {
 #[cfg(target_os = "linux")]
 fn try_linux_cli_capture() -> Option<CapturedFrame> {
     use std::process::Command;
-    let tmp = std::env::temp_dir().join(format!("msnip-m0-cap-{}.png", std::process::id()));
-    let tmp_str = tmp.to_string_lossy().to_string();
+    let pid = std::process::id();
+    let tmp_ppm = std::env::temp_dir().join(format!("msnip-cap-{pid}.ppm"));
+    let tmp_png = std::env::temp_dir().join(format!("msnip-cap-{pid}.png"));
+    let ppm_str = tmp_ppm.to_string_lossy().to_string();
+    let png_str = tmp_png.to_string_lossy().to_string();
 
-    // Try KDE Spectacle first (native zero-prompt on KDE Plasma Wayland), then grim (wlroots)
+    // 1) Fast path on KDE Plasma Wayland: active monitor (`-m`) as uncompressed PPM (zero PNG encode/decode overhead)
+    let _ = std::fs::remove_file(&tmp_ppm);
+    if Command::new("spectacle")
+        .args(["-b", "-n", "-m", "-o", &ppm_str])
+        .output()
+        .is_ok_and(|o| o.status.success() && tmp_ppm.exists())
+    {
+        let decoded = decode_ppm_rgba(&tmp_ppm, "spectacle");
+        let _ = std::fs::remove_file(&tmp_ppm);
+        if decoded.is_some() {
+            return decoded;
+        }
+    }
+    let _ = std::fs::remove_file(&tmp_ppm);
+
+    // 2) Fallback PNG paths: KDE Spectacle (active monitor, then full), then grim (wlroots)
     let candidates: &[(&str, &[&str])] = &[
-        ("spectacle", &["-b", "-n", "-f", "-o", &tmp_str]),
-        ("grim", &[&tmp_str]),
+        ("spectacle", &["-b", "-n", "-m", "-o", &png_str]),
+        ("spectacle", &["-b", "-n", "-f", "-o", &png_str]),
+        ("grim", &[&png_str]),
     ];
 
     for (bin, args) in candidates {
+        let _ = std::fs::remove_file(&tmp_png);
         let ok = Command::new(bin)
             .args(*args)
             .output()
-            .is_ok_and(|o| o.status.success() && tmp.exists());
+            .is_ok_and(|o| o.status.success() && tmp_png.exists());
         if ok {
-            let decoded = decode_png_rgba(&tmp, bin);
-            let _ = std::fs::remove_file(&tmp);
+            let decoded = decode_png_rgba(&tmp_png, bin);
+            let _ = std::fs::remove_file(&tmp_png);
             if decoded.is_some() {
                 return decoded;
             }
         }
     }
-    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&tmp_png);
     None
+}
+
+/// Fast zero-dependency binary PPM (`P6`) decoder (avoids PNG zlib overhead on live screen capture).
+#[cfg(target_os = "linux")]
+fn decode_ppm_rgba(path: &std::path::Path, source: &str) -> Option<CapturedFrame> {
+    let data = std::fs::read(path).ok()?;
+    let mut i = 0usize;
+    let next_token = |i: &mut usize| -> Option<&[u8]> {
+        while *i < data.len() {
+            let b = data[*i];
+            if b.is_ascii_whitespace() {
+                *i += 1;
+            } else if b == b'#' {
+                while *i < data.len() && data[*i] != b'\n' {
+                    *i += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        let start = *i;
+        while *i < data.len() && !data[*i].is_ascii_whitespace() && data[*i] != b'#' {
+            *i += 1;
+        }
+        (*i > start).then(|| &data[start..*i])
+    };
+
+    if next_token(&mut i)? != b"P6" {
+        return None;
+    }
+    let w: usize = std::str::from_utf8(next_token(&mut i)?).ok()?.parse().ok()?;
+    let h: usize = std::str::from_utf8(next_token(&mut i)?).ok()?.parse().ok()?;
+    let maxval: usize = std::str::from_utf8(next_token(&mut i)?).ok()?.parse().ok()?;
+    if w == 0 || h == 0 || maxval != 255 || i >= data.len() {
+        return None;
+    }
+    // Exactly one single whitespace byte separates maxval from raw RGB raster bytes.
+    i += 1;
+    let expected = w.checked_mul(h)?.checked_mul(3)?;
+    let rgb = data.get(i..i + expected)?;
+    let mut rgba = vec![255u8; w * h * 4];
+    for (src, dst) in rgb.chunks_exact(3).zip(rgba.chunks_exact_mut(4)) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+    }
+    Some(CapturedFrame {
+        width: w,
+        height: h,
+        scale_factor: 1.0,
+        rgba: Arc::from(rgba),
+        source_label: format!("Live Desktop ({source})"),
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -155,6 +246,112 @@ fn decode_png_rgba(path: &std::path::Path, source: &str) -> Option<CapturedFrame
         rgba: Arc::from(rgba),
         source_label: format!("Live Desktop ({source})"),
     })
+}
+
+/// Fast `opt-level = 2` swizzle from tightly packed RGBA to Cairo `ARgb32` (little-endian BGRA, alpha = 255).
+pub fn swizzle_rgba_to_bgra_opaque(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
+    let row_bytes = width * 4;
+    for y in 0..height {
+        let srow = &src[y * row_bytes..(y + 1) * row_bytes];
+        let drow = &mut dst[y * dst_stride..y * dst_stride + row_bytes];
+        for (s, d) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
+        }
+    }
+}
+
+/// Fast `opt-level = 2` Qt `QImage::Format` row decoder into tightly packed 8-bit RGBA (alpha = 255).
+pub fn decode_qimage_to_rgba(
+    mut raw: Vec<u8>,
+    width: usize,
+    height: usize,
+    stride: usize,
+    qt_format: u32,
+) -> Option<Vec<u8>> {
+    let row_rgba = width.checked_mul(4)?;
+    let total = row_rgba.checked_mul(height)?;
+
+    match qt_format {
+        // QImage::Format_RGBX8888 (16), Format_RGBA8888 (17), Format_RGBA8888_Premultiplied (18)
+        16 | 17 | 18 => {
+            if stride == row_rgba && raw.len() >= total {
+                raw.truncate(total);
+                if qt_format == 16 {
+                    for px in raw.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                }
+                return Some(raw);
+            }
+            let mut out = vec![255u8; total];
+            for y in 0..height {
+                let src = &raw[y * stride..y * stride + row_rgba];
+                let dst = &mut out[y * row_rgba..(y + 1) * row_rgba];
+                dst.copy_from_slice(src);
+                if qt_format == 16 {
+                    for px in dst.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                }
+            }
+            Some(out)
+        }
+        // QImage::Format_RGB32 (4), Format_ARGB32 (5), Format_ARGB32_Premultiplied (6)
+        4 | 5 | 6 => {
+            let mut out = vec![255u8; total];
+            for y in 0..height {
+                let src = &raw[y * stride..y * stride + row_rgba];
+                let dst = &mut out[y * row_rgba..(y + 1) * row_rgba];
+                for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+            }
+            Some(out)
+        }
+        // QImage::Format_RGB888 (13)
+        13 => {
+            let row_rgb = width.checked_mul(3)?;
+            let mut out = vec![255u8; total];
+            for y in 0..height {
+                let src = &raw[y * stride..y * stride + row_rgb];
+                let dst = &mut out[y * row_rgba..(y + 1) * row_rgba];
+                for (s, d) in src.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                }
+            }
+            Some(out)
+        }
+        // QImage::Format_BGR888 (24)
+        24 => {
+            let row_rgb = width.checked_mul(3)?;
+            let mut out = vec![255u8; total];
+            for y in 0..height {
+                let src = &raw[y * stride..y * stride + row_rgb];
+                let dst = &mut out[y * row_rgba..(y + 1) * row_rgba];
+                for (s, d) in src.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 /// Deterministic high-DPI mock desktop scene (cards, sidebar, buttons, code pane)
