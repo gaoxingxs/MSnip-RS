@@ -5,18 +5,25 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use msnip_replay::{
-    ReferenceBackendFactory, ReplayError, ReplayOptions, SuiteSummary, check_desktop_image,
-    run_corpus, run_replay_self_test, run_synthetic_suite,
+    ReferenceBackendFactory, ReplayError, ReplayOptions, ScrollContextBackendFactory, SuiteSummary,
+    check_desktop_image, run_corpus, run_replay_self_test, run_synthetic_suite,
 };
 
 const USAGE: &str = "\
-msnip-replay --synthetic-126 [--filter SUBSTR] [--mode full,short,short-top,short-bottom] [--traj gentle,fast,updown,auto,tail] [--report JSON] [--expect-cases N]
-msnip-replay [--corpus <DIR> | <DIR>] [--filter SUBSTR] [--mode full,short,short-top,short-bottom] [--traj gentle,fast,updown,auto,tail] [--compare | --save-golden] [--dump NAME/TRAJ/MODE] [--dump-to PNG] [--report JSON] [--expect-cases N]
+msnip-replay --synthetic-126 [--backend core|reference] [--filter SUBSTR] [--mode full,short,short-top,short-bottom] [--traj gentle,fast,updown,auto,tail] [--report JSON] [--expect-cases N]
+msnip-replay [--corpus <DIR> | <DIR>] [--backend core|reference] [--filter SUBSTR] [--mode full,short,short-top,short-bottom] [--traj gentle,fast,updown,auto,tail] [--compare | --save-golden] [--dump NAME/TRAJ/MODE] [--dump-to PNG] [--report JSON] [--expect-cases N]
 msnip-replay --self-test
 msnip-replay --desktop-1x <CASE> <PNG>";
 
-fn parse_options(args: &[String]) -> Result<ReplayOptions, ReplayError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendKind {
+    Core,
+    Reference,
+}
+
+fn parse_options(args: &[String]) -> Result<(ReplayOptions, BackendKind), ReplayError> {
     let mut opts = ReplayOptions::default();
+    let mut backend = BackendKind::Core;
     let mut i = 0usize;
     if let Some(first) = args.first()
         && !first.starts_with("--")
@@ -39,6 +46,17 @@ fn parse_options(args: &[String]) -> Result<ReplayOptions, ReplayError> {
         i += 1;
         match flag {
             "--synthetic-126" => opts.synthetic_126 = true,
+            "--backend" => {
+                backend = match next_val(flag, &mut i)?.as_str() {
+                    "core" => BackendKind::Core,
+                    "reference" => BackendKind::Reference,
+                    other => {
+                        return Err(ReplayError::new(format!(
+                            "未知 backend {other}（应为 core 或 reference）"
+                        )));
+                    }
+                };
+            }
             "--corpus" => opts.root = PathBuf::from(next_val(flag, &mut i)?),
             "--filter" => opts.filter = Some(next_val(flag, &mut i)?),
             "--mode" => {
@@ -71,7 +89,7 @@ fn parse_options(args: &[String]) -> Result<ReplayOptions, ReplayError> {
         }
     }
     opts.validate()?;
-    Ok(opts)
+    Ok((opts, backend))
 }
 
 fn print_summary(summary: &SuiteSummary, compare: bool) -> bool {
@@ -147,12 +165,24 @@ fn run_cli(args: &[String]) -> Result<bool, ReplayError> {
         println!("{msg}");
         return Ok(true);
     }
-    let opts = parse_options(args)?;
-    let factory = ReferenceBackendFactory::default();
-    let summary = if opts.synthetic_126 {
-        run_synthetic_suite(&opts, &factory, true)?
-    } else {
-        run_corpus(&opts, &factory, true)?
+    let (opts, backend) = parse_options(args)?;
+    let summary = match backend {
+        BackendKind::Core => {
+            let factory = ScrollContextBackendFactory;
+            if opts.synthetic_126 {
+                run_synthetic_suite(&opts, &factory, true)?
+            } else {
+                run_corpus(&opts, &factory, true)?
+            }
+        }
+        BackendKind::Reference => {
+            let factory = ReferenceBackendFactory::default();
+            if opts.synthetic_126 {
+                run_synthetic_suite(&opts, &factory, true)?
+            } else {
+                run_corpus(&opts, &factory, true)?
+            }
+        }
     };
     Ok(print_summary(&summary, opts.compare))
 }

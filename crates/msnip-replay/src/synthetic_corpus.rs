@@ -375,8 +375,9 @@ fn build_archetype_page(archetype: PageArchetype) -> Raster {
         }
         PageArchetype::SparseBlankGap => {
             let mut page = Raster::solid(SYNTHETIC_WIDTH, 1560, [255, 255, 255, 255]);
-            // Three rich content islands separated by large ~220px blank white gaps.
-            for &(start, end, seed) in &[(20usize, 380usize, 14_000u32), (610, 960, 14_200), (1180, 1520, 14_400)] {
+            // Three rich content islands separated by ~170px blank white gaps (wider than the
+            // 120px `short` selection, yet bridgeable by the 400px context band on `fast` steps).
+            for &(start, end, seed) in &[(20usize, 420usize, 14_000u32), (590, 990, 14_200), (1150, 1540, 14_400)] {
                 let mut y = start as isize;
                 let mut i = 0u32;
                 while (y as usize) + 22 < end {
@@ -389,12 +390,16 @@ fn build_archetype_page(archetype: PageArchetype) -> Raster {
         }
         PageArchetype::InsetCardPanel => {
             let mut page = build_article_page(1440, 1500, false);
-            // Outer margin landmarks on left/right + large inset card frame at y = 180..420.
-            page.fill_rect(54, 180, 252, 240, 244, 247, 253);
-            page.fill_rect(54, 180, 252, 2, 168, 184, 214);
-            page.fill_rect(54, 418, 252, 2, 168, 184, 214);
-            page.fill_rect(54, 180, 2, 240, 168, 184, 214);
-            page.fill_rect(304, 180, 2, 240, 168, 184, 214);
+            // Clear clean paper around the inset card (y = 176..424) so `ScrollInsetPanel::visible`
+            // can trace the card's vertical/horizontal edges, then place outer-page margin landmarks
+            // cleanly outside the card borders (matching `ScrollInsetPanelTests.swift`).
+            page.fill_rect(0, 176, SYNTHETIC_WIDTH as isize, 248, 252, 252, 254);
+            for (idx, my) in (184..416).step_by(32).enumerate() {
+                draw_text_line(&mut page, 8, my as isize, 3, 15_200 + idx as u32, [46, 52, 64]);
+                draw_text_line(&mut page, 316, my as isize, 3, 15_300 + idx as u32, [46, 52, 64]);
+            }
+            // Large solid-filled inset card frame at x = 54..306, y = 180..420 (contrast >= 18 vs paper).
+            page.fill_rect(54, 180, 252, 240, 226, 232, 242);
             page
         }
         PageArchetype::HorizontalWideTimeline => {
@@ -560,7 +565,10 @@ fn build_schedule(
         }
     }
 
-    // Build `(offset, timestamp_sec, last_input_sec)` tuples.
+    // For ModalLoginDismiss, inject a 6-frame (> 1.0s) idle window right after frame 1
+    // while the modal pops up and dismisses.
+    // For InsetCardPanel, insert one settled frame at the starting offset right after frame 1's
+    // independent card motion (matching `ScrollInsetPanelTests.swift`), before scrolling begins.
     let mut schedule = Vec::with_capacity(offsets.len() + 6);
     let mut t = 0.0_f64;
     let mut last_input = 0.0_f64;
@@ -569,8 +577,10 @@ fn build_schedule(
             last_input = t;
         }
         schedule.push((off, t, last_input));
-        // For ModalLoginDismiss, inject a 6-frame (> 1.0s) idle window right after frame 1
-        // while the modal pops up and dismisses.
+        if archetype == PageArchetype::InsetCardPanel && i == 1 && traj != "auto" && traj != "tail" {
+            t += 0.20;
+            schedule.push((off, t, last_input));
+        }
         if archetype == PageArchetype::ModalLoginDismiss && i == 1 && traj != "auto" && traj != "tail" {
             for _ in 0..6 {
                 t += 0.25;
@@ -720,8 +730,10 @@ fn render_vertical_frame(
             frame.px[..bytes].copy_from_slice(&top_bar.px);
         }
         PageArchetype::InsetCardPanel => {
-            // Inside the inset card (page y = 184..416, x = 58..302), render card content shifting subtly.
-            let card_shift = (frame_idx * 5) % 24;
+            // Inside the inset card (page y = 184..416, x = 58..302), shift the card independently
+            // on frame 1 (while the outer page is stationary) to verify `ScrollInsetPanel` blocks
+            // card-only motion, then return to resting offset before the page scrolls.
+            let card_shift = if frame_idx == 1 { 14 } else { 0 };
             for line in 0..8usize {
                 let py = 196 + line * 24 + card_shift;
                 if py + 12 < 414 {

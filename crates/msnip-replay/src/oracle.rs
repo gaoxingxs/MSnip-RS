@@ -150,6 +150,10 @@ pub trait ReplayStitcherBackend {
     /// Ingests one captured feed frame and returns the step outcome.
     fn ingest(&mut self, input: ReplayFrameInput<'_>) -> StitchStepOutcome;
 
+    /// Marks the start of a user push against a page end (`at_end == false` top/left, `true` bottom/right),
+    /// matching `ScrollContextStitcher::edge_mark` so subsequent rubber-band bounces can settle cleanly.
+    fn begin_edge_push(&mut self, _at_end: bool) {}
+
     /// Confirms that the user is pushing past a page end (`at_end == false` top/left, `true` bottom/right).
     fn confirm_edge(&mut self, at_end: bool) -> EdgeCheckOutcome;
 

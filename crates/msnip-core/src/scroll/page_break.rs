@@ -805,7 +805,10 @@ impl ScrollOutputLayout {
         axis: ScrollStitchAxis,
     ) -> RenderPlan {
         let mut layers = Vec::new();
-        let mut collect = |page: &ScrollPageCanvas, offset: i32, visible: Range<i32>| {
+        let collect = |layers: &mut Vec<RenderLayer>,
+                       page: &ScrollPageCanvas,
+                       offset: i32,
+                       visible: Range<i32>| {
             let clip_lo = visible.start.clamp(window.start, window.end);
             let clip_hi = visible.end.clamp(clip_lo, window.end);
             if clip_lo >= clip_hi {
@@ -817,15 +820,18 @@ impl ScrollOutputLayout {
             } else {
                 Some(clipped.clone())
             };
-            page.visit((clipped.start - offset)..(clipped.end - offset), |image, top| {
-                let y = top + offset;
-                let h = image.height as i32;
-                layers.push(RenderLayer {
-                    image: Some(image),
-                    range: y..(y + h),
-                    clip: clip.clone(),
-                });
-            });
+            page.visit(
+                (clipped.start - offset)..(clipped.end - offset),
+                |image, top| {
+                    let y = top + offset;
+                    let h = image.height as i32;
+                    layers.push(RenderLayer {
+                        image: Some(image),
+                        range: y..(y + h),
+                        clip: clip.clone(),
+                    });
+                },
+            );
         };
 
         let mut remaining = self.rows.clone();
@@ -836,6 +842,7 @@ impl ScrollOutputLayout {
             let head = remaining.start..cut.start;
             let tail = cut.end..remaining.end;
             collect(
+                &mut layers,
                 &join.page,
                 join.shift,
                 if join.above { head.clone() } else { tail.clone() },
@@ -849,7 +856,7 @@ impl ScrollOutputLayout {
             }
             remaining = if join.above { tail } else { head };
         }
-        collect(&self.main, 0, remaining);
+        collect(&mut layers, &self.main, 0, remaining);
 
         RenderPlan {
             width: self.main.width(),

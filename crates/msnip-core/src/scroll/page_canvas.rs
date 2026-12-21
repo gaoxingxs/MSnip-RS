@@ -633,8 +633,8 @@ impl ScrollPageCanvas {
         };
         if top <= self.low.view.top
             || top >= self.high.view.top
-            || top + body.start as i32 < origin
-            || top + body.end as i32 > cursor
+            || (top + body.start as i32) < origin
+            || (top + body.end as i32) > cursor
         {
             return LandmarkLocation::Ambiguous;
         }
@@ -1200,14 +1200,16 @@ impl ScrollPageCanvas {
         F: FnMut(Arc<RgbaFrame>, i32),
     {
         let h = self.height();
-        let overlaps = |a: &Range<i32>, b: &Range<i32>| !a.is_empty() && !b.is_empty() && a.start < b.end && b.start < a.end;
-        let mut add = |image: Arc<RgbaFrame>, y: i32| {
+        let overlaps = |a: &Range<i32>, b: &Range<i32>| {
+            !a.is_empty() && !b.is_empty() && a.start < b.end && b.start < a.end
+        };
+        let add = |draw: &mut F, image: Arc<RgbaFrame>, y: i32| {
             let r = y..(y + image.height as i32);
             if overlaps(&rows, &r) {
                 draw(image, y);
             }
         };
-        let mut fixed = |frame: &TrackedFrame, from_y: usize, count: usize, dest: i32| {
+        let fixed = |draw: &mut F, frame: &TrackedFrame, from_y: usize, count: usize, dest: i32| {
             if count == 0 {
                 return;
             }
@@ -1221,35 +1223,36 @@ impl ScrollPageCanvas {
         };
 
         if !self.started {
-            add(Arc::clone(&self.low.view.digest.image), self.low.view.top);
+            add(&mut draw, Arc::clone(&self.low.view.digest.image), self.low.view.top);
         } else {
             let a = (self.low.key.top + self.seam as i32 - self.low.view.top).max(0) as usize;
             let b = (self.high.key.top + self.seam as i32 - self.high.view.top).clamp(0, h as i32)
                 as usize;
             if let Some(ref head) = self.low.cap {
-                add(Arc::clone(head), self.low.view.top);
+                add(&mut draw, Arc::clone(head), self.low.view.top);
             } else {
-                fixed(&self.low.view, 0, a, self.low.view.top);
+                fixed(&mut draw, &self.low.view, 0, a, self.low.view.top);
             }
             let mut y = self.low.key.top + self.seam as i32;
             for strip in &self.middle.strips {
-                add(Arc::clone(&strip.image), y);
+                add(&mut draw, Arc::clone(&strip.image), y);
                 y += strip.image.height as i32;
             }
             if let Some(ref tail) = self.high.cap {
-                add(Arc::clone(tail), y);
+                add(&mut draw, Arc::clone(tail), y);
             } else {
-                fixed(&self.high.view, b, h.saturating_sub(b), y);
+                fixed(&mut draw, &self.high.view, b, h.saturating_sub(b), y);
             }
         }
 
         let r = self.range();
         if self.low.reached || self.clipped_head > 0 {
-            fixed(&self.low.view, 0, self.mask.top, r.start);
+            fixed(&mut draw, &self.low.view, 0, self.mask.top, r.start);
         }
         if self.high.reached || self.clipped_tail > 0 || self.high.late_footer > 0 {
             let footer = self.mask.bottom.max(self.high.late_footer);
             fixed(
+                &mut draw,
                 &self.high.view,
                 h.saturating_sub(footer),
                 footer,
@@ -1257,10 +1260,10 @@ impl ScrollPageCanvas {
             );
         }
         if let Some(ref head) = self.low.extra {
-            add(Arc::clone(head), r.start - head.height as i32);
+            add(&mut draw, Arc::clone(head), r.start - head.height as i32);
         }
         if let Some(ref tail) = self.high.extra {
-            add(Arc::clone(tail), r.end);
+            add(&mut draw, Arc::clone(tail), r.end);
         }
     }
 }

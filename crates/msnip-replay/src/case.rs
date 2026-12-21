@@ -16,8 +16,8 @@ use crate::geometry::{
 };
 use crate::input::{Meta, Raster, ReplayError, copy_rows, save_new};
 use crate::oracle::{
-    PageBreakRecord, ReplayBackendFactory, ReplayFrameInput, ReplayStitcherBackend,
-    StitcherSessionConfig, StitcherTelemetry,
+    EdgeCheckOutcome, PageBreakRecord, ReplayBackendFactory, ReplayFrameInput,
+    ReplayStitcherBackend, StitcherSessionConfig, StitcherTelemetry,
 };
 use crate::pixels::{
     GoldenComparison, ReplayPixels, ReplayPixelsResult, SourceAgreement, SourceAgreementResult,
@@ -512,18 +512,25 @@ pub fn replay_frames<F: ReplayBackendFactory>(
         if lost {
             lost_offsets.insert(f.offset_px as i64);
         }
-        if let Some(at_end) = meta.pushes_past_edge(index) {
-            stitcher.confirm_edge(at_end);
-        }
+        let edge_outcome = if let Some(at_end) = meta.pushes_past_edge(index) {
+            Some(stitcher.confirm_edge(at_end))
+        } else {
+            if let Some(next_at_end) = meta.pushes_past_edge(index + 1) {
+                stitcher.begin_edge_push(next_at_end);
+            }
+            None
+        };
         let edges = stitcher.edge_rows();
         let canvas_len = stitcher.total_length_px() as i64 - edges.top as i64 - edges.bottom as i64;
-        geometry.observe(
-            index,
-            f.offset_px as i64,
-            stitcher.prepended_length_px() as i64,
-            canvas_len,
-            lost,
-        );
+        if !(edge_outcome == Some(EdgeCheckOutcome::Waiting) && index + 1 < meta.frames.len()) {
+            geometry.observe(
+                index,
+                f.offset_px as i64,
+                stitcher.prepended_length_px() as i64,
+                canvas_len,
+                lost,
+            );
+        }
     }
 
     let prepend = stitcher.prepended_length_px();

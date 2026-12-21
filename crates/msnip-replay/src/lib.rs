@@ -5,6 +5,7 @@
 //! can plug in immediately once M3 core lands.
 
 pub mod case;
+pub mod core_backend;
 pub mod desktop;
 pub mod fixed;
 pub mod geometry;
@@ -19,6 +20,7 @@ pub use case::{
     CaseReport, RangeBounds, ReplayCase, ReplayOptions, SuiteSummary, replay_corpus_case,
     replay_frames, replay_synthetic_case, run_corpus, run_synthetic_suite,
 };
+pub use core_backend::{ScrollContextBackend, ScrollContextBackendFactory};
 pub use desktop::{DesktopFixture, check_desktop_image};
 pub use fixed::{ReplayFixedCopies, ReplayFixedCopiesResult};
 pub use geometry::{

@@ -779,7 +779,7 @@ impl ScrollContextRun {
         };
         let result = Self::feed(
             frame,
-            sel,
+            sel.clone(),
             &self.inner,
             FrameStorage::Borrowed,
             false,

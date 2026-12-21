@@ -765,6 +765,22 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_126_real_scroll_context_stitcher_pass() {
+        let opts = ReplayOptions {
+            synthetic_126: true,
+            expect: Some(126),
+            ..ReplayOptions::default()
+        };
+        let summary = run_synthetic_suite(&opts, &crate::ScrollContextBackendFactory, false)
+            .expect("126-case suite must run on real ScrollContextStitcher");
+        assert_eq!(summary.total, 126);
+        assert_eq!(summary.passed, 126, "all 126 synthetic cases must pass on ScrollContextStitcher");
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.total_bad_rows, 0);
+        assert_eq!(summary.unverified_composite_cases, 0);
+    }
+
+    #[test]
     fn ground_truth_oracle_sanity_and_horizontal_axis() {
         // Plain dense article without overlays should match ground truth pixel-for-pixel.
         let sc = generate_synthetic_case(PageArchetype::TallHighDensityArticle, "updown", "full")
