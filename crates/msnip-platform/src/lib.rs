@@ -6,6 +6,7 @@ pub mod config_store;
 pub mod history;
 pub mod ocr_backends;
 pub mod save;
+pub mod vision_worker;
 
 use std::sync::{Arc, OnceLock};
 use msnip_core::PixelSampler;
@@ -35,6 +36,11 @@ pub use ocr_backends::{
 };
 pub use save::{
     default_save_directory, ensure_linux_desktop_entry, local_timestamp_parts, quick_save_image,
+};
+pub use vision_worker::{
+    VISION_WORKER_IDLE_ENV, VisionWorkerHost, VisionWorkerHostConfig, execute_vision_request,
+    resolve_worker_idle_timeout_ms, run_vision_worker_stdio, run_vision_worker_stdio_and_exit,
+    top_left_to_vision_rect,
 };
 
 /// A frozen display capture in 8-bit RGBA (top-left origin).

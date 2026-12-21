@@ -2268,30 +2268,35 @@ fn post_https_via_curl(
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), BackendError> {
     let max_time = timeout.as_secs().max(1).to_string();
-    let mut args = vec![
-        "-sS".to_string(),
-        "-X".to_string(),
-        "POST".to_string(),
-        "--max-time".to_string(),
-        max_time,
-        "-H".to_string(),
-        "Content-Type: application/json".to_string(),
-        "--data-binary".to_string(),
-        "@-".to_string(),
-        "-w".to_string(),
-        "\n%{http_code}".to_string(),
-    ];
-    if !api_key.trim().is_empty() {
-        args.push("-H".to_string());
-        args.push(format!("Authorization: Bearer {}", api_key.trim()));
+    // Pass Authorization header and JSON body via `-K -` stdin config so neither the API key
+    // nor request payload ever appear in `/proc/<pid>/cmdline` or on disk.
+    let body_str = String::from_utf8_lossy(body);
+    let mut cfg = String::with_capacity(body_str.len() + 256);
+    cfg.push_str("header = \"Content-Type: application/json\"\n");
+    let trimmed_key = api_key.trim();
+    if !trimmed_key.is_empty() {
+        let escaped_key = escape_curl_config_value(trimmed_key);
+        cfg.push_str(&format!("header = \"Authorization: Bearer {escaped_key}\"\n"));
     }
-    args.push(url.to_string());
+    let escaped_body = escape_curl_config_value(&body_str);
+    cfg.push_str(&format!("data-raw = \"{escaped_body}\"\n"));
 
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let args = [
+        "-sS",
+        "-X",
+        "POST",
+        "--max-time",
+        &max_time,
+        "-K",
+        "-",
+        "-w",
+        "\n%{http_code}",
+        url,
+    ];
     let out = run_piped_command(
         "curl",
-        &arg_refs,
-        Some(body.to_vec()),
+        &args,
+        Some(cfg.into_bytes()),
         timeout + Duration::from_secs(2),
         DEFAULT_MAX_STDOUT_BYTES,
     )?;
@@ -2312,6 +2317,21 @@ fn post_https_via_curl(
         .parse::<u16>()
         .map_err(|_| BackendError::InvalidResponse("invalid curl HTTP status".into()))?;
     Ok((status, out.stdout[..nl].to_vec()))
+}
+
+fn escape_curl_config_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 // ============================================================================

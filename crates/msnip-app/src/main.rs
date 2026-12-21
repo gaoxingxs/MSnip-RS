@@ -46,6 +46,13 @@ fn register_linux_components(components: &platform::Components) {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> impl std::process::Termination {
+    // Isolated offline Vision subprocess (`--vision-worker`):
+    // MUST run before env_logger / GTK / NSH / desktop-entry setup so it runs headlessly
+    // with minimal RSS, zero display connections, zero temp files, and exits cleanly after 25s idle.
+    if std::env::args().any(|a| a == "--vision-worker") {
+        msnip_platform::vision_worker::run_vision_worker_stdio_and_exit();
+    }
+
     env_logger::init();
 
     #[cfg(target_os = "linux")]

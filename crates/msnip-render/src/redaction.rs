@@ -366,6 +366,46 @@ pub fn redact_normalized_rects_in_place(
     redact_rgba_in_place(rgba, width, height, &masks, options)
 }
 
+/// Convenience one-click redaction bridge for `VisionWorkerResponse::sensitive_boxes`
+/// (which use Vision bottom-left `[0..1]` normalized coordinates).
+pub fn redact_vision_boxes(
+    image: &RgbaImage,
+    sensitive_boxes: &[Rect],
+    options: RedactionOptions,
+) -> RgbaImage {
+    let masks: Vec<RedactionMask> = sensitive_boxes
+        .iter()
+        .copied()
+        .map(RedactionMask::NormalizedBottomLeft)
+        .collect();
+    redact_image(image, &masks, options)
+}
+
+/// Converts `VisionWorkerResponse::sensitive_boxes` (Vision bottom-left `[0..1]`) directly
+/// into undoable [`msnip_core::Annotation`] items.
+pub fn build_vision_redaction_annotations(
+    sensitive_boxes: &[Rect],
+    image_size: (usize, usize),
+    canvas_origin: Point,
+    scale_factor: f64,
+    options: RedactionOptions,
+    source_image: Option<&RgbaImage>,
+) -> Vec<Annotation> {
+    let masks: Vec<RedactionMask> = sensitive_boxes
+        .iter()
+        .copied()
+        .map(RedactionMask::NormalizedBottomLeft)
+        .collect();
+    build_redaction_annotations(
+        &masks,
+        image_size,
+        canvas_origin,
+        scale_factor,
+        options,
+        source_image,
+    )
+}
+
 /// Converts detected sensitive masks into undoable [`msnip_core::Annotation`] items.
 ///
 /// Mapping:
@@ -570,16 +610,12 @@ fn apply_mosaic_rect(
                     n += 1;
                 }
             }
-            let avg = if n == 0 {
-                [0, 0, 0, 255]
-            } else {
-                [
-                    (sum[0] / n) as u8,
-                    (sum[1] / n) as u8,
-                    (sum[2] / n) as u8,
-                    (sum[3] / n) as u8,
-                ]
-            };
+            let avg = [
+                sum[0].checked_div(n).unwrap_or(0) as u8,
+                sum[1].checked_div(n).unwrap_or(0) as u8,
+                sum[2].checked_div(n).unwrap_or(0) as u8,
+                sum[3].checked_div(n).unwrap_or(255) as u8,
+            ];
 
             for py in by..by_end {
                 let row = py * width * 4;
