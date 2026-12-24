@@ -1,6 +1,8 @@
 # MSnip-RS
 
-Cross-platform native rewrite of [MSnip](https://github.com/xy-tuoren/MSnip) built with **Pure Rust + Native Shell (`nsh.dev`)**, targeting **macOS (AppKit), Windows (Win32 + Direct2D), and Linux (GTK 4 / Wayland & X11)**.
+Native Rust rewrite of [MSnip](https://github.com/xy-tuoren/MSnip) built with **Pure Rust + Native Shell (`nsh.dev`)**.
+
+> **Implementation status**: the capture surface, clipboard, desktop integration and vision backends are currently implemented on **Linux (GTK 4 / Wayland & X11)** only. macOS and Windows currently keep the workspace compiling, but native capture/clipboard components are not registered yet. Long-shot capture and recording/translation are still unimplemented.
 
 ## Architecture (M0 Prototype)
 

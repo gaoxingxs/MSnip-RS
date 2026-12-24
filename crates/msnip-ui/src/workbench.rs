@@ -55,10 +55,10 @@ fn sleep_ms(ms: u64) -> impl Future<Output = ()> {
     Sleep { done }
 }
 
-/// Inline monochrome viewfinder SVG template icon for the system tray.
+/// Inline monochrome 22x22 M-viewfinder SVG template icon for the system tray.
 /// Automatically rasterized at 16/24/32px ARGB32 `IconPixmap` on Linux StatusNotifierItem
-/// and tinted white/black to match the desktop panel color scheme.
-const MSNIP_TRAY_ICON_URI: &str = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIzMiIgaGVpZ2h0PSIzMiIgdmlld0JveD0iMCAwIDMyIDMyIiBmaWxsPSJub25lIj48cGF0aCBkPSJNNSAxMlY4YTMgMyAwIDAgMSAzLTNoNE0yMCA1aDRhMyAzIDAgMCAxIDMgM3Y0TTI3IDIwdjRhMyAzIDAgMCAxLTMgM2gtNE0xMiAyN0g4YTMgMyAwIDAgMS0zLTN2LTQiIHN0cm9rZT0iIzAwMCIgc3Ryb2tlLXdpZHRoPSIyLjgiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjxyZWN0IHg9IjExIiB5PSIxMSIgd2lkdGg9IjEwIiBoZWlnaHQ9IjEwIiByeD0iMi4yIiBzdHJva2U9IiMwMDAiIHN0cm9rZS13aWR0aD0iMi4yIi8+PGNpcmNsZSBjeD0iMTYiIGN5PSIxNiIgcj0iMi4yIiBmaWxsPSIjMDAwIi8+PC9zdmc+";
+/// (GNOME AppIndicator, KDE Plasma, Waybar, XFCE) and tinted white/black to match the panel.
+const MSNIP_TRAY_ICON_URI: &str = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyMiIgaGVpZ2h0PSIyMiIgdmlld0JveD0iMCAwIDIyIDIyIiBmaWxsPSJub25lIj48cGF0aCBkPSJNMyA3VjVhMiAyIDAgMCAxIDItMmgyTTE1IDNoMmEyIDIgMCAwIDEgMiAydjJNMTkgMTV2MmEyIDIgMCAwIDEtMiAyaC0yTTcgMTlINWEyIDIgMCAwIDEtMi0ydi0yIiBzdHJva2U9IiMwMDAiIHN0cm9rZS13aWR0aD0iMiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+PHBhdGggZD0iTTcgMTVWNy41TDExIDEyTDE1IDcuNVYxNSIgc3Ryb2tlPSIjMDAwIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjwvc3ZnPg==";
 
 use crate::capture_session::{CaptureSessionStore, ToolbarUiState};
 use crate::latex_panel::{LatexPanelState, latex_panel_window};
@@ -92,7 +92,11 @@ pub fn App() -> impl IntoElement {
     let ocr_state = signal(OcrPanelState::default());
     let silent_ocr_toast = signal(SilentOcrToastState::default());
     let latex_state = signal(LatexPanelState::default());
-    let shortcut_status = signal(String::from("正在注册 Alt+A…"));
+    let shortcut_status = signal(if initial_cfg.hotkeys_enabled {
+        String::from("正在注册 Alt+A…")
+    } else {
+        String::from("全局热键已关闭")
+    });
     let env_info = DesktopEnvironmentInfo::detect();
     let caps = runtime_capabilities();
     let lang = move || {
@@ -187,17 +191,19 @@ pub fn App() -> impl IntoElement {
     );
 
     // Global Shortcuts (`Alt+A` capture, `Alt+Q` shelf, `Alt+T` toggle pins)
-    let cap_ans = register_global_shortcut("alt+a", move || trigger_capture_instant(true));
-    let _shelf_ans = register_global_shortcut("alt+q", move || shelf_open.update(|v| *v = !*v));
-    let _pins_ans = register_global_shortcut("alt+t", move || pins_hidden.update(|v| *v = !*v));
-    spawn(async move {
-        let ok = cap_ans.await;
-        shortcut_status.set(if ok {
-            "Alt+A 已就绪".into()
-        } else {
-            "Alt+A 待系统授权或被占用".into()
+    if initial_cfg.hotkeys_enabled {
+        let cap_ans = register_global_shortcut("alt+a", move || trigger_capture_instant(true));
+        let _shelf_ans = register_global_shortcut("alt+q", move || shelf_open.update(|v| *v = !*v));
+        let _pins_ans = register_global_shortcut("alt+t", move || pins_hidden.update(|v| *v = !*v));
+        spawn(async move {
+            let ok = cap_ans.await;
+            shortcut_status.set(if ok {
+                "Alt+A 已就绪".into()
+            } else {
+                "Alt+A 待系统授权或被占用".into()
+            });
         });
-    });
+    }
 
     // 1) 4-Tab Geek Settings Center Window (app-drawn sleek window controls)
     let mut main_attrs = WindowAttributes::default();

@@ -194,7 +194,7 @@ pub fn settings_center_view(
                         ))
                         .child(when(
                             move || tab.get() == SettingsTab::AiTranslate,
-                            move || ai_tab(theme, cfg, lang),
+                            move || ai_tab(theme, cfg, lang, toast_msg),
                         ))
                         .child(when(
                             move || tab.get() == SettingsTab::About,

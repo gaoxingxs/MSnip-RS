@@ -77,7 +77,9 @@ pub fn ai_tab(
     theme: ThemeSignals,
     cfg: Signal<AppConfig>,
     lang: impl Fn() -> ResolvedLanguage + Copy + 'static,
+    toast_msg: Signal<Option<String>>,
 ) -> impl IntoElement {
+    let ocr_dep_state = signal(msnip_platform::probe_ocr_dependency_guidance());
     let mut ocr_engine_row = view().flex_row().flex_wrap().gap_1();
     for engine in OCREngineKind::ALL {
         ocr_engine_row = ocr_engine_row.child(seg_btn(
@@ -232,7 +234,151 @@ pub fn ai_tab(
                                     },
                                 )),
                         ),
-                ),
+                )
+                .child(dynamic(move || {
+                    let (status, guidance) = ocr_dep_state.get();
+                    if let Some(guide) = guidance {
+                        let primary_cmd = guide.primary_command.clone();
+                        let copy_cmd = primary_cmd.clone();
+                        let mut rows = view().flex_col().gap_1();
+                        for item in &guide.all_platforms {
+                            let platform = item.platform.to_owned();
+                            let cmd = item.command.to_owned();
+                            let cmd_copy = cmd.clone();
+                            rows = rows.child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(5.0))
+                                    .bg(move || to_hsla(theme.geek().control_bg))
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .flex_col()
+                                            .child(
+                                                text(platform)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(move || {
+                                                        to_hsla(theme.geek().ink_secondary)
+                                                    }),
+                                            )
+                                            .child(
+                                                text(cmd)
+                                                    .text_size(px(11.0))
+                                                    .text_color(move || {
+                                                        to_hsla(theme.geek().ink_primary)
+                                                    }),
+                                            ),
+                                    )
+                                    .child(pill_btn(
+                                        theme,
+                                        || "复制".to_owned(),
+                                        false,
+                                        move || {
+                                            let _ = msnip_platform::write_text_clipboard(&cmd_copy);
+                                            toast_msg.set(Some("已复制安装命令".into()));
+                                        },
+                                    )),
+                            );
+                        }
+                        view()
+                            .p_3()
+                            .rounded(px(9.0))
+                            .border_1()
+                            .border_color(move || to_hsla(theme.geek().accent))
+                            .bg(move || to_hsla(theme.geek().accent_soft))
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        text(guide.headline)
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || to_hsla(theme.geek().ink_primary)),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .gap_1()
+                                            .child(primary_btn(
+                                                theme,
+                                                move || {
+                                                    format!("复制 {} 命令", guide.detected_platform)
+                                                },
+                                                move || {
+                                                    let _ = msnip_platform::write_text_clipboard(
+                                                        &copy_cmd,
+                                                    );
+                                                    toast_msg
+                                                        .set(Some("已复制当前系统安装命令".into()));
+                                                },
+                                            ))
+                                            .child(pill_btn(
+                                                theme,
+                                                || "重新检测".to_owned(),
+                                                false,
+                                                move || {
+                                                    ocr_dep_state.set(
+                                                        msnip_platform::probe_ocr_dependency_guidance(),
+                                                    );
+                                                    toast_msg.set(Some("已重新检测 OCR 语言包".into()));
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.0))
+                                    .bg(move || to_hsla(theme.geek().input_bg))
+                                    .child(
+                                        text(primary_cmd)
+                                            .text_size(px(11.5))
+                                            .text_color(move || to_hsla(theme.geek().accent)),
+                                    ),
+                            )
+                            .child(rows)
+                    } else {
+                        let summary = status
+                            .map(|s| format!("本地离线 OCR 已就绪 · Tesseract ({})", s.language_spec))
+                            .unwrap_or_else(|| "本地离线 OCR 已就绪".to_owned());
+                        view()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(8.0))
+                            .bg(move || to_hsla(theme.geek().control_bg))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                text(summary)
+                                    .text_size(px(11.5))
+                                    .text_color(move || to_hsla(theme.geek().ink_secondary)),
+                            )
+                            .child(pill_btn(
+                                theme,
+                                || "重新检测".to_owned(),
+                                false,
+                                move || {
+                                    ocr_dep_state.set(
+                                        msnip_platform::probe_ocr_dependency_guidance(),
+                                    );
+                                    toast_msg.set(Some("已重新检测 OCR 语言包".into()));
+                                },
+                            ))
+                    }
+                })),
         )
         // Card 2: LaTeX Formula Recognition
         .child(

@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use msnip_core::Rect;
@@ -167,23 +167,84 @@ fn run_ocr_op(
     VisionWorkerResponse::new(merged_obs, Vec::new(), Vec::new(), merged_barcodes)
 }
 
+fn shared_ocr_engine(exact_code_mode: bool) -> &'static TesseractPipeEngine {
+    static NORMAL: OnceLock<TesseractPipeEngine> = OnceLock::new();
+    static EXACT: OnceLock<TesseractPipeEngine> = OnceLock::new();
+    if exact_code_mode {
+        EXACT.get_or_init(|| {
+            TesseractPipeEngine::new(TesseractConfig {
+                exact_code_mode: true,
+                psm: 3,
+                dpi: Some(150),
+                ..TesseractConfig::default()
+            })
+        })
+    } else {
+        NORMAL.get_or_init(|| {
+            TesseractPipeEngine::new(TesseractConfig {
+                exact_code_mode: false,
+                psm: 3,
+                dpi: Some(150),
+                ..TesseractConfig::default()
+            })
+        })
+    }
+}
+
+fn is_dark_background(img: &CoreRgbaImage) -> bool {
+    let [r, g, b] = OCRImagePreprocessor::sample_border_background(img);
+    let luma = (77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32) >> 8;
+    luma < 115
+}
+
+fn invert_rgb_image(img: &CoreRgbaImage) -> CoreRgbaImage {
+    let mut data = img.data.clone();
+    for px in data.as_chunks_mut::<4>().0 {
+        px[0] = 255 - px[0];
+        px[1] = 255 - px[1];
+        px[2] = 255 - px[2];
+        px[3] = 255;
+    }
+    CoreRgbaImage {
+        width: img.width,
+        height: img.height,
+        data,
+    }
+}
+
 fn recognize_single_image_ocr(
     img: &CoreRgbaImage,
     exact_code_mode: bool,
 ) -> Vec<OCRLineObservation> {
     let prepared = OCRImagePreprocessor::prepare(img);
-    let engine = TesseractPipeEngine::new(TesseractConfig {
-        exact_code_mode,
-        psm: 3,
-        dpi: Some(150),
-        ..TesseractConfig::default()
-    });
-    let Ok(out) = engine.recognize_rgba(
-        &prepared.image.data,
-        prepared.image.width as usize,
-        prepared.image.height as usize,
-    ) else {
-        return Vec::new();
+    let engine = shared_ocr_engine(exact_code_mode);
+
+    let out = if is_dark_background(img) {
+        let inverted = invert_rgb_image(&prepared.image);
+        match engine.recognize_rgba_with_fallback(
+            &inverted.data,
+            inverted.width as usize,
+            inverted.height as usize,
+        ) {
+            Ok(res) if !res.lines.is_empty() => res,
+            _ => match engine.recognize_rgba_with_fallback(
+                &prepared.image.data,
+                prepared.image.width as usize,
+                prepared.image.height as usize,
+            ) {
+                Ok(res) => res,
+                Err(_) => return Vec::new(),
+            },
+        }
+    } else {
+        match engine.recognize_rgba_with_fallback(
+            &prepared.image.data,
+            prepared.image.width as usize,
+            prepared.image.height as usize,
+        ) {
+            Ok(res) => res,
+            Err(_) => return Vec::new(),
+        }
     };
 
     let mut observations = Vec::with_capacity(out.lines.len());
@@ -476,7 +537,10 @@ pub struct VisionWorkerHostConfig {
     pub extra_args: Vec<String>,
     /// Optional environment overrides applied to spawned worker children (e.g. `MSNIP_VISION_IDLE_SECS`).
     pub env_overrides: Vec<(String, String)>,
-    /// Whether to fall back to in-process execution if spawning or worker IPC fails (default `true`).
+    /// Whether to fall back to in-process execution if spawning or worker IPC fails.
+    ///
+    /// Defaults to `false` so the worker keeps its memory-isolation guarantee and failures are
+    /// surfaced to the caller instead of silently blocking the UI process.
     pub allow_in_process_fallback: bool,
 }
 
@@ -486,7 +550,7 @@ impl Default for VisionWorkerHostConfig {
             executable: None,
             extra_args: Vec::new(),
             env_overrides: Vec::new(),
-            allow_in_process_fallback: true,
+            allow_in_process_fallback: false,
         }
     }
 }

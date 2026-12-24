@@ -31,11 +31,13 @@ pub use history::{CaptureHistoryRing, ShelfStore, default_cache_dir};
 pub use ocr_backends::{
     BackendError, BarcodeScanConfig, BarcodeScanOutput, BarcodeSymbology, DetectedBarcodeItem,
     LatexBackend, LatexBackendConfig, LatexEngineMode, LatexResult, MultiBarcodeEngine,
-    OcrEngineOutput, OcrLineGroup, OcrWordObservation, OpenAiVisionConfig, TesseractConfig,
-    TesseractPipeEngine,
+    OcrDependencyIssue, OcrEngineOutput, OcrInstallGuidance, OcrLineGroup, OcrPlatformInstallItem,
+    OcrWordObservation, OpenAiVisionConfig, TesseractConfig, TesseractPipeEngine, TesseractStatus,
+    detect_ocr_install_guidance, probe_ocr_dependency_guidance,
 };
 pub use save::{
     default_save_directory, ensure_linux_desktop_entry, local_timestamp_parts, quick_save_image,
+    resolved_save_directory,
 };
 pub use vision_worker::{
     VISION_WORKER_IDLE_ENV, VisionWorkerHost, VisionWorkerHostConfig, execute_vision_request,

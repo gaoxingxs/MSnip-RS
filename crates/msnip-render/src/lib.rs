@@ -177,16 +177,18 @@ impl<'a> ExportRequest<'a> {
 
 /// Bakes selection crop + vector annotations + corner radius + quick watermark + gradient backdrop
 /// into a crisp full-resolution `RgbaImage`.
+///
+/// `selection` and annotation coordinates are expressed in sampler pixels (the same coordinate
+/// space used by the capture overlay). `image_scale` is the display scale factor and is used
+/// only to size point-based effects (corner radius, watermark, backdrop) and to record DPI.
 pub fn bake_export_image(req: &ExportRequest<'_>) -> Option<RgbaImage> {
     let s = req.image_scale.max(1.0);
-    let x0 = (req.selection.min_x() * s).round().max(0.0) as usize;
-    let y0 = (req.selection.min_y() * s).round().max(0.0) as usize;
-    let x1 = (req.selection.max_x() * s)
-        .round()
-        .min(req.sampler.width() as f64) as usize;
-    let y1 = (req.selection.max_y() * s)
-        .round()
-        .min(req.sampler.height() as f64) as usize;
+    let sw = req.sampler.width() as f64;
+    let sh = req.sampler.height() as f64;
+    let x0 = req.selection.min_x().round().clamp(0.0, sw) as usize;
+    let y0 = req.selection.min_y().round().clamp(0.0, sh) as usize;
+    let x1 = req.selection.max_x().round().clamp(0.0, sw) as usize;
+    let y1 = req.selection.max_y().round().clamp(0.0, sh) as usize;
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
@@ -226,8 +228,8 @@ pub fn bake_export_image(req: &ExportRequest<'_>) -> Option<RgbaImage> {
         }
     }
 
-    // 1) Vector annotations in selection-aligned logical coordinates
-    let viewport_origin = Point::new(x0 as f64 / s, y0 as f64 / s);
+    // 1) Vector annotations in sampler pixel coordinates (identical to live preview)
+    let viewport_origin = Point::new(x0 as f64, y0 as f64);
     draw_annotations(
         &mut pixmap.as_mut(),
         req.annotations,
@@ -235,12 +237,12 @@ pub fn bake_export_image(req: &ExportRequest<'_>) -> Option<RgbaImage> {
         None,
         Some(req.sampler),
         viewport_origin,
-        s,
+        1.0,
     );
 
     // 2) Quick watermark above annotations, inside corner radius
     if req.watermark_style != WatermarkStyle::None {
-        let is_dark = CaptureWatermarkConfig::estimate_is_dark(req.sampler, req.selection, s);
+        let is_dark = CaptureWatermarkConfig::estimate_is_dark(req.sampler, req.selection);
         let eff_corner = if req.backdrop_style == BackdropStyle::None {
             req.corner_radius_pt
         } else if req.corner_radius_pt > 0.5 {

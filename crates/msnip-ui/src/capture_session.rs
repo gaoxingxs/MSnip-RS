@@ -10,7 +10,7 @@ use msnip_core::ocr::{
 };
 use msnip_core::{
     ANNOTATION_PRESET_COLORS, Annotation, AnnotationDocument, AnnotationPayload, AnnotationStyle,
-    BackdropAspectRatio, BackdropStyle, CaptureExportFormat, CaptureWatermarkConfig,
+    AppConfig, BackdropAspectRatio, BackdropStyle, CaptureExportFormat, CaptureWatermarkConfig,
     ColorCopyFormat, PixelSampler, Point, Rect, Rgba, Size, ToolKind, WatermarkStyle,
 };
 use msnip_platform::CapturedFrame;
@@ -235,7 +235,7 @@ impl CaptureSession {
         let sampler = frame.to_sampler();
         let fw = frame.width as f64;
         let fh = frame.height as f64;
-        Self {
+        let mut session = Self {
             frame_gen: 1,
             revision: 1,
             frame,
@@ -267,7 +267,27 @@ impl CaptureSession {
             frontmost_app_id: None,
             cursor_hex: String::from("#000000"),
             fps: 60.0,
-        }
+        };
+        session.apply_config(&msnip_platform::ConfigStore::global().snapshot());
+        session
+    }
+
+    /// Applies persistent capture defaults from `AppConfig` to a fresh session.
+    fn apply_config(&mut self, cfg: &AppConfig) {
+        self.color_index = cfg.default_color_index.min(5);
+        self.custom_color = None;
+        self.style.color = ANNOTATION_PRESET_COLORS[self.color_index];
+        let width = cfg.default_line_width.clamp(1.0, 18.0);
+        self.style.line_width = width;
+        self.style.mosaic_block_size = (6.0 + width * 1.4).clamp(6.0, 28.0);
+        self.style.font_size = (12.0 + width * 2.0).clamp(12.0, 48.0);
+        self.style.text_capsule = cfg.default_text_capsule;
+        self.auto_snap_enabled = cfg.auto_snap_enabled;
+        self.corner_radius_pt = cfg.capture_corner_radius_pt.clamp(0.0, 48.0);
+        self.backdrop_style = cfg.backdrop_style;
+        self.watermark_config = cfg.capture_watermark.clone();
+        self.watermark_style = WatermarkStyle::None;
+        self.color_format = cfg.color_copy_format;
     }
 
     pub fn effective_color(&self) -> Rgba {
@@ -410,6 +430,8 @@ impl CaptureSessionStore {
             s.active_tool = None;
             s.eyedropper_active = false;
             s.frontmost_app_id = frontmost_app;
+            let cfg = msnip_platform::ConfigStore::global().snapshot();
+            s.apply_config(&cfg);
             s.ui_snapshot()
         })
     }
@@ -671,6 +693,7 @@ impl CaptureSessionStore {
 
     /// Bakes and atomically saves the screenshot into `~/Pictures/MSnip/`.
     pub fn bake_and_quick_save(&self, format: CaptureExportFormat) -> Result<String, String> {
+        let cfg = msnip_platform::ConfigStore::global().snapshot();
         let (bytes, actual_fmt, w, h) = self.read(|s| {
             let sel = s.selection.unwrap_or_else(|| {
                 Rect::new(0.0, 0.0, s.frame.width as f64, s.frame.height as f64)
@@ -690,17 +713,18 @@ impl CaptureSessionStore {
                 watermark_opacity: s.watermark_config.opacity,
                 watermark_size_scale: s.watermark_config.size_scale,
             };
-            bake_and_encode(&req, format, false).ok_or_else(|| "导出编码失败".to_owned())
+            bake_and_encode(&req, format, cfg.export_at_1x)
+                .ok_or_else(|| "导出编码失败".to_owned())
         })?;
 
-        let dir = msnip_platform::default_save_directory();
+        let dir = msnip_platform::resolved_save_directory(&cfg);
         let path = msnip_platform::quick_save_image(
             &bytes,
             &dir,
             actual_fmt,
             w,
             h,
-            msnip_core::SaveFilenameTemplate::DEFAULT_TEMPLATE,
+            &cfg.filename_template,
         )?;
         msnip_render::purge_text_caches();
         Ok(format!("已保存 {}", path.display()))
@@ -842,11 +866,7 @@ impl CaptureSessionStore {
         if let Some(hook) = LONGSHOT_HOOK.get() {
             return hook(sel);
         }
-        Ok(format!(
-            "长截图就绪 ({}×{} px)",
-            sel.width.round() as i32,
-            sel.height.round() as i32
-        ))
+        Err("长截图功能尚未接入".to_owned())
     }
 }
 
@@ -854,6 +874,37 @@ impl CaptureSessionStore {
 mod tests {
     use super::*;
     use msnip_core::ocr::SensitiveMatchKind;
+
+    #[test]
+    fn apply_config_populates_fresh_capture_defaults() {
+        let mut session = CaptureSession::new();
+        let mut cfg = AppConfig::default();
+        cfg.default_color_index = 3;
+        cfg.default_line_width = 7.0;
+        cfg.default_text_capsule = true;
+        cfg.auto_snap_enabled = false;
+        cfg.capture_corner_radius_pt = 16.0;
+        cfg.backdrop_style = BackdropStyle::OceanAurora;
+        cfg.color_copy_format = ColorCopyFormat::Rgb;
+        session.apply_config(&cfg);
+
+        assert_eq!(session.color_index, 3);
+        assert_eq!(session.style.color, ANNOTATION_PRESET_COLORS[3]);
+        assert_eq!(session.style.line_width, 7.0);
+        assert!(session.style.text_capsule);
+        assert!(!session.auto_snap_enabled);
+        assert_eq!(session.corner_radius_pt, 16.0);
+        assert_eq!(session.backdrop_style, BackdropStyle::OceanAurora);
+        assert_eq!(session.color_format, ColorCopyFormat::Rgb);
+    }
+
+    #[test]
+    fn longshot_without_hook_reports_not_implemented() {
+        let err = CaptureSessionStore::global()
+            .invoke_longshot_hook()
+            .expect_err("unwired longshot must not report success");
+        assert!(err.contains("尚未接入"));
+    }
 
     #[test]
     fn apply_sensitive_redactions_is_single_undoable_transaction() {

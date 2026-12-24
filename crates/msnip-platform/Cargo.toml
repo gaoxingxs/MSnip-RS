@@ -10,3 +10,4 @@ msnip-core = { path = "../msnip-core" }
 png = "0.17"
 libc = "0.2"
 serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

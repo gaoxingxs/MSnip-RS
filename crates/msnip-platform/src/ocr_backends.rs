@@ -476,11 +476,270 @@ impl Default for TesseractConfig {
     }
 }
 
+/// Missing OCR dependency category used to render actionable install guidance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OcrDependencyIssue {
+    MissingEngine,
+    MissingChinesePack,
+}
+
+/// One platform or Linux distro installation command entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrPlatformInstallItem {
+    pub platform: &'static str,
+    pub command: &'static str,
+}
+
+/// Cross-platform & Linux-distro-aware installation guidance for Tesseract OCR and Chinese packs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrInstallGuidance {
+    pub issue: OcrDependencyIssue,
+    pub headline: String,
+    pub detected_platform: String,
+    pub primary_command: String,
+    pub all_platforms: Vec<OcrPlatformInstallItem>,
+}
+
+fn detect_linux_distro_family_from_os_release(content: &str) -> (&'static str, &'static str) {
+    let mut id = String::new();
+    let mut id_like = String::new();
+    let mut pretty = String::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("ID=") {
+            id = v.trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+        } else if let Some(v) = trimmed.strip_prefix("ID_LIKE=") {
+            id_like = v.trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+        } else if let Some(v) = trimmed.strip_prefix("PRETTY_NAME=") {
+            pretty = v.trim_matches('"').trim_matches('\'').to_owned();
+        }
+    }
+    let hay = format!("{id} {id_like} {}", pretty.to_ascii_lowercase());
+    if hay.contains("arch")
+        || hay.contains("cachyos")
+        || hay.contains("manjaro")
+        || hay.contains("endeavouros")
+        || hay.contains("garuda")
+    {
+        ("arch", "Arch / CachyOS / Manjaro")
+    } else if hay.contains("ubuntu")
+        || hay.contains("debian")
+        || hay.contains("mint")
+        || hay.contains("pop")
+        || hay.contains("deepin")
+        || hay.contains("kali")
+    {
+        ("debian", "Ubuntu / Debian / Mint")
+    } else if hay.contains("fedora")
+        || hay.contains("rhel")
+        || hay.contains("centos")
+        || hay.contains("rocky")
+        || hay.contains("alma")
+    {
+        ("fedora", "Fedora / RHEL")
+    } else if hay.contains("suse") || hay.contains("opensuse") {
+        ("suse", "openSUSE")
+    } else if hay.contains("alpine") {
+        ("alpine", "Alpine Linux")
+    } else if hay.contains("nixos") || hay.contains("nix") {
+        ("nixos", "NixOS")
+    } else {
+        ("linux", "Linux")
+    }
+}
+
+/// Builds platform- and distro-specific installation instructions for missing OCR packages.
+pub fn detect_ocr_install_guidance(issue: OcrDependencyIssue) -> OcrInstallGuidance {
+    let all_platforms = match issue {
+        OcrDependencyIssue::MissingEngine => vec![
+            OcrPlatformInstallItem {
+                platform: "Arch / CachyOS / Manjaro",
+                command: "sudo pacman -S tesseract tesseract-data-chi_sim tesseract-data-eng",
+            },
+            OcrPlatformInstallItem {
+                platform: "Ubuntu / Debian / Mint",
+                command: "sudo apt update && sudo apt install -y tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-eng",
+            },
+            OcrPlatformInstallItem {
+                platform: "Fedora / RHEL",
+                command: "sudo dnf install -y tesseract tesseract-langpack-chi_sim tesseract-langpack-eng",
+            },
+            OcrPlatformInstallItem {
+                platform: "openSUSE",
+                command: "sudo zypper install -y tesseract-ocr tesseract-ocr-traineddata-chinese_simplified tesseract-ocr-traineddata-english",
+            },
+            OcrPlatformInstallItem {
+                platform: "Alpine Linux",
+                command: "sudo apk add tesseract-ocr tesseract-ocr-data-chi_sim tesseract-ocr-data-eng",
+            },
+            OcrPlatformInstallItem {
+                platform: "NixOS",
+                command: "nix-shell -p 'tesseract.override { enableLanguages = [ \"chi_sim\" \"eng\" ]; }'",
+            },
+            OcrPlatformInstallItem {
+                platform: "macOS (Homebrew)",
+                command: "brew install tesseract tesseract-lang",
+            },
+            OcrPlatformInstallItem {
+                platform: "Windows (winget)",
+                command: "winget install UB-Mannheim.TesseractOCR",
+            },
+        ],
+        OcrDependencyIssue::MissingChinesePack => vec![
+            OcrPlatformInstallItem {
+                platform: "Arch / CachyOS / Manjaro",
+                command: "sudo pacman -S tesseract-data-chi_sim",
+            },
+            OcrPlatformInstallItem {
+                platform: "Ubuntu / Debian / Mint",
+                command: "sudo apt update && sudo apt install -y tesseract-ocr-chi-sim",
+            },
+            OcrPlatformInstallItem {
+                platform: "Fedora / RHEL",
+                command: "sudo dnf install -y tesseract-langpack-chi_sim",
+            },
+            OcrPlatformInstallItem {
+                platform: "openSUSE",
+                command: "sudo zypper install -y tesseract-ocr-traineddata-chinese_simplified",
+            },
+            OcrPlatformInstallItem {
+                platform: "Alpine Linux",
+                command: "sudo apk add tesseract-ocr-data-chi_sim",
+            },
+            OcrPlatformInstallItem {
+                platform: "NixOS",
+                command: "tesseract.override { enableLanguages = [ \"chi_sim\" \"eng\" ]; }",
+            },
+            OcrPlatformInstallItem {
+                platform: "macOS (Homebrew)",
+                command: "brew install tesseract-lang",
+            },
+            OcrPlatformInstallItem {
+                platform: "Windows",
+                command: "下载 chi_sim.traineddata 放到 Tesseract\\tessdata 或 %USERPROFILE%\\.local\\share\\msnip\\tessdata",
+            },
+        ],
+    };
+
+    let (detected_platform, primary_command) = {
+        #[cfg(target_os = "linux")]
+        {
+            let os_rel = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+            let (family, label) = detect_linux_distro_family_from_os_release(&os_rel);
+            let idx = match family {
+                "arch" => 0,
+                "debian" => 1,
+                "fedora" => 2,
+                "suse" => 3,
+                "alpine" => 4,
+                "nixos" => 5,
+                _ => 0,
+            };
+            (label.to_owned(), all_platforms[idx].command.to_owned())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            (
+                "macOS".to_owned(),
+                all_platforms[6].command.to_owned(),
+            )
+        }
+        #[cfg(target_os = "windows")]
+        {
+            (
+                "Windows".to_owned(),
+                all_platforms[7].command.to_owned(),
+            )
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            (
+                std::env::consts::OS.to_owned(),
+                all_platforms[0].command.to_owned(),
+            )
+        }
+    };
+
+    let headline = match issue {
+        OcrDependencyIssue::MissingEngine => {
+            "未检测到本地 OCR 引擎 (Tesseract)，安装后即可离线识别中英文".to_owned()
+        }
+        OcrDependencyIssue::MissingChinesePack => {
+            "缺少中文 OCR 语言包 (chi_sim)，当前仅支持英文识别".to_owned()
+        }
+    };
+
+    OcrInstallGuidance {
+        issue,
+        headline,
+        detected_platform,
+        primary_command,
+        all_platforms,
+    }
+}
+
+/// Probes Tesseract OCR availability and returns optional install guidance when
+/// the engine or Chinese language pack (`chi_sim` / `chi_tra`) is missing.
+pub fn probe_ocr_dependency_guidance() -> (Option<TesseractStatus>, Option<OcrInstallGuidance>) {
+    match TesseractPipeEngine::default().probe_status() {
+        Ok(status) => {
+            if status.has_chinese {
+                (Some(status), None)
+            } else {
+                (
+                    Some(status),
+                    Some(detect_ocr_install_guidance(
+                        OcrDependencyIssue::MissingChinesePack,
+                    )),
+                )
+            }
+        }
+        Err(_) => (
+            None,
+            Some(detect_ocr_install_guidance(
+                OcrDependencyIssue::MissingEngine,
+            )),
+        ),
+    }
+}
+
+/// Runtime availability and active language summary for [`TesseractPipeEngine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TesseractStatus {
+    pub installed_languages: Vec<String>,
+    pub language_spec: String,
+    pub has_chinese: bool,
+    pub tessdata_dir: Option<String>,
+}
+
+fn find_user_chinese_tessdata_dir() -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        candidates.push(std::path::PathBuf::from(&xdg).join("msnip/tessdata"));
+        candidates.push(std::path::PathBuf::from(xdg).join("tessdata"));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        candidates.push(std::path::PathBuf::from(&home).join(".local/share/msnip/tessdata"));
+        candidates.push(std::path::PathBuf::from(home).join(".local/share/tessdata"));
+    }
+    for dir in candidates {
+        if dir.join("chi_sim.traineddata").is_file() || dir.join("chi_tra.traineddata").is_file() {
+            return Some(dir.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
 /// Zero-temp-file offline OCR backend piping uncompressed in-memory BMP directly into
 /// `tesseract stdin stdout --psm <N> -l <langs> tsv`.
 pub struct TesseractPipeEngine {
     config: TesseractConfig,
     cached_langs: Mutex<Option<Vec<String>>>,
+    cached_tessdata_dir: Mutex<Option<Option<String>>>,
 }
 
 impl Default for TesseractPipeEngine {
@@ -494,6 +753,7 @@ impl TesseractPipeEngine {
         Self {
             config,
             cached_langs: Mutex::new(None),
+            cached_tessdata_dir: Mutex::new(None),
         }
     }
 
@@ -501,17 +761,26 @@ impl TesseractPipeEngine {
         &self.config
     }
 
-    /// Queries `tesseract --list-langs` (cached after first successful query).
-    pub fn installed_languages(&self) -> Result<Vec<String>, BackendError> {
-        if let Ok(guard) = self.cached_langs.lock()
-            && let Some(langs) = guard.as_ref()
+    fn active_tessdata_dir(&self) -> Option<String> {
+        if let Ok(guard) = self.cached_tessdata_dir.lock()
+            && let Some(dir) = guard.as_ref()
         {
-            return Ok(langs.clone());
+            return dir.clone();
         }
+        None
+    }
+
+    fn query_list_langs(&self, tessdata_dir: Option<&str>) -> Result<Vec<String>, BackendError> {
+        let mut args: Vec<&str> = Vec::new();
+        if let Some(dir) = tessdata_dir {
+            args.push("--tessdata-dir");
+            args.push(dir);
+        }
+        args.push("--list-langs");
 
         let out = run_piped_command(
             &self.config.binary,
-            &["--list-langs"],
+            &args,
             None,
             Duration::from_secs(3),
             64 * 1024,
@@ -529,11 +798,53 @@ impl TesseractPipeEngine {
         } else {
             String::from_utf8_lossy(&out.stderr).into_owned()
         };
-        let langs = parse_list_langs(&combined);
+        Ok(parse_list_langs(&combined))
+    }
+
+    /// Queries `tesseract --list-langs` (cached after first successful query), and falls back
+    /// to user-local `~/.local/share/msnip/tessdata` if system tessdata lacks Chinese packs.
+    pub fn installed_languages(&self) -> Result<Vec<String>, BackendError> {
+        if let Ok(guard) = self.cached_langs.lock()
+            && let Some(langs) = guard.as_ref()
+        {
+            return Ok(langs.clone());
+        }
+
+        let mut langs = self.query_list_langs(None)?;
+        let mut chosen_dir: Option<String> = None;
+        let has_system_chinese = langs.iter().any(|l| l == "chi_sim" || l == "chi_tra");
+        if !has_system_chinese
+            && let Some(user_dir) = find_user_chinese_tessdata_dir()
+            && let Ok(user_langs) = self.query_list_langs(Some(&user_dir))
+            && !user_langs.is_empty()
+        {
+            langs = user_langs;
+            chosen_dir = Some(user_dir);
+        }
+
+        if let Ok(mut guard) = self.cached_tessdata_dir.lock() {
+            *guard = Some(chosen_dir);
+        }
         if let Ok(mut guard) = self.cached_langs.lock() {
             *guard = Some(langs.clone());
         }
         Ok(langs)
+    }
+
+    /// Probes Tesseract availability, active language spec, and Chinese language support.
+    pub fn probe_status(&self) -> Result<TesseractStatus, BackendError> {
+        let installed_languages = self.installed_languages()?;
+        let language_spec =
+            Self::resolve_language_spec_from(&self.config.preferred_languages, &installed_languages);
+        let has_chinese = installed_languages
+            .iter()
+            .any(|l| l == "chi_sim" || l == "chi_tra");
+        Ok(TesseractStatus {
+            installed_languages,
+            language_spec,
+            has_chinese,
+            tessdata_dir: self.active_tessdata_dir(),
+        })
     }
 
     /// Returns `true` if the configured `tesseract` executable responds to `--list-langs`.
@@ -586,6 +897,34 @@ impl TesseractPipeEngine {
         self.recognize_rgba_with_psm(rgba, width, height, self.config.psm)
     }
 
+    /// Runs OCR with automatic PSM fallback (`psm` -> `6` uniform block -> `7` single line
+    /// for short/wide crops) so cropped UI labels, headings, and Chinese snippets rarely drop.
+    pub fn recognize_rgba_with_fallback(
+        &self,
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+    ) -> Result<OcrEngineOutput, BackendError> {
+        let first = self.recognize_rgba_with_psm(rgba, width, height, self.config.psm)?;
+        if !first.lines.is_empty() {
+            return Ok(first);
+        }
+        if self.config.psm != 6 {
+            let block = self.recognize_rgba_with_psm(rgba, width, height, 6)?;
+            if !block.lines.is_empty() {
+                return Ok(block);
+            }
+        }
+        let looks_single_line = height < 180 || width >= height.saturating_mul(2);
+        if looks_single_line && self.config.psm != 7 {
+            let line = self.recognize_rgba_with_psm(rgba, width, height, 7)?;
+            if !line.lines.is_empty() {
+                return Ok(line);
+            }
+        }
+        Ok(first)
+    }
+
     /// Runs OCR on an RGBA8 pixel buffer with an explicit `--psm` override.
     pub fn recognize_rgba_with_psm(
         &self,
@@ -596,19 +935,15 @@ impl TesseractPipeEngine {
     ) -> Result<OcrEngineOutput, BackendError> {
         let bmp = encode_rgba_to_bmp24(rgba, width, height)?;
         let lang_spec = self.resolve_language_spec();
+        let tessdata_dir = self.active_tessdata_dir();
         let psm_str = psm.to_string();
         let dpi_str = self.config.dpi.map(|d| d.to_string());
 
-        let mut args: Vec<&str> = vec![
-            "stdin",
-            "stdout",
-            "--psm",
-            &psm_str,
-            "-l",
-            &lang_spec,
-            "--loglevel",
-            "OFF",
-        ];
+        let mut args: Vec<&str> = vec!["stdin", "stdout", "--psm", &psm_str, "-l", &lang_spec];
+        if let Some(ref dir) = tessdata_dir {
+            args.push("--tessdata-dir");
+            args.push(dir);
+        }
         if let Some(ref dpi) = dpi_str {
             args.push("--dpi");
             args.push(dpi);

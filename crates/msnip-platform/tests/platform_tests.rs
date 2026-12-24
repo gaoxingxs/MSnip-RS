@@ -67,6 +67,18 @@ fn smart_clipboard_payload_and_atomic_quick_save() {
     let path = term.file_path.as_ref().expect("temp png materialized");
     assert!(path.exists());
     assert_eq!(term.text.as_deref(), Some(path.to_string_lossy().as_ref()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file_mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir_mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600, "clipboard PNG must be owner-only");
+        assert_eq!(dir_mode, 0o700, "clipboard temp dir must be owner-only");
+    }
     let _ = std::fs::remove_file(path);
 
     // 3) Atomic quick_save_image avoids overwrite collision
@@ -111,6 +123,8 @@ fn config_store_and_capture_history_ring_eviction() {
         c.capture_history_limit = 3;
     });
     let reloaded = ConfigStore::open(cfg_path).snapshot();
+    let ts = msnip_platform::local_timestamp_parts();
+    assert!(ts.year >= 2025, "timestamp must reflect current local date");
     assert_eq!(reloaded.surface_style, SurfaceStyle::LiquidGlass);
     assert_eq!(reloaded.export_image_format, CaptureExportFormat::Webp);
     assert_eq!(reloaded.capture_history_limit, 3);

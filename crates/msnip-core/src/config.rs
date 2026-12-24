@@ -122,7 +122,7 @@ impl Default for AppConfig {
             ocr_engine_kind: OCREngineKind::AppleVision,
             ocr_default_presentation: OCRDefaultPresentation::Auto,
             ocr_auto_open_policy: OCRAutoOpenPolicy::DEFAULT,
-            latex_engine_kind: LatexEngineKind::AutoVisionLlm,
+            latex_engine_kind: LatexEngineKind::OfflineBasic,
             latex_wrap_format: LatexWrapFormat::BlockDollar,
             redaction_style: RedactionStylePreference::Mosaic,
         }

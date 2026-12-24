@@ -6,12 +6,52 @@
 //!   + fine `-`/`+`, 6 MSnip preset colors + custom color + Eyedropper (`I`),
 //!     and inline text composer for `ToolKind::Text`.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+
 use msnip_core::{
     ANNOTATION_PRESET_COLORS, AnnotationStyle, AppConfig, BackdropStyle, Rgba as CoreRgba,
     ToolKind, WatermarkStyle,
 };
 use nsh_core::element::input;
 use nsh_core::prelude::*;
+
+/// Runs a blocking OCR/vision task on a dedicated OS thread without stalling the GTK4 UI loop.
+fn spawn_blocking_task<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = T> {
+    struct BlockingFuture<T> {
+        state: Arc<Mutex<(Option<T>, Option<Waker>)>>,
+    }
+    impl<T> Future for BlockingFuture<T> {
+        type Output = T;
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(val) = st.0.take() {
+                Poll::Ready(val)
+            } else {
+                st.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+    let state: Arc<Mutex<(Option<T>, Option<Waker>)>> = Arc::new(Mutex::new((None, None)));
+    let state_bg = Arc::clone(&state);
+    std::thread::spawn(move || {
+        let out = work();
+        let waker = {
+            let mut st = state_bg.lock().unwrap_or_else(|e| e.into_inner());
+            st.0 = Some(out);
+            st.1.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    });
+    BlockingFuture { state }
+}
 
 use crate::capture_session::{CaptureSessionStore, ToolbarUiState};
 use crate::latex_panel::LatexPanelState;
@@ -410,48 +450,78 @@ pub fn floating_dual_toolbar(
                         if !decision.opens_dual_pane {
                             silent_ocr_toast.update(|s| s.begin());
                         }
-                        match CaptureSessionStore::global().invoke_ocr_hook(crop) {
-                            Ok(res) => {
-                                let switched = silent_ocr_toast.get().switched_to_dual;
-                                silent_ocr_toast.update(|s| s.finish());
-                                let mut panel = OcrPanelState::from_result(
-                                    w,
-                                    h,
-                                    res.engine_label,
-                                    res.observations,
-                                    res.barcodes,
-                                    res.sensitive_matches,
-                                );
-                                let clip_text = panel.primary_clipboard_text();
-                                if !decision.opens_dual_pane && !switched {
-                                    let escalate = should_escalate_to_dual(
-                                        decision,
-                                        &panel,
-                                        &current_cfg.ocr_auto_open_policy,
+                        spawn(async move {
+                            let ocr_res = spawn_blocking_task(move || {
+                                CaptureSessionStore::global().invoke_ocr_hook(crop)
+                            })
+                            .await;
+                            match ocr_res {
+                                Ok(res) => {
+                                    let missing_zh = res.engine_label.contains("缺少中文包");
+                                    let switched = silent_ocr_toast.get().switched_to_dual;
+                                    silent_ocr_toast.update(|s| s.finish());
+                                    let mut panel = OcrPanelState::from_result(
+                                        w,
+                                        h,
+                                        res.engine_label,
+                                        res.observations,
+                                        res.barcodes,
+                                        res.sensitive_matches,
                                     );
-                                    if !clip_text.is_empty() {
-                                        let _ = msnip_platform::write_text_clipboard(&clip_text);
+                                    if missing_zh {
+                                        panel.install_guidance = Some(
+                                            msnip_platform::detect_ocr_install_guidance(
+                                                msnip_platform::OcrDependencyIssue::MissingChinesePack,
+                                            ),
+                                        );
                                     }
-                                    if escalate {
-                                        ocr_state.set(panel);
-                                    } else {
-                                        panel.open = false;
-                                        ocr_state.set(panel);
-                                        toast_msg.set(Some(if clip_text.is_empty() {
-                                            "未识别到文字".into()
+                                    let clip_text = panel.primary_clipboard_text();
+                                    if !decision.opens_dual_pane && !switched {
+                                        let escalate = should_escalate_to_dual(
+                                            decision,
+                                            &panel,
+                                            &current_cfg.ocr_auto_open_policy,
+                                        );
+                                        if !clip_text.is_empty() {
+                                            let _ = msnip_platform::write_text_clipboard(&clip_text);
+                                        }
+                                        if escalate || (missing_zh && clip_text.is_empty()) {
+                                            ocr_state.set(panel);
                                         } else {
-                                            "已识别并复制文字".into()
-                                        }));
+                                            panel.open = false;
+                                            ocr_state.set(panel);
+                                            toast_msg.set(Some(if clip_text.is_empty() {
+                                                "未识别到文字".into()
+                                            } else if missing_zh {
+                                                "已复制文字 · 缺少中文语言包 chi_sim（可在设置中查看安装命令）".into()
+                                            } else {
+                                                "已识别并复制文字".into()
+                                            }));
+                                        }
+                                    } else {
+                                        ocr_state.set(panel);
                                     }
-                                } else {
+                                }
+                                Err(err) => {
+                                    silent_ocr_toast.update(|s| s.finish());
+                                    let mut panel = OcrPanelState::from_result(
+                                        w,
+                                        h,
+                                        "未检测到 Tesseract",
+                                        Vec::new(),
+                                        Vec::new(),
+                                        Vec::new(),
+                                    );
+                                    panel.install_guidance = Some(
+                                        msnip_platform::detect_ocr_install_guidance(
+                                            msnip_platform::OcrDependencyIssue::MissingEngine,
+                                        ),
+                                    );
                                     ocr_state.set(panel);
+                                    toast_msg.set(Some(format!("识字失败: {err}")));
                                 }
                             }
-                            Err(err) => {
-                                silent_ocr_toast.update(|s| s.finish());
-                                toast_msg.set(Some(format!("识字失败: {err}")));
-                            }
-                        }
+                        });
                     },
                 ))
                 .child(tool_btn(

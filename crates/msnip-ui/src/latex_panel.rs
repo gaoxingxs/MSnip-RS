@@ -34,7 +34,7 @@ impl Default for LatexPanelState {
             open: false,
             raw_latex: String::new(),
             wrap_format: LatexWrapFormat::BlockDollar,
-            engine_kind: LatexEngineKind::AutoVisionLlm,
+            engine_kind: LatexEngineKind::OfflineBasic,
             engine_label: String::new(),
             image_summary: String::new(),
         }

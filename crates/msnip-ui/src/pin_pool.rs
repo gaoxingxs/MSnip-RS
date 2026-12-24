@@ -314,7 +314,7 @@ impl PinPoolStore {
         let (bytes, actual) =
             msnip_render::encode_with_fallback(&item.image, cfg.export_image_format, cfg.export_at_1x)
                 .ok_or_else(|| "贴图编码失败".to_owned())?;
-        let dir = msnip_platform::default_save_directory();
+        let dir = msnip_platform::resolved_save_directory(&cfg);
         let path = msnip_platform::quick_save_image(
             &bytes,
             &dir,

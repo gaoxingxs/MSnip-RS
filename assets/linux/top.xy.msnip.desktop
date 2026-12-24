@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MSnip-RS
+GenericName=Screenshot & Annotation Studio
+Comment=Lightweight native screenshot, pinning, OCR and screen recording tool
+Exec=msnip-app
+Icon=top.xy.msnip
+Terminal=false
+Categories=Utility;Graphics;
+StartupWMClass=top.xy.msnip
+X-GNOME-UsesNotifications=true

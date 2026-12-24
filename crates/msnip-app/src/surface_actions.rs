@@ -3,11 +3,8 @@
 
 #![cfg(target_os = "linux")]
 
-use std::collections::HashMap;
-
 use msnip_core::{
-    Annotation, AnnotationDocument, AnnotationPayload, CanvasAction, CaptureExportFormat, Geometry,
-    Point, ToolKind,
+    Annotation, AnnotationDocument, AnnotationPayload, CanvasAction, Geometry, Point, ToolKind,
 };
 use msnip_platform::CapturedFrame;
 use msnip_ui::CaptureSessionStore;
@@ -142,7 +139,10 @@ pub fn handle_key_pressed(
                 return (glib::Propagation::Stop, false);
             }
             Some('s') => {
-                match store.bake_and_quick_save(CaptureExportFormat::Png) {
+                let fmt = msnip_platform::ConfigStore::global()
+                    .snapshot()
+                    .export_image_format;
+                match store.bake_and_quick_save(fmt) {
                     Ok(msg) => ctx.emit("close", serde_json::json!({ "toast": msg })),
                     Err(err) => ctx.emit("toast", serde_json::json!({ "text": err })),
                 }
@@ -172,10 +172,13 @@ pub fn handle_key_pressed(
             ctx.emit("sync", serde_json::json!({}));
             return (glib::Propagation::Stop, false);
         }
-        let token = ch.to_ascii_lowercase().to_string();
-        if let Some(action) = CanvasAction::resolve_action(&token, &HashMap::new()) {
-            handle_canvas_action(action, shift, mouse_pos, ctx);
-            return (glib::Propagation::Stop, false);
+        let cfg = msnip_platform::ConfigStore::global().snapshot();
+        if cfg.hotkeys_enabled {
+            let token = ch.to_ascii_lowercase().to_string();
+            if let Some(action) = CanvasAction::resolve_action(&token, &cfg.custom_canvas_keys) {
+                handle_canvas_action(action, shift, mouse_pos, ctx);
+                return (glib::Propagation::Stop, false);
+            }
         }
     }
     (glib::Propagation::Proceed, false)
@@ -229,10 +232,15 @@ fn handle_canvas_action(
                 );
             }
         }
-        CanvasAction::QuickSave => match store.bake_and_quick_save(CaptureExportFormat::Png) {
-            Ok(msg) => ctx.emit("close", serde_json::json!({ "toast": msg })),
-            Err(err) => ctx.emit("toast", serde_json::json!({ "text": err })),
-        },
+        CanvasAction::QuickSave => {
+            let fmt = msnip_platform::ConfigStore::global()
+                .snapshot()
+                .export_image_format;
+            match store.bake_and_quick_save(fmt) {
+                Ok(msg) => ctx.emit("close", serde_json::json!({ "toast": msg })),
+                Err(err) => ctx.emit("toast", serde_json::json!({ "text": err })),
+            }
+        }
         CanvasAction::Pin => match store.bake_and_pin() {
             Ok((_, _, msg)) => ctx.emit("close", serde_json::json!({ "toast": msg, "pinned": true })),
             Err(err) => ctx.emit("toast", serde_json::json!({ "text": err })),

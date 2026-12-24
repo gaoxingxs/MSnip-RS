@@ -6,9 +6,16 @@
 //! - `ImageAndFileUrl`: `image/png` + `text/uri-list`
 //! - `TerminalImageAndPath`: `image/png` + `text/uri-list` + `text/plain;charset=utf-8` (spaceless path)
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+static CLIPBOARD_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use msnip_core::{
     ClipboardProjectionMode, ClipboardTerminalAdapter, EditorFocusClassification,
@@ -62,18 +69,42 @@ impl ClipboardFileBox {
         }
 
         let dir = std::env::temp_dir().join("MSnipClipboard");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("create clipboard tmp dir failed: {e}"))?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder
+            .create(&dir)
+            .map_err(|e| format!("create clipboard tmp dir failed: {e}"))?;
+        #[cfg(unix)]
+        {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
         prune_stale_files(&dir, Duration::from_secs(7200));
 
         let ts = local_timestamp_parts();
+        let seq = CLIPBOARD_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let name = format!(
-            "MSnip-{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}.png",
+            "MSnip-{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}-{seq}.png",
             ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second, ts.millis
         );
         let out_path = dir.join(name);
-        let tmp_path = dir.join(format!(".tmp-{}-{}.png", std::process::id(), ts.millis));
-        std::fs::write(&tmp_path, png_bytes)
+        let tmp_path = dir.join(format!(
+            ".tmp-{}-{}-{seq}.png",
+            std::process::id(),
+            ts.millis
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut tmp_file = options
+            .open(&tmp_path)
+            .map_err(|e| format!("create clipboard tmp png failed: {e}"))?;
+        tmp_file
+            .write_all(png_bytes)
             .map_err(|e| format!("write clipboard tmp png failed: {e}"))?;
+        drop(tmp_file);
         std::fs::rename(&tmp_path, &out_path)
             .map_err(|e| format!("rename clipboard tmp png failed: {e}"))?;
 

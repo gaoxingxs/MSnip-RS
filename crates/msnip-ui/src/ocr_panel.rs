@@ -15,12 +15,13 @@ use msnip_core::ocr::{
     OCRTextFormatter, ParsedBarcodePayload, SensitiveBoxMatch, SensitiveMatchKind,
 };
 use msnip_core::{Rgba as CoreRgba, Size};
+use msnip_platform::OcrInstallGuidance;
 use nsh_core::desktop::{
     TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrameStyle,
     WindowKind, WindowLevel, WindowPointerEvents,
 };
 use nsh_core::element::desktop::window as app_window;
-use nsh_core::element::{input, scroll};
+use nsh_core::element::scroll;
 use nsh_core::prelude::*;
 
 use crate::capture_session::open_external_url;
@@ -51,6 +52,7 @@ pub struct OcrPanelState {
     pub redaction_overlay_enabled: bool,
     pub barcodes: Vec<DetectedBarcode>,
     pub parsed_barcodes: Vec<ParsedBarcodePayload>,
+    pub install_guidance: Option<OcrInstallGuidance>,
 }
 
 impl Default for OcrPanelState {
@@ -69,6 +71,7 @@ impl Default for OcrPanelState {
             redaction_overlay_enabled: false,
             barcodes: Vec::new(),
             parsed_barcodes: Vec::new(),
+            install_guidance: None,
         }
     }
 }
@@ -107,6 +110,7 @@ impl OcrPanelState {
             redaction_overlay_enabled,
             barcodes,
             parsed_barcodes,
+            install_guidance: None,
         }
     }
 
@@ -457,7 +461,7 @@ pub fn ocr_dual_pane_window(
                                                 )),
                                         ),
                                 )
-                                // Right pane: editable recognized text or Markdown/TSV table
+                                // Right pane: optional missing-package guidance + recognized text or table
                                 .child(
                                     view()
                                         .flex_1()
@@ -465,30 +469,45 @@ pub fn ocr_dual_pane_window(
                                         .flex_col()
                                         .gap_2()
                                         .child(when(
+                                            move || ocr_state.get().install_guidance.is_some(),
+                                            move || {
+                                                ocr_install_guidance_banner(
+                                                    theme,
+                                                    ocr_state,
+                                                    toast_msg,
+                                                )
+                                            },
+                                        ))
+                                        .child(when(
                                             move || {
                                                 ocr_state.get().active_tab == OcrViewTab::Text
                                             },
                                             move || {
-                                                input()
+                                                scroll()
                                                     .flex_1()
                                                     .w_full()
-                                                    .p_2()
                                                     .rounded(px(8.0))
                                                     .border_1()
                                                     .border_color(move || {
                                                         to_hsla(theme.geek().border)
                                                     })
                                                     .bg(move || to_hsla(theme.geek().input_bg))
-                                                    .text_color(move || {
-                                                        to_hsla(theme.geek().ink_primary)
-                                                    })
-                                                    .text_size(px(12.5))
-                                                    .value(move || ocr_state.get().edited_text)
-                                                    .on_change(move |val: &str| {
-                                                        ocr_state.update(|s| {
-                                                            s.edited_text = val.to_owned();
-                                                        });
-                                                    })
+                                                    .child(
+                                                        view().p_3().child(
+                                                            text(move || {
+                                                                let txt = ocr_state.get().edited_text;
+                                                                if txt.trim().is_empty() {
+                                                                    "未识别到文字（若为中文截图，请确认已安装 tesseract-data-chi_sim）".to_owned()
+                                                                } else {
+                                                                    txt
+                                                                }
+                                                            })
+                                                            .text_size(px(13.0))
+                                                            .text_color(move || {
+                                                                to_hsla(theme.geek().ink_primary)
+                                                            }),
+                                                        ),
+                                                    )
                                             },
                                         ))
                                         .child(when(
@@ -501,6 +520,110 @@ pub fn ocr_dual_pane_window(
                         ),
                 )
         })
+}
+
+fn ocr_install_guidance_banner(
+    theme: ThemeSignals,
+    ocr_state: Signal<OcrPanelState>,
+    toast_msg: Signal<Option<String>>,
+) -> impl IntoElement {
+    dynamic(move || {
+        let Some(guide) = ocr_state.get().install_guidance else {
+            return view();
+        };
+        let primary_cmd = guide.primary_command.clone();
+        let copy_cmd = primary_cmd.clone();
+
+        let mut list = view().flex_col().gap_1();
+        for item in &guide.all_platforms {
+            let platform = item.platform.to_owned();
+            let cmd = item.command.to_owned();
+            let cmd_copy = cmd.clone();
+            list = list.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(5.0))
+                    .bg(move || to_hsla(theme.geek().control_bg))
+                    .child(
+                        view()
+                            .flex_1()
+                            .flex_col()
+                            .child(
+                                text(platform)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(move || to_hsla(theme.geek().ink_secondary)),
+                            )
+                            .child(
+                                text(cmd)
+                                    .text_size(px(11.0))
+                                    .text_color(move || to_hsla(theme.geek().ink_primary)),
+                            ),
+                    )
+                    .child(pill_btn(
+                        theme,
+                        || "复制".to_owned(),
+                        false,
+                        move || {
+                            let _ = msnip_platform::write_text_clipboard(&cmd_copy);
+                            toast_msg.set(Some("已复制安装命令".into()));
+                        },
+                    )),
+            );
+        }
+
+        view()
+            .p_3()
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(move || to_hsla(theme.geek().accent))
+            .bg(move || to_hsla(theme.geek().accent_soft))
+            .flex_col()
+            .gap_2()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        text(guide.headline)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || to_hsla(theme.geek().ink_primary)),
+                    )
+                    .child(primary_btn(
+                        theme,
+                        move || format!("复制 {} 安装命令", guide.detected_platform),
+                        move || {
+                            let _ = msnip_platform::write_text_clipboard(&copy_cmd);
+                            toast_msg.set(Some("已复制当前系统安装命令".into()));
+                        },
+                    )),
+            )
+            .child(
+                view()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .bg(move || to_hsla(theme.geek().input_bg))
+                    .child(
+                        text(primary_cmd)
+                            .text_size(px(11.5))
+                            .text_color(move || to_hsla(theme.geek().accent)),
+                    ),
+            )
+            .child(
+                scroll()
+                    .h(px(136.0))
+                    .child(list),
+            )
+    })
 }
 
 fn ocr_left_sidebar(

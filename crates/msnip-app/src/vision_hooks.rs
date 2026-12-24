@@ -5,6 +5,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use msnip_core::ocr::{SensitiveBoxMatch, SensitiveMatchKind, SensitiveTextDetector};
+use msnip_platform::ocr_backends::TesseractPipeEngine;
 use msnip_platform::vision_worker::{VisionWorkerHost, VisionWorkerHostConfig};
 use msnip_ui::{CaptureCropPayload, LatexHookResult, OcrHookResult};
 
@@ -25,16 +26,26 @@ pub fn register_vision_hooks() {
 }
 
 fn handle_ocr(crop: CaptureCropPayload) -> Result<OcrHookResult, String> {
+    let status = TesseractPipeEngine::default()
+        .probe_status()
+        .map_err(|e| {
+            format!("未检测到可用的 Tesseract OCR 引擎 ({e})，请安装 tesseract 及 tesseract-data-chi_sim / tesseract-data-eng")
+        })?;
     let resp = shared_vision_host()
-        .recognize_ocr(&crop.rgba, crop.width, crop.height, false, true)
+        .recognize_ocr(&crop.rgba, crop.width, crop.height, false, false)
         .map_err(|e| e.to_string())?;
     let sensitive_matches =
         SensitiveTextDetector::detect_sensitive_boxes_dual_pass(&resp.observations, &[], |r| r);
+    let engine_label = if status.has_chinese {
+        format!("Tesseract ({})", status.language_spec)
+    } else {
+        format!("Tesseract ({} · 缺少中文包 chi_sim)", status.language_spec)
+    };
     Ok(OcrHookResult {
         observations: resp.observations,
         barcodes: resp.barcode_items,
         sensitive_matches,
-        engine_label: "Offline Vision".to_owned(),
+        engine_label,
     })
 }
 
@@ -69,7 +80,7 @@ fn handle_latex(crop: CaptureCropPayload) -> Result<LatexHookResult, String> {
         .join("\n");
     Ok(LatexHookResult {
         latex,
-        engine_label: "Offline Formula".to_owned(),
+        engine_label: "Offline Spatial (Tesseract)".to_owned(),
     })
 }
 

@@ -243,7 +243,7 @@ fn draw_wysiwyg_annotations_overlay(
         );
 
         if session.watermark_style != WatermarkStyle::None {
-            let is_dark = CaptureWatermarkConfig::estimate_is_dark(&session.sampler, fr, 1.0);
+            let is_dark = CaptureWatermarkConfig::estimate_is_dark(&session.sampler, fr);
             let ts = msnip_platform::local_timestamp_parts();
             let wm_text = session
                 .watermark_config

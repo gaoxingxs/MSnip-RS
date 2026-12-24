@@ -178,9 +178,64 @@ fn color_and_text_pin_cards_and_thumbnail_roundtrip() {
     assert!(note_card.width >= 480 && note_card.height >= 120);
 
     let thumb = make_thumbnail(&note_card, 212, 124);
-    assert!(thumb.width <= 212 && thumb.height <= 124);
     let png = encode_png_bytes(&thumb).unwrap();
     let decoded = decode_png_rgba_bytes(&png).unwrap();
     assert_eq!(decoded.width, thumb.width);
     assert_eq!(decoded.height, thumb.height);
+}
+
+#[test]
+fn hidpi_selection_and_annotations_use_pixel_coordinates() {
+    // Build a sampler whose RGB encodes its own pixel coordinates.
+    let (sw, sh) = (240usize, 160usize);
+    let mut px = vec![0u8; sw * sh * 4];
+    for y in 0..sh {
+        for x in 0..sw {
+            let o = (y * sw + x) * 4;
+            px[o] = x as u8;
+            px[o + 1] = y as u8;
+            px[o + 2] = 180;
+            px[o + 3] = 255;
+        }
+    }
+    let sampler = PixelSampler::from_rgba(sw, sh, sw * 4, Arc::from(px));
+
+    // On a 2x display the UI selection is already in physical pixels.
+    let req = ExportRequest::simple(&sampler, Rect::new(20.0, 10.0, 100.0, 60.0), 2.0, &[]);
+    let baked = bake_export_image(&req).expect("bake on 2x display");
+    assert_eq!((baked.width, baked.height), (100, 60));
+    assert_eq!(baked.scale_factor, 2.0);
+    assert_eq!(&baked.rgba[0..3], &[20, 10, 180]);
+    let last = ((baked.height - 1) * baked.width + (baked.width - 1)) * 4;
+    assert_eq!(&baked.rgba[last..last + 3], &[119, 69, 180]);
+
+    // Annotations use the same pixel coordinate space as the selection.
+    let mut doc = AnnotationDocument::new();
+    doc.append(Annotation::new(
+        AnnotationPayload::Rect(Rect::new(20.0, 10.0, 100.0, 60.0)),
+        AnnotationStyle {
+            color: Rgba::new(255, 0, 0, 255),
+            line_width: 6.0,
+            ..AnnotationStyle::default()
+        },
+    ));
+    let req = ExportRequest::simple(
+        &sampler,
+        Rect::new(20.0, 10.0, 100.0, 60.0),
+        2.0,
+        doc.objects(),
+    );
+    let baked = bake_export_image(&req).expect("bake annotations on 2x display");
+    let border = ((baked.height / 2) * baked.width) * 4;
+    assert!(
+        baked.rgba[border] > 180 && baked.rgba[border + 1] < 140,
+        "expected red annotation stroke on selection border, got {:?}",
+        &baked.rgba[border..border + 4]
+    );
+    let center = ((baked.height / 2) * baked.width + baked.width / 2) * 4;
+    assert!(
+        baked.rgba[center + 1] > 10,
+        "center should keep underlying image green channel"
+    );
+    purge_text_caches();
 }

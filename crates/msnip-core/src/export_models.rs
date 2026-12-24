@@ -215,13 +215,13 @@ impl CaptureWatermarkConfig {
         base.to_owned()
     }
 
-    /// Samples a 6×6 grid inside `selection` to decide whether the image is dark (Rec.709 < 0.52).
-    pub fn estimate_is_dark(sampler: &PixelSampler, selection: Rect, scale: f64) -> bool {
-        let s = scale.max(1.0);
-        let min_x = ((selection.min_x() * s).round() as i32).max(0);
-        let min_y = ((selection.min_y() * s).round() as i32).max(0);
-        let max_x = ((selection.max_x() * s).round() as i32 - 1).min(sampler.width() as i32 - 1);
-        let max_y = ((selection.max_y() * s).round() as i32 - 1).min(sampler.height() as i32 - 1);
+    /// Samples a 6×6 grid inside `selection` (sampler pixel coordinates) to decide whether the
+    /// image is dark (Rec.709 < 0.52).
+    pub fn estimate_is_dark(sampler: &PixelSampler, selection: Rect) -> bool {
+        let min_x = (selection.min_x().round() as i32).max(0);
+        let min_y = (selection.min_y().round() as i32).max(0);
+        let max_x = (selection.max_x().round() as i32 - 1).min(sampler.width() as i32 - 1);
+        let max_y = (selection.max_y().round() as i32 - 1).min(sampler.height() as i32 - 1);
         if max_x < min_x || max_y < min_y {
             return false;
         }
