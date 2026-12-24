@@ -38,8 +38,8 @@ pub use export_models::{
     OverlayToolbarLayout, SaveFilenameTemplate, TimestampParts, WatermarkStyle,
 };
 pub use geometry::{
-    Geometry, PixelCaliper, PixelCaliperResult, PixelSampler, Point, Rect, ResizeHandle, Size,
-    WindowPlacementGeometry,
+    Geometry, PixelCaliper, PixelCaliperResult, PixelSampler, Point, Rect, ResizeHandle,
+    RgbSampler, Size, WindowPlacementGeometry,
 };
 pub use i18n::{InterfaceLanguage, MSnipL10n, ResolvedLanguage};
 pub use pin_and_shelf::{

@@ -5,55 +5,18 @@
 //! - 8 On-Demand Floating Desktop Pin Windows (`WindowKind::Panel`)
 //! - System Tray + Global Shortcuts (`Alt+A` capture, `Alt+Q` top shelf, `Alt+T` toggle pins)
 
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
-use std::time::Duration;
-
-use msnip_core::{AppConfig, AppearanceMode, Rgba as CoreRgba, TopShelfTriggerMode};
+use msnip_core::{AppConfig, TopShelfTriggerMode};
 use msnip_platform::{ConfigStore, DesktopEnvironmentInfo};
 use nsh_core::desktop::{
-    QuitMode, TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrameStyle,
-    WindowKind, WindowLevel, WindowMode, WindowPointerEvents,
+    DisplayId, QuitMode, TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes,
+    WindowFrameStyle, WindowKind, WindowLevel, WindowMode, WindowPointerEvents,
 };
 use nsh_core::element::desktop::{
     MenuItem, quit, register_global_shortcut, set_quit_mode, set_tray, tray, window as app_window,
 };
 use nsh_core::prelude::*;
 
-/// Minimal zero-dependency async timer future for NSH `spawn(...)` tasks.
-fn sleep_ms(ms: u64) -> impl Future<Output = ()> {
-    struct Sleep {
-        done: Arc<Mutex<(bool, Option<Waker>)>>,
-    }
-    impl Future for Sleep {
-        type Output = ();
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-            let mut st = self.done.lock().unwrap_or_else(|e| e.into_inner());
-            if st.0 {
-                Poll::Ready(())
-            } else {
-                st.1 = Some(cx.waker().clone());
-                Poll::Pending
-            }
-        }
-    }
-    let done = Arc::new(Mutex::new((false, None::<Waker>)));
-    let done_bg = Arc::clone(&done);
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(ms));
-        let waker = {
-            let mut st = done_bg.lock().unwrap_or_else(|e| e.into_inner());
-            st.0 = true;
-            st.1.take()
-        };
-        if let Some(w) = waker {
-            w.wake();
-        }
-    });
-    Sleep { done }
-}
+use std::time::Duration;
 
 /// Inline monochrome 22x22 M-viewfinder SVG template icon for the system tray.
 /// Automatically rasterized at 16/24/32px ARGB32 `IconPixmap` on Linux StatusNotifierItem
@@ -75,9 +38,7 @@ use crate::toolbar::floating_dual_toolbar;
 pub fn App() -> impl IntoElement {
     let initial_cfg = ConfigStore::global().snapshot();
     let cfg = signal(initial_cfg.clone());
-    let dark = signal(initial_cfg.appearance_mode != AppearanceMode::Light);
-    let surface = signal(initial_cfg.surface_style);
-    let theme = ThemeSignals { dark, surface };
+    let theme = ThemeSignals::new(cfg);
 
     let settings_open = signal(true);
     let active_tab = signal(SettingsTab::General);
@@ -88,14 +49,14 @@ pub fn App() -> impl IntoElement {
     let pin_rev = signal(PinPoolStore::global().revision());
     let history_rev = signal(1u64);
     let ui_state = signal(CaptureSessionStore::global().ui_snapshot());
-    let toast_msg = signal(Option::<String>::None);
+    let toast_msg = signal(Option::<SharedString>::None);
     let ocr_state = signal(OcrPanelState::default());
     let silent_ocr_toast = signal(SilentOcrToastState::default());
     let latex_state = signal(LatexPanelState::default());
     let shortcut_status = signal(if initial_cfg.hotkeys_enabled {
-        String::from("正在注册 Alt+A…")
+        SharedString::from("正在注册 Alt+A…")
     } else {
-        String::from("全局热键已关闭")
+        SharedString::from("全局热键已关闭")
     });
     let env_info = DesktopEnvironmentInfo::detect();
     let caps = runtime_capabilities();
@@ -105,12 +66,14 @@ pub fn App() -> impl IntoElement {
     };
 
     let trigger_capture_instant = move |use_live: bool| {
-        let frame = if use_live {
-            msnip_platform::capture_primary_screen()
+        let desktop = if use_live {
+            msnip_platform::capture_desktop()
         } else {
-            msnip_platform::synthetic_demo_frame(1440, 900)
+            msnip_platform::DesktopCapture::from_frame(msnip_platform::synthetic_demo_frame(
+                1440, 900,
+            ))
         };
-        let next = CaptureSessionStore::global().reset_with_frame(frame, None);
+        let next = CaptureSessionStore::global().reset_with_desktop(desktop, None);
         ui_state.set(next);
         overlay_open.set(true);
     };
@@ -123,7 +86,7 @@ pub fn App() -> impl IntoElement {
             settings_open.set(false);
             shelf_open.set(false);
             spawn(async move {
-                sleep_ms(110).await;
+                timer(Duration::from_millis(110)).await;
                 trigger_capture_instant(true);
             });
         } else {
@@ -139,7 +102,7 @@ pub fn App() -> impl IntoElement {
             toast_seq.replace(seq);
             let ms = (cfg.get().toast_duration_seconds.clamp(0.8, 8.0) * 1000.0).round() as u64;
             spawn(async move {
-                sleep_ms(ms).await;
+                timer(Duration::from_millis(ms)).await;
                 if toast_seq.get() == seq {
                     toast_msg.set(None);
                 }
@@ -155,7 +118,7 @@ pub fn App() -> impl IntoElement {
             silent_seq.replace(seq);
             spawn(async move {
                 while silent_seq.get() == seq && silent_ocr_toast.get().active {
-                    sleep_ms(500).await;
+                    timer(Duration::from_millis(500)).await;
                     if silent_seq.get() == seq && silent_ocr_toast.get().active {
                         silent_ocr_toast.update(|s| s.tick(0.5));
                     }
@@ -198,9 +161,9 @@ pub fn App() -> impl IntoElement {
         spawn(async move {
             let ok = cap_ans.await;
             shortcut_status.set(if ok {
-                "Alt+A 已就绪".into()
+                SharedString::from("Alt+A 已就绪")
             } else {
-                "Alt+A 待系统授权或被占用".into()
+                SharedString::from("Alt+A 待系统授权或被占用")
             });
         });
     }
@@ -239,51 +202,6 @@ pub fn App() -> impl IntoElement {
             )
         });
 
-    // 2) Fullscreen Frozen Capture Overlay Window (frameless, no titlebar)
-    let mut ov_tb = TitleBarOptions::default();
-    ov_tb.style = TitleBarStyle::Hidden;
-    ov_tb.controls = TitleBarControls::App;
-    ov_tb.height = Some(px(0.0));
-
-    let mut ov_attrs = WindowAttributes::default();
-    ov_attrs.frame = Some(WindowFrameStyle::None);
-    ov_attrs.title_bar = Some(ov_tb);
-    ov_attrs.level = Some(WindowLevel::ScreenSaver);
-    ov_attrs.pointer_events = Some(WindowPointerEvents::Auto);
-    ov_attrs.resizable = Some(true);
-    ov_attrs.maximizable = Some(true);
-    ov_attrs.focusable = Some(true);
-    ov_attrs.closable = Some(true);
-    ov_attrs.transparent = Some(true);
-    ov_attrs.shadow = Some(false);
-    ov_attrs.close_on_escape = Some(false);
-    ov_attrs.activate = Some(true);
-
-    let overlay_win = app_window()
-        .id("capture-overlay")
-        .kind(WindowKind::Overlay)
-        .title("MSnip Capture Overlay")
-        .default_size(size(px(1920.0), px(1080.0)))
-        .default_mode(WindowMode::FullScreen)
-        .attributes(ov_attrs)
-        .open(overlay_open)
-        .on_open_change(move |e| overlay_open.set(e.open))
-        .content(move || {
-            capture_overlay_view(
-                theme,
-                cfg,
-                ui_state,
-                overlay_open,
-                pin_rev,
-                pins_hidden,
-                history_rev,
-                toast_msg,
-                ocr_state,
-                silent_ocr_toast,
-                latex_state,
-            )
-        });
-
     // 3) 98pt Floating Top Shelf Panel
     let shelf_win = top_shelf_window(
         theme,
@@ -303,29 +221,78 @@ pub fn App() -> impl IntoElement {
         let style_pref = cfg.get().redaction_style;
         let next = CaptureSessionStore::global().apply_sensitive_redactions(&matches, style_pref);
         ui_state.set(next);
-        toast_msg.set(Some(format!("已应用 {} 处敏感打码", matches.len())));
+        toast_msg.set(Some(SharedString::from(format!("已应用 {} 处敏感打码", matches.len()))));
     });
     let silent_ocr_win = silent_ocr_toast_window(theme, lang, silent_ocr_toast, move || {
         ocr_state.update(|s| s.open = true);
     });
     let latex_win = latex_panel_window(theme, lang, latex_state, cfg, toast_msg);
 
+    // 2) One fullscreen frozen overlay per display (a Wayland surface cannot span monitors).
+    let displays = nsh_core::element::desktop::displays();
+    let mut root = view().child(main_win);
+    if displays.is_empty() {
+        root = root.child(capture_overlay_window(
+            None,
+            0,
+            theme,
+            cfg,
+            ui_state,
+            overlay_open,
+            pin_rev,
+            pins_hidden,
+            history_rev,
+            toast_msg,
+            ocr_state,
+            silent_ocr_toast,
+            latex_state,
+        ));
+    } else {
+        for (idx, d) in displays.iter().enumerate() {
+            root = root.child(capture_overlay_window(
+                Some((
+                    d.id,
+                    d.bounds.size.width.0 as f64,
+                    d.bounds.size.height.0 as f64,
+                )),
+                idx,
+                theme,
+                cfg,
+                ui_state,
+                overlay_open,
+                pin_rev,
+                pins_hidden,
+                history_rev,
+                toast_msg,
+                ocr_state,
+                silent_ocr_toast,
+                latex_state,
+            ));
+        }
+    }
     // 5) 8 On-Demand Floating Desktop Pin Window Slots
-    let mut root = view()
-        .child(main_win)
-        .child(overlay_win)
+    root = root
         .child(shelf_win)
         .child(toast_win)
         .child(ocr_win)
         .child(silent_ocr_win)
         .child(latex_win);
     for slot in 0..PIN_POOL_SLOTS {
-        root = root.child(pin_window_slot(slot, theme, pin_rev, pins_hidden, toast_msg));
+        root = root.child(pin_window_slot(
+            slot,
+            theme,
+            pin_rev,
+            pins_hidden,
+            toast_msg,
+        ));
     }
     root
 }
 
-fn floating_toast_window(theme: ThemeSignals, toast_msg: Signal<Option<String>>) -> impl IntoElement {
+fn floating_toast_window(
+    theme: ThemeSignals,
+    toast_msg: Signal<Option<SharedString>>,
+) -> impl IntoElement {
     let mut tb = TitleBarOptions::default();
     tb.style = TitleBarStyle::Hidden;
     tb.controls = TitleBarControls::App;
@@ -355,7 +322,7 @@ fn floating_toast_window(theme: ThemeSignals, toast_msg: Signal<Option<String>>)
                 .items_center()
                 .justify_center()
                 .p_1()
-                .bg(to_hsla(CoreRgba(0x00000000)))
+                .bg(to_hsla(theme.geek().clear))
                 .child(
                     crate::theme_bridge::geek_card(theme, 10.0)
                         .h(px(34.0))
@@ -374,6 +341,80 @@ fn floating_toast_window(theme: ThemeSignals, toast_msg: Signal<Option<String>>)
 }
 
 #[allow(clippy::too_many_arguments)]
+fn capture_overlay_window(
+    display: Option<(DisplayId, f64, f64)>,
+    screen_index: usize,
+    theme: ThemeSignals,
+    cfg: Signal<AppConfig>,
+    ui_state: Signal<ToolbarUiState>,
+    overlay_open: Signal<bool>,
+    pin_rev: Signal<u64>,
+    pins_hidden: Signal<bool>,
+    history_rev: Signal<u64>,
+    toast_msg: Signal<Option<SharedString>>,
+    ocr_state: Signal<OcrPanelState>,
+    silent_ocr_toast: Signal<SilentOcrToastState>,
+    latex_state: Signal<LatexPanelState>,
+) -> impl IntoElement {
+    let mut ov_tb = TitleBarOptions::default();
+    ov_tb.style = TitleBarStyle::Hidden;
+    ov_tb.controls = TitleBarControls::App;
+    ov_tb.height = Some(px(0.0));
+
+    let mut ov_attrs = WindowAttributes::default();
+    ov_attrs.frame = Some(WindowFrameStyle::None);
+    ov_attrs.title_bar = Some(ov_tb);
+    ov_attrs.level = Some(WindowLevel::ScreenSaver);
+    ov_attrs.pointer_events = Some(WindowPointerEvents::Auto);
+    ov_attrs.resizable = Some(true);
+    ov_attrs.maximizable = Some(true);
+    ov_attrs.focusable = Some(true);
+    ov_attrs.closable = Some(true);
+    ov_attrs.transparent = Some(true);
+    ov_attrs.shadow = Some(false);
+    ov_attrs.close_on_escape = Some(false);
+    ov_attrs.activate = Some(true);
+
+    let mut win = app_window()
+        .kind(WindowKind::Overlay)
+        .title(format!("MSnip Capture Overlay {screen_index}"))
+        .default_size(size(px(1920.0), px(1080.0)))
+        .default_mode(WindowMode::FullScreen)
+        .attributes(ov_attrs)
+        .open(move || {
+            overlay_open.get() && {
+                let _ = ui_state.get();
+                CaptureSessionStore::global().read(|s| s.desktop.screens.len() > screen_index)
+            }
+        })
+        .on_open_change(move |e| overlay_open.set(e.open));
+    if let Some((id, w, h)) = display {
+        win = win
+            .id(format!("capture-overlay-{:016x}", id.0))
+            .display(id)
+            .default_size(size(px(w.max(1.0) as f32), px(h.max(1.0) as f32)));
+    } else {
+        win = win.id(format!("capture-overlay-fallback-{screen_index}"));
+    }
+    win.content(move || {
+        capture_overlay_view(
+            theme,
+            cfg,
+            ui_state,
+            overlay_open,
+            pin_rev,
+            pins_hidden,
+            history_rev,
+            toast_msg,
+            ocr_state,
+            silent_ocr_toast,
+            latex_state,
+            screen_index,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn capture_overlay_view(
     theme: ThemeSignals,
     cfg: Signal<AppConfig>,
@@ -382,28 +423,39 @@ fn capture_overlay_view(
     pin_rev: Signal<u64>,
     pins_hidden: Signal<bool>,
     history_rev: Signal<u64>,
-    toast_msg: Signal<Option<String>>,
+    toast_msg: Signal<Option<SharedString>>,
     ocr_state: Signal<OcrPanelState>,
     silent_ocr_toast: Signal<SilentOcrToastState>,
     latex_state: Signal<LatexPanelState>,
+    screen_index: usize,
 ) -> impl IntoElement {
     view()
         .flex_1()
         .relative()
-        .bg(to_hsla(CoreRgba(0x00000000)))
+        .bg(to_hsla(theme.geek().clear))
         .child(
             native("msnip.surface")
-                .prop("sessionRev", move || serde_json::json!(ui_state.get().revision))
-                .prop("frameGen", move || serde_json::json!(ui_state.get().frame_gen))
+                .prop("screenIndex", serde_json::json!(screen_index))
+                .prop("sessionRev", move || {
+                    serde_json::json!(ui_state.get().revision)
+                })
+                .prop("frameGen", move || {
+                    serde_json::json!(ui_state.get().frame_gen)
+                })
                 .on_native_event(move |ev: &NativeEvent| match ev.name.as_ref() {
                     "sync" => {
                         ui_state.set(CaptureSessionStore::global().ui_snapshot());
                     }
                     "close" => {
                         if let Some(msg) = ev.data.get("toast").and_then(|v| v.as_str()) {
-                            toast_msg.set(Some(msg.to_owned()));
+                            toast_msg.set(Some(SharedString::from(msg.to_owned())));
                         }
-                        if ev.data.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        if ev
+                            .data
+                            .get("pinned")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
                             pins_hidden.set(false);
                             pin_rev.set(PinPoolStore::global().revision());
                         }
@@ -412,7 +464,7 @@ fn capture_overlay_view(
                     }
                     "toast" => {
                         if let Some(msg) = ev.data.get("text").and_then(|v| v.as_str()) {
-                            toast_msg.set(Some(msg.to_owned()));
+                            toast_msg.set(Some(SharedString::from(msg.to_owned())));
                         }
                     }
                     _ => {}
@@ -433,5 +485,6 @@ fn capture_overlay_view(
             ocr_state,
             silent_ocr_toast,
             latex_state,
+            screen_index,
         ))
 }

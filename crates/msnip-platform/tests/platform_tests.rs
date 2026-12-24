@@ -1,5 +1,8 @@
-use msnip_core::{PixelCaliper, Point, Rect, VisualDetector};
-use msnip_platform::{DesktopEnvironmentInfo, synthetic_demo_frame};
+use msnip_core::{PixelCaliper, Point, Rect, RgbSampler, VisualDetector};
+use msnip_platform::{
+    CapturedFrame, DesktopCapture, DesktopEnvironmentInfo, ScreenCapture, ScreenGeometry,
+    synthetic_demo_frame,
+};
 
 #[test]
 fn synthetic_scene_supports_visual_snap_and_caliper() {
@@ -133,9 +136,36 @@ fn config_store_and_capture_history_ring_eviction() {
     let hist_dir = base.join("history");
     let ring = CaptureHistoryRing::open(hist_dir.clone(), 2);
     let fake_png = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
-    let e1 = ring.record_png(fake_png.clone(), Some(fake_png.clone()), 100, 80, 2.0, false).unwrap();
-    let e2 = ring.record_png(fake_png.clone(), Some(fake_png.clone()), 200, 160, 2.0, false).unwrap();
-    let e3 = ring.record_png(fake_png.clone(), Some(fake_png.clone()), 300, 240, 2.0, false).unwrap();
+    let e1 = ring
+        .record_png(
+            fake_png.clone(),
+            Some(fake_png.clone()),
+            100,
+            80,
+            2.0,
+            false,
+        )
+        .unwrap();
+    let e2 = ring
+        .record_png(
+            fake_png.clone(),
+            Some(fake_png.clone()),
+            200,
+            160,
+            2.0,
+            false,
+        )
+        .unwrap();
+    let e3 = ring
+        .record_png(
+            fake_png.clone(),
+            Some(fake_png.clone()),
+            300,
+            240,
+            2.0,
+            false,
+        )
+        .unwrap();
     assert_eq!(ring.entries().len(), 2);
     assert_eq!(ring.entries()[0].id, e3.id);
     assert_eq!(ring.entries()[1].id, e2.id);
@@ -154,4 +184,82 @@ fn config_store_and_capture_history_ring_eviction() {
     assert!(shelf.items().is_empty());
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+fn solid_frame(width: usize, height: usize, scale: f64, rgb: [u8; 3]) -> CapturedFrame {
+    let mut px = Vec::with_capacity(width * height * 4);
+    for _ in 0..width * height {
+        px.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+    }
+    CapturedFrame {
+        width,
+        height,
+        scale_factor: scale,
+        rgba: std::sync::Arc::from(px),
+        source_label: "test".into(),
+    }
+}
+
+#[test]
+fn mixed_dpi_desktop_preserves_per_screen_geometry_and_sampling() {
+    let desktop = std::sync::Arc::new(DesktopCapture::from_screen_captures(vec![
+        ScreenCapture {
+            geometry: ScreenGeometry {
+                name: "DP-1".into(),
+                logical_x: -800.0,
+                logical_y: 0.0,
+                logical_width: 800.0,
+                logical_height: 600.0,
+                scale_factor: 2.0,
+            },
+            frame: solid_frame(1600, 1200, 2.0, [255, 0, 0]),
+        },
+        ScreenCapture {
+            geometry: ScreenGeometry {
+                name: "DP-2".into(),
+                logical_x: 0.0,
+                logical_y: 0.0,
+                logical_width: 800.0,
+                logical_height: 600.0,
+                scale_factor: 1.0,
+            },
+            frame: solid_frame(800, 600, 1.0, [0, 0, 255]),
+        },
+    ]));
+    // Union rects are normalized so the negative-origin monitor starts at (0,0).
+    assert_eq!(desktop.logical_width, 1600.0);
+    assert_eq!(desktop.logical_height, 600.0);
+    assert_eq!(
+        desktop.screen_rect(0),
+        Some(Rect::new(0.0, 0.0, 800.0, 600.0))
+    );
+    assert_eq!(
+        desktop.screen_rect(1),
+        Some(Rect::new(800.0, 0.0, 800.0, 600.0))
+    );
+
+    let s1 = desktop.sampler(1.0);
+    assert_eq!(s1.width(), 1600);
+    assert_eq!(s1.sample_rgb(400, 100), (255, 0, 0));
+    assert_eq!(s1.sample_rgb(1200, 100), (0, 0, 255));
+
+    // Scaled coordinates: logical * 2.
+    let s2 = desktop.sampler(2.0);
+    assert_eq!(s2.width(), 3200);
+    assert_eq!(s2.sample_rgb(800, 200), (255, 0, 0));
+    assert_eq!(s2.sample_rgb(2400, 200), (0, 0, 255));
+
+    // Export scale follows the screens the selection intersects.
+    assert_eq!(
+        desktop.export_scale_for(Rect::new(0.0, 0.0, 400.0, 300.0)),
+        2.0
+    );
+    assert_eq!(
+        desktop.export_scale_for(Rect::new(900.0, 0.0, 400.0, 300.0)),
+        1.0
+    );
+    assert_eq!(
+        desktop.export_scale_for(Rect::new(400.0, 0.0, 800.0, 300.0)),
+        2.0
+    );
 }

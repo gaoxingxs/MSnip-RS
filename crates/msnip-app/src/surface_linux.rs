@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use msnip_core::{
     Annotation, AnnotationHandle, AnnotationPayload, AutoSnapHierarchy, AutoSnapStickyTrail,
-    Geometry, Point, Rect, ResizeHandle, Rgba, SnapSpring, ToolKind, VisualDetector,
+    Geometry, Point, Rect, ResizeHandle, RgbSampler, Rgba, SnapSpring, ToolKind, VisualDetector,
 };
 use msnip_ui::CaptureSessionStore;
 use nsh_core::JsonValue;
@@ -82,14 +82,23 @@ struct LocalSurfaceState {
     last_toolbar_sync: Instant,
     last_click_time: Option<Instant>,
     last_cursor: &'static str,
+    last_visual_seq: u64,
+    screen_index: usize,
+    screen_index_explicit: bool,
     layer_shell_configured: bool,
     window_keys_attached: bool,
 }
 
 impl LocalSurfaceState {
     fn new() -> Self {
-        let (frame_gen, cached_surface) = CaptureSessionStore::global()
-            .read(|s| (s.frame_gen, rgba_to_cairo_surface(&s.frame)));
+        let (frame_gen, visual_seq, cached_surface) = CaptureSessionStore::global().read(|s| {
+            let surf = s
+                .desktop
+                .screens
+                .first()
+                .and_then(|sc| rgba_to_cairo_surface(&sc.frame));
+            (s.frame_gen, s.visual_seq, surf)
+        });
         let now = Instant::now();
         Self {
             frame_gen,
@@ -110,6 +119,9 @@ impl LocalSurfaceState {
             last_toolbar_sync: now - Duration::from_secs(1),
             last_click_time: None,
             last_cursor: "",
+            last_visual_seq: visual_seq,
+            screen_index: 0,
+            screen_index_explicit: false,
             layer_shell_configured: false,
             window_keys_attached: false,
         }
@@ -119,8 +131,13 @@ impl LocalSurfaceState {
         let cur_gen = CaptureSessionStore::global().read(|s| s.frame_gen);
         if cur_gen != self.frame_gen {
             self.frame_gen = cur_gen;
-            self.cached_surface =
-                CaptureSessionStore::global().read(|s| rgba_to_cairo_surface(&s.frame));
+            self.cached_surface = CaptureSessionStore::global().read(|s| {
+                s.desktop
+                    .screens
+                    .get(self.screen_index)
+                    .or_else(|| s.desktop.screens.first())
+                    .and_then(|sc| rgba_to_cairo_surface(&sc.frame))
+            });
             self.ann_cache.clear();
             self.draft_seq = 0;
             self.drag_mode = DragMode::None;
@@ -214,36 +231,19 @@ impl LinuxCaptureSurface {
                         win.add_controller(key_ctrl);
                     }
 
-                    if !st.layer_shell_configured {
-                        // Decouple from parent settings window so Wayland/KWin allows true fullscreen.
-                        win.set_transient_for(None::<&gtk::Window>);
-                        win.set_decorated(false);
-                        win.set_resizable(true);
-                        if !win.is_realized() && layer_shell_linux::is_runtime_supported() {
-                            win.unfullscreen();
-                            let ptr = glib::translate::ToGlibPtr::<*mut _>::to_glib_none(&win).0
-                                as *mut std::ffi::c_void;
-                            if layer_shell_linux::try_configure_overlay_window(ptr) {
-                                st.layer_shell_configured = true;
-                                log::info!(
-                                    "Configured capture overlay via gtk4-layer-shell OVERLAY layer"
-                                );
-                                return;
+                    let explicit = st.screen_index_explicit;
+                    drop(st);
+                    if explicit {
+                        configure_overlay_window_for(&local, &win);
+                    } else {
+                        let local_idle = Rc::clone(&local);
+                        let area_idle = area_weak.clone();
+                        glib::timeout_add_local_once(Duration::from_millis(0), move || {
+                            if let Some(a) = area_idle.upgrade() {
+                                configure_overlay_window(&local_idle, &a);
                             }
-                        }
-                        st.layer_shell_configured = true;
-                        win.fullscreen();
+                        });
                     }
-                }
-            });
-        }
-
-        // Sync actual logical overlay viewport dimensions so floating toolbar maps 1:1 on HiDPI displays
-        {
-            let ctx_r = ctx.clone();
-            area.connect_resize(move |_w, width, height| {
-                if CaptureSessionStore::global().set_viewport_size(width as f64, height as f64) {
-                    ctx_r.emit("sync", serde_json::json!({}));
                 }
             });
         }
@@ -259,15 +259,23 @@ impl LinuxCaptureSurface {
             let local = Rc::clone(&local);
             let area_weak = area.downgrade();
             motion.connect_motion(move |_, x, y| {
-                let Some(area) = area_weak.upgrade() else { return };
+                let Some(area) = area_weak.upgrade() else {
+                    return;
+                };
                 let mut st = local.borrow_mut();
+                let screen_index = st.screen_index;
+                let pt = clamp_logical_point(map_widget_to_logical(
+                    Point::new(x, y),
+                    area.width(),
+                    area.height(),
+                    screen_index,
+                ));
                 if matches!(st.drag_mode, DragMode::None)
-                    && CaptureSessionStore::global().is_toolbar_hit(x, y)
+                    && CaptureSessionStore::global().is_toolbar_hit(pt.x, pt.y)
                 {
                     st.set_cursor(&area, "");
                     return;
                 }
-                let pt = map_widget_to_frame(Point::new(x, y), area.width(), area.height());
                 st.mouse_pos = Some(pt);
 
                 let (sel_opt, auto_snap, active_tool, eyedropper, cr_pt, selected_ann) =
@@ -295,12 +303,12 @@ impl LinuxCaptureSurface {
                         st.last_snap_probe = now;
                         st.last_snap_pt = Some(pt);
                         let hierarchy = CaptureSessionStore::global().read(|s| {
-                            let limit =
-                                Rect::new(0.0, 0.0, s.frame.width as f64, s.frame.height as f64);
+                            let limit = s.desktop.bounds_logical();
+                            let scale = s.sampler_scale;
                             let mut rects =
-                                VisualDetector::detect_visual_rects(pt, limit, &s.sampler, 1.0);
+                                VisualDetector::detect_visual_rects(pt, limit, &s.sampler, scale);
                             let panels =
-                                VisualDetector::enclosing_panels(pt, limit, &s.sampler, 1.0, &[]);
+                                VisualDetector::enclosing_panels(pt, limit, &s.sampler, scale, &[]);
                             rects.extend(panels);
                             rects.push(limit);
                             AutoSnapHierarchy::new(&rects, None, &[])
@@ -321,14 +329,8 @@ impl LinuxCaptureSurface {
                 } else if let Some(sel) = sel_opt
                     && matches!(st.drag_mode, DragMode::None)
                 {
-                    let cursor = hover_cursor_name(
-                        pt,
-                        sel,
-                        active_tool,
-                        eyedropper,
-                        cr_pt,
-                        selected_ann,
-                    );
+                    let cursor =
+                        hover_cursor_name(pt, sel, active_tool, eyedropper, cr_pt, selected_ann);
                     st.set_cursor(&area, cursor);
                 }
 
@@ -345,11 +347,20 @@ impl LinuxCaptureSurface {
             let area_weak = area.downgrade();
             let ctx_rc = ctx.clone();
             rclick.connect_pressed(move |gesture, _, x, y| {
-                if CaptureSessionStore::global().is_toolbar_hit(x, y) {
+                let Some(area) = area_weak.upgrade() else {
+                    return;
+                };
+                let screen_index = local.borrow().screen_index;
+                let pt = map_widget_to_logical(
+                    Point::new(x, y),
+                    area.width(),
+                    area.height(),
+                    screen_index,
+                );
+                if CaptureSessionStore::global().is_toolbar_hit(pt.x, pt.y) {
                     gesture.set_state(gtk::EventSequenceState::Denied);
                     return;
                 }
-                let Some(area) = area_weak.upgrade() else { return };
                 let (closed, cleared_sel) = handle_escape_progressive();
                 if cleared_sel {
                     let mut st = local.borrow_mut();
@@ -414,15 +425,21 @@ impl LinuxCaptureSurface {
             let ctx_begin = ctx.clone();
             drag.connect_drag_begin(move |gesture, x, y| {
                 let store = CaptureSessionStore::global();
-                if store.is_toolbar_hit(x, y) {
+                let Some(area) = area_weak.upgrade() else {
+                    return;
+                };
+                let screen_index = local.borrow().screen_index;
+                let pt = clamp_logical_point(map_widget_to_logical(
+                    Point::new(x, y),
+                    area.width(),
+                    area.height(),
+                    screen_index,
+                ));
+                if store.is_toolbar_hit(pt.x, pt.y) {
                     gesture.set_state(gtk::EventSequenceState::Denied);
                     return;
                 }
-                let Some(area) = area_weak.upgrade() else { return };
                 area.grab_focus();
-                store.set_viewport_size(area.width() as f64, area.height() as f64);
-
-                let pt = map_widget_to_frame(Point::new(x, y), area.width(), area.height());
                 let shift = gesture
                     .current_event_state()
                     .contains(gdk::ModifierType::SHIFT_MASK);
@@ -444,7 +461,11 @@ impl LinuxCaptureSurface {
 
                 // Eyedropper mode: click picks color immediately
                 if eyedropper {
-                    let (r, g, b) = store.read(|s| s.sampler.sample_rgb(pt.x as i32, pt.y as i32));
+                    let (r, g, b) = store.read(|s| {
+                        let cs = s.sampler_scale;
+                        s.sampler
+                            .sample_rgb((pt.x * cs).round() as i32, (pt.y * cs).round() as i32)
+                    });
                     store.set_custom_color(Rgba::new(r as u8, g as u8, b as u8, 255));
                     ctx_begin.emit("sync", serde_json::json!({}));
                     st.drag_mode = DragMode::None;
@@ -493,10 +514,9 @@ impl LinuxCaptureSurface {
                 // Check selected annotation's secondary edit handles
                 if let Some(sel_idx) = selected_ann {
                     let hit_handle = store.read(|s| {
-                        s.doc
-                            .objects()
-                            .get(sel_idx)
-                            .and_then(|a| a.hit_editable_handle(pt, 10.0).map(|h| (h, (**a).clone())))
+                        s.doc.objects().get(sel_idx).and_then(|a| {
+                            a.hit_editable_handle(pt, 10.0).map(|h| (h, (**a).clone()))
+                        })
                     });
                     if let Some((handle, initial)) = hit_handle {
                         store.write_silent(|s| s.doc.begin_transaction());
@@ -605,12 +625,22 @@ impl LinuxCaptureSurface {
             let area_weak = area.downgrade();
             let ctx_upd = ctx.clone();
             drag.connect_drag_update(move |gesture, ox, oy| {
-                let Some(area) = area_weak.upgrade() else { return };
+                let Some(area) = area_weak.upgrade() else {
+                    return;
+                };
                 let (w, h) = (area.width().max(1) as f64, area.height().max(1) as f64);
-                let (fw, fh) = CaptureSessionStore::global()
-                    .read(|s| (s.frame.width.max(1) as f64, s.frame.height.max(1) as f64));
-                let sx = fw / w;
-                let sy = fh / h;
+                let screen_index = local.borrow().screen_index;
+                let (sr, fw, fh) = CaptureSessionStore::global().read(|s| {
+                    (
+                        s.desktop
+                            .screen_rect(screen_index)
+                            .unwrap_or_else(|| s.desktop.bounds_logical()),
+                        s.desktop.logical_width.max(1.0),
+                        s.desktop.logical_height.max(1.0),
+                    )
+                });
+                let sx = sr.width / w;
+                let sy = sr.height / h;
                 let shift = gesture
                     .current_event_state()
                     .contains(gdk::ModifierType::SHIFT_MASK);
@@ -677,10 +707,11 @@ impl LinuxCaptureSurface {
                         let Some((start_x, start_y)) = gesture.start_point() else {
                             return;
                         };
-                        let abs_pt = map_widget_to_frame(
+                        let abs_pt = map_widget_to_logical(
                             Point::new(start_x + ox, start_y + oy),
                             area.width(),
                             area.height(),
+                            st.screen_index,
                         );
                         let dx = abs_pt.x - last.x;
                         let dy = abs_pt.y - last.y;
@@ -689,9 +720,8 @@ impl LinuxCaptureSurface {
                             *moved = true;
                             let idx = *index;
                             store.write_silent(|s| {
-                                let limit = s
-                                    .selection
-                                    .unwrap_or_else(|| Rect::new(0.0, 0.0, fw, fh));
+                                let limit =
+                                    s.selection.unwrap_or_else(|| Rect::new(0.0, 0.0, fw, fh));
                                 s.doc.update_without_history(idx, |a| {
                                     let clamped = a.clamped_translation_delta(dx, dy, limit);
                                     a.translate(clamped.x, clamped.y);
@@ -708,10 +738,11 @@ impl LinuxCaptureSurface {
                         let Some((start_x, start_y)) = gesture.start_point() else {
                             return;
                         };
-                        let target = map_widget_to_frame(
+                        let target = map_widget_to_logical(
                             Point::new(start_x + ox, start_y + oy),
                             area.width(),
                             area.height(),
+                            st.screen_index,
                         );
                         let resized = Annotation::resized(
                             initial,
@@ -731,10 +762,11 @@ impl LinuxCaptureSurface {
                         let Some((start_x, start_y)) = gesture.start_point() else {
                             return;
                         };
-                        let cur = map_widget_to_frame(
+                        let cur = map_widget_to_logical(
                             Point::new(start_x + ox, start_y + oy),
                             area.width(),
                             area.height(),
+                            st.screen_index,
                         );
                         let prev = *last;
                         *last = cur;
@@ -765,11 +797,12 @@ impl LinuxCaptureSurface {
             let area_weak = area.downgrade();
             let ctx_end = ctx.clone();
             drag.connect_drag_end(move |_, ox, oy| {
-                let Some(area) = area_weak.upgrade() else { return };
+                let Some(area) = area_weak.upgrade() else {
+                    return;
+                };
                 let mut st_guard = local.borrow_mut();
                 let st = &mut *st_guard;
                 let store = CaptureSessionStore::global();
-                store.set_viewport_size(area.width() as f64, area.height() as f64);
 
                 let mode = std::mem::replace(&mut st.drag_mode, DragMode::None);
                 match mode {
@@ -832,6 +865,11 @@ impl LinuxCaptureSurface {
                 let now = Instant::now();
                 let dt = now.duration_since(st.last_tick).as_secs_f64();
                 st.last_tick = now;
+                let seq = CaptureSessionStore::global().read(|s| s.visual_seq);
+                if seq != st.last_visual_seq {
+                    st.last_visual_seq = seq;
+                    widget.queue_draw();
+                }
                 if st.spring_gliding
                     && let Some(target) = st.target_snap
                 {
@@ -854,9 +892,11 @@ impl LinuxCaptureSurface {
                 let mouse_pos = st.mouse_pos;
                 let draft_seq = st.draft_seq;
                 let st_ref = &mut *st;
+                let screen_index = st_ref.screen_index;
                 CaptureSessionStore::global().read(|session| {
                     let mut dc = DrawContext {
                         session,
+                        screen_index,
                         cached_surface: st_ref.cached_surface.as_ref(),
                         mouse_pos,
                         spring_rect,
@@ -877,10 +917,29 @@ impl NativeComponent for LinuxCaptureSurface {
         self.area.clone().upcast()
     }
 
-    fn set_prop(&mut self, name: &str, _value: Option<&JsonValue>) {
+    fn set_prop(&mut self, name: &str, value: Option<&JsonValue>) {
         match name {
             "frameGen" | "sessionRev" => {
                 self.local.borrow_mut().reload_if_needed();
+                self.area.queue_draw();
+            }
+            "screenIndex" => {
+                let Some(idx) = value.and_then(|v| v.as_u64()) else {
+                    return;
+                };
+                let mut st = self.local.borrow_mut();
+                let idx = idx as usize;
+                st.screen_index = idx;
+                st.screen_index_explicit = true;
+                st.frame_gen = u64::MAX;
+                st.ann_cache.clear();
+                st.drag_mode = DragMode::None;
+                st.target_snap = None;
+                st.last_snap_pt = None;
+                st.mouse_pos = None;
+                st.reload_if_needed();
+                drop(st);
+                configure_overlay_window(&self.local, &self.area);
                 self.area.queue_draw();
             }
             _ => {}
@@ -929,11 +988,74 @@ fn resize_handle_cursor(handle: ResizeHandle) -> &'static str {
     }
 }
 
-fn map_widget_to_frame(pt: Point, widget_w: i32, widget_h: i32) -> Point {
-    let (fw, fh) = CaptureSessionStore::global()
-        .read(|s| (s.frame.width.max(1) as f64, s.frame.height.max(1) as f64));
+fn map_widget_to_logical(pt: Point, widget_w: i32, widget_h: i32, screen_index: usize) -> Point {
+    let sr = CaptureSessionStore::global().read(|s| {
+        s.desktop
+            .screen_rect(screen_index)
+            .unwrap_or_else(|| s.desktop.bounds_logical())
+    });
     Point::new(
-        (pt.x / widget_w.max(1) as f64 * fw).clamp(0.0, fw - 1.0),
-        (pt.y / widget_h.max(1) as f64 * fh).clamp(0.0, fh - 1.0),
+        sr.x + pt.x / widget_w.max(1) as f64 * sr.width,
+        sr.y + pt.y / widget_h.max(1) as f64 * sr.height,
     )
+}
+
+fn clamp_logical_point(pt: Point) -> Point {
+    let bounds = CaptureSessionStore::global().read(|s| s.desktop.bounds_logical());
+    Point::new(
+        pt.x.clamp(0.0, (bounds.width - 0.001).max(0.0)),
+        pt.y.clamp(0.0, (bounds.height - 0.001).max(0.0)),
+    )
+}
+
+fn gdk_monitor_for_index(index: usize) -> Option<gdk::Monitor> {
+    let display = gdk::Display::default()?;
+    let monitors = display.monitors();
+    for i in 0..monitors.n_items() {
+        if i as usize == index {
+            return monitors.item(i).and_downcast::<gdk::Monitor>();
+        }
+    }
+    None
+}
+
+fn configure_overlay_window(local: &Rc<RefCell<LocalSurfaceState>>, area: &gtk::DrawingArea) {
+    let Some(root) = area.root() else { return };
+    let Ok(win) = root.downcast::<gtk::Window>() else {
+        return;
+    };
+    configure_overlay_window_for(local, &win);
+}
+
+fn configure_overlay_window_for(local: &Rc<RefCell<LocalSurfaceState>>, win: &gtk::Window) {
+    let mut st = local.borrow_mut();
+    if st.layer_shell_configured {
+        return;
+    }
+    win.set_transient_for(None::<&gtk::Window>);
+    win.set_decorated(false);
+    win.set_resizable(true);
+    let monitor = gdk_monitor_for_index(st.screen_index);
+    if !win.is_realized() && layer_shell_linux::is_runtime_supported() {
+        win.unfullscreen();
+        let ptr =
+            glib::translate::ToGlibPtr::<*mut _>::to_glib_none(&win).0 as *mut std::ffi::c_void;
+        let monitor_ptr = monitor.as_ref().map(|m| {
+            glib::translate::ToGlibPtr::<*mut _>::to_glib_none(m).0 as *mut std::ffi::c_void
+        });
+        if layer_shell_linux::try_configure_overlay_window_with_monitor(ptr, monitor_ptr) {
+            st.layer_shell_configured = true;
+            log::info!(
+                "Configured capture overlay #{} via gtk4-layer-shell OVERLAY layer",
+                st.screen_index
+            );
+            return;
+        }
+    }
+    st.layer_shell_configured = true;
+    if let Some(m) = monitor {
+        win.fullscreen_on_monitor(&m);
+    } else {
+        win.fullscreen();
+    }
 }

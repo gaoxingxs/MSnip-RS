@@ -4,7 +4,6 @@
 use msnip_core::config::AppConfig;
 use msnip_core::i18n::{MSnipL10n, ResolvedLanguage};
 use msnip_core::ocr::{LatexEngineKind, LatexPostProcessor, LatexWrapFormat};
-use msnip_core::Rgba as CoreRgba;
 use msnip_platform::ConfigStore;
 use nsh_core::desktop::{
     TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrameStyle,
@@ -14,8 +13,8 @@ use nsh_core::element::desktop::window as app_window;
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 
-use crate::settings_tabs::{pill_btn, primary_btn, seg_btn};
 use crate::theme_bridge::{ThemeSignals, geek_card, to_hsla};
+use crate::ui::{ButtonSize, ButtonVariant, Icon, icon_button, primary_button, segmented};
 
 /// Reactive state for the LaTeX Formula Recognition panel.
 #[derive(Debug, Clone, PartialEq)]
@@ -85,7 +84,7 @@ pub fn latex_panel_window(
     lang: impl Fn() -> ResolvedLanguage + Copy + 'static,
     latex_state: Signal<LatexPanelState>,
     cfg: Signal<AppConfig>,
-    toast_msg: Signal<Option<String>>,
+    toast_msg: Signal<Option<SharedString>>,
 ) -> impl IntoElement {
     let mut tb = TitleBarOptions::default();
     tb.style = TitleBarStyle::Hidden;
@@ -118,7 +117,7 @@ pub fn latex_panel_window(
             view()
                 .flex_1()
                 .p_1()
-                .bg(to_hsla(CoreRgba(0x00000000)))
+                .bg(move || to_hsla(theme.geek().clear))
                 .child(
                     geek_card(theme, 13.0)
                         .flex_1()
@@ -180,14 +179,14 @@ pub fn latex_panel_window(
                                         ),
                                 )
                                 .child(
-                                    view()
-                                        .window_drag(false)
-                                        .child(pill_btn(
-                                            theme,
-                                            || "×".to_owned(),
-                                            false,
-                                            move || latex_state.update(|s| s.open = false),
-                                        )),
+                                    view().window_drag(false).child(icon_button(
+                                        theme,
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::IconSmall,
+                                        Icon::X,
+                                        || "关闭公式面板".into(),
+                                        move || latex_state.update(|s| s.open = false),
+                                    )),
                                 ),
                         )
                         // Body: wrap format segmented bar, editable formula input, formatted preview, copy CTA
@@ -238,18 +237,27 @@ pub fn latex_panel_window(
                                                     LatexWrapFormat::DisplayBrackets,
                                                 )),
                                         )
-                                        .child(primary_btn(
+                                        .child(primary_button(
                                             theme,
                                             move || MSnipL10n::tr(lang(), "复制公式"),
                                             move || {
                                                 let out = latex_state.get().formatted_output();
-                                                match msnip_platform::write_text_clipboard(&out) {
-                                                    Ok(()) => toast_msg.set(Some(MSnipL10n::tr(
-                                                        lang(),
-                                                        "已复制到剪贴板",
-                                                    ))),
-                                                    Err(err) => toast_msg.set(Some(err)),
-                                                }
+                                                spawn(async move {
+                                                    let res = blocking(move || {
+                                                        msnip_platform::write_text_clipboard(&out)
+                                                    })
+                                                    .await
+                                                    .unwrap_or_else(|e| {
+                                                        Err(format!("复制任务失败: {e}"))
+                                                    });
+                                                    match res {
+                                                        Ok(()) => toast_msg.set(Some(SharedString::from(MSnipL10n::tr(
+                                                            lang(),
+                                                            "已复制到剪贴板",
+                                                        )))),
+                                                        Err(err) => toast_msg.set(Some(SharedString::from(err))),
+                                                    }
+                                                });
                                             },
                                         )),
                                 )
@@ -297,7 +305,7 @@ fn wrap_btn(
     cfg: Signal<AppConfig>,
     target: LatexWrapFormat,
 ) -> impl IntoElement {
-    seg_btn(
+    segmented(
         theme,
         move || target.short_title(lang()),
         move || latex_state.get().wrap_format == target,

@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, OnceLock, RwLock};
 
-use msnip_core::{GeekPalette, Rgba as CoreRgba, SurfaceStyle, UiPalette};
+use msnip_core::{AppConfig, AppearanceMode, GeekPalette, Rgba as CoreRgba, SurfaceStyle, UiPalette};
 use msnip_platform::CapturedFrame;
 use nsh_core::{BoxShadow, Color as NshColor, GlassEffect};
 use nsh_core::prelude::*;
@@ -79,17 +79,46 @@ pub fn to_hsla(c: CoreRgba) -> Hsla {
 
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeSignals {
-    pub dark: Signal<bool>,
-    pub surface: Signal<SurfaceStyle>,
+    /// The single owner of appearance and surface selection. `dark` resolves
+    /// `AppearanceMode::System` against the live system appearance.
+    pub cfg: Signal<AppConfig>,
 }
 
 impl ThemeSignals {
+    pub fn new(cfg: Signal<AppConfig>) -> Self {
+        Self { cfg }
+    }
+
+    pub fn dark(self) -> bool {
+        match self.cfg.get().appearance_mode {
+            AppearanceMode::Dark => true,
+            AppearanceMode::Light => false,
+            AppearanceMode::System => nsh_core::element::dark(),
+        }
+    }
+
+    pub fn surface(self) -> SurfaceStyle {
+        self.cfg.get().surface_style
+    }
+
     pub fn geek(self) -> GeekPalette {
-        GeekPalette::resolve(self.dark.get(), self.surface.get())
+        GeekPalette::resolve(self.dark(), self.surface())
     }
 
     pub fn ui(self) -> UiPalette {
-        UiPalette::resolve(self.dark.get())
+        UiPalette::resolve(self.dark())
+    }
+}
+
+#[inline]
+fn token_shadow(color: CoreRgba, offset_y: f32, blur: f32, spread: f32, inset: bool) -> BoxShadow {
+    BoxShadow {
+        offset_x: px(0.0),
+        offset_y: px(offset_y),
+        blur: px(blur),
+        spread: px(spread),
+        color: NshColor(color.0),
+        inset,
     }
 }
 
@@ -132,172 +161,51 @@ pub fn geek_card(theme: ThemeSignals, radius: f32) -> View {
         .rounded(px(radius))
         .border_curve(BorderCurve::Continuous)
         .border_1()
-        .border_color(move || {
-            let g = theme.geek();
-            let c = match (theme.surface.get(), theme.dark.get()) {
-                (SurfaceStyle::Classic, _) => g.border,
-                (SurfaceStyle::Frosted, true) => CoreRgba(0xFFFFFF2A),
-                (SurfaceStyle::Frosted, false) => CoreRgba(0xFFFFFFCC),
-                (SurfaceStyle::LiquidGlass, true) => CoreRgba(0xFFFFFF44),
-                (SurfaceStyle::LiquidGlass, false) => CoreRgba(0xFFFFFFEA),
-            };
-            to_hsla(c)
-        })
-        .bg(move || {
-            let c = match (theme.surface.get(), theme.dark.get()) {
-                (SurfaceStyle::Classic, _) => theme.geek().card_bg,
-                (SurfaceStyle::Frosted, true) => CoreRgba(0x1E2430CC),
-                (SurfaceStyle::Frosted, false) => CoreRgba(0xFFFFFFC8),
-                (SurfaceStyle::LiquidGlass, true) => CoreRgba(0x1B2334B2),
-                (SurfaceStyle::LiquidGlass, false) => CoreRgba(0xFFFFFFAC),
-            };
-            to_hsla(c)
-        })
+        .border_color(move || to_hsla(theme.geek().card_border))
+        .bg(move || to_hsla(theme.geek().surface_fill))
         .style_when(
-            move || theme.surface.get() == SurfaceStyle::Classic && !theme.dark.get(),
+            move || theme.surface() == SurfaceStyle::Classic && !theme.dark(),
             |s| {
-                s.shadow([BoxShadow {
-                    offset_x: px(0.0),
-                    offset_y: px(1.0),
-                    blur: px(4.0),
-                    spread: px(0.0),
-                    color: NshColor(0x0F1A2E0F),
-                    inset: false,
-                }])
+                let c = theme.geek().card_shadow_drop;
+                s.shadow([token_shadow(c, 1.0, 4.0, 0.0, false)])
             },
         )
         .style_when(
-            move || theme.surface.get() == SurfaceStyle::Frosted && theme.dark.get(),
+            move || theme.surface() == SurfaceStyle::Frosted,
             |s| {
+                let g = theme.geek();
                 s.backdrop_blur(px(20.0))
                     .bg_linear_to_b()
-                    .gradient_from(to_hsla(CoreRgba(0x283142CC)))
-                    .gradient_to(to_hsla(CoreRgba(0x181D27D9)))
+                    .gradient_from(to_hsla(g.card_grad_from))
+                    .gradient_to(to_hsla(g.card_grad_to))
                     .shadow([
-                        BoxShadow {
-                            offset_x: px(0.0),
-                            offset_y: px(1.0),
-                            blur: px(0.0),
-                            spread: px(0.0),
-                            color: NshColor(0xFFFFFF22),
-                            inset: true,
-                        },
-                        BoxShadow {
-                            offset_x: px(0.0),
-                            offset_y: px(6.0),
-                            blur: px(18.0),
-                            spread: px(-2.0),
-                            color: NshColor(0x00000048),
-                            inset: false,
-                        },
+                        token_shadow(g.card_shadow_rim, 1.0, 0.0, 0.0, true),
+                        token_shadow(g.card_shadow_drop, 4.0, 14.0, -2.0, false),
                     ])
             },
         )
         .style_when(
-            move || theme.surface.get() == SurfaceStyle::Frosted && !theme.dark.get(),
+            move || theme.surface() == SurfaceStyle::LiquidGlass,
             |s| {
-                s.backdrop_blur(px(20.0))
-                    .bg_linear_to_b()
-                    .gradient_from(to_hsla(CoreRgba(0xFFFFFFE2)))
-                    .gradient_to(to_hsla(CoreRgba(0xF1F5FCCC)))
-                    .shadow([
-                        BoxShadow {
-                            offset_x: px(0.0),
-                            offset_y: px(1.0),
-                            blur: px(0.0),
-                            spread: px(0.0),
-                            color: NshColor(0xFFFFFFFF),
-                            inset: true,
-                        },
-                        BoxShadow {
-                            offset_x: px(0.0),
-                            offset_y: px(4.0),
-                            blur: px(14.0),
-                            spread: px(-2.0),
-                            color: NshColor(0x1E2D4A18),
-                            inset: false,
-                        },
-                    ])
-            },
-        )
-        .style_when(
-            move || theme.surface.get() == SurfaceStyle::LiquidGlass && theme.dark.get(),
-            |s| {
+                let g = theme.geek();
                 s.backdrop_blur(px(24.0))
                     .glass_effect(GlassEffect::Regular)
                     .bg_linear_to_br()
-                    .gradient_from(to_hsla(CoreRgba(0x32415BC2)))
-                    .gradient_via(to_hsla(CoreRgba(0x19202EC8)))
-                    .gradient_to(to_hsla(CoreRgba(0x1A2842D0)))
+                    .gradient_from(to_hsla(g.card_grad_from))
+                    .gradient_via(to_hsla(g.card_grad_via))
+                    .gradient_to(to_hsla(g.card_grad_to))
                     .shadow([
-                        BoxShadow {
-                            offset_x: px(0.0),
-                            offset_y: px(1.5),
-                            blur: px(0.0),
-                            spread: px(0.0),
-                            color: NshColor(0xFFFFFF4A),
-                            inset: true,
-                        },
-                        BoxShadow {
-                            offset_x: px(0.0),
-                            offset_y: px(-1.0),
-                            blur: px(0.0),
-                            spread: px(0.0),
-                            color: NshColor(0x4F90FF26),
-                            inset: true,
-                        },
-                        BoxShadow {
-                            offset_x: px(0.0),
-                            offset_y: px(10.0),
-                            blur: px(24.0),
-                            spread: px(-4.0),
-                            color: NshColor(0x0000005C),
-                            inset: false,
-                        },
-                    ])
-            },
-        )
-        .style_when(
-            move || theme.surface.get() == SurfaceStyle::LiquidGlass && !theme.dark.get(),
-            |s| {
-                s.backdrop_blur(px(24.0))
-                    .glass_effect(GlassEffect::Regular)
-                    .bg_linear_to_br()
-                    .gradient_from(to_hsla(CoreRgba(0xFFFFFFF0)))
-                    .gradient_via(to_hsla(CoreRgba(0xF3F7FFD4)))
-                    .gradient_to(to_hsla(CoreRgba(0xE8F0FFCC)))
-                    .shadow([
-                        BoxShadow {
-                            offset_x: px(0.0),
-                            offset_y: px(1.5),
-                            blur: px(0.0),
-                            spread: px(0.0),
-                            color: NshColor(0xFFFFFFFF),
-                            inset: true,
-                        },
-                        BoxShadow {
-                            offset_x: px(0.0),
-                            offset_y: px(-1.0),
-                            blur: px(0.0),
-                            spread: px(0.0),
-                            color: NshColor(0x0C6EF318),
-                            inset: true,
-                        },
-                        BoxShadow {
-                            offset_x: px(0.0),
-                            offset_y: px(8.0),
-                            blur: px(22.0),
-                            spread: px(-4.0),
-                            color: NshColor(0x162A5020),
-                            inset: false,
-                        },
+                        token_shadow(g.card_shadow_rim, 1.5, 0.0, 0.0, true),
+                        token_shadow(g.card_shadow_accent_rim, -1.0, 0.0, 0.0, true),
+                        token_shadow(g.card_shadow_drop, 9.0, 23.0, -4.0, false),
                     ])
             },
         )
         // Top 42% specular optical sheen band for Liquid Glass
         .child(when(
-            move || theme.surface.get() == SurfaceStyle::LiquidGlass,
+            move || theme.surface() == SurfaceStyle::LiquidGlass,
             move || {
+                let g = theme.geek();
                 view()
                     .absolute()
                     .top(px(0.0))
@@ -305,14 +213,8 @@ pub fn geek_card(theme: ThemeSignals, radius: f32) -> View {
                     .right(px(0.0))
                     .h(relative(0.42))
                     .bg_linear_to_b()
-                    .gradient_from(move || {
-                        if theme.dark.get() {
-                            to_hsla(CoreRgba(0xFFFFFF1C))
-                        } else {
-                            to_hsla(CoreRgba(0xFFFFFFB8))
-                        }
-                    })
-                    .gradient_to(to_hsla(CoreRgba(0xFFFFFF00)))
+                    .gradient_from(to_hsla(g.card_sheen_top))
+                    .gradient_to(to_hsla(g.card_sheen_bottom))
                     .pointer_events(PointerEvents::None)
             },
         ))

@@ -8,18 +8,27 @@ pub mod ocr_backends;
 pub mod save;
 pub mod vision_worker;
 
+use msnip_core::{PixelSampler, Rect, RgbSampler};
 use std::sync::{Arc, OnceLock};
-use msnip_core::PixelSampler;
 
 type NativeCaptureHook = Box<dyn Fn() -> Option<CapturedFrame> + Send + Sync>;
+type NativeDesktopCaptureHook = Box<dyn Fn() -> Option<DesktopCapture> + Send + Sync>;
 static NATIVE_CAPTURE_HOOK: OnceLock<NativeCaptureHook> = OnceLock::new();
+static NATIVE_DESKTOP_CAPTURE_HOOK: OnceLock<NativeDesktopCaptureHook> = OnceLock::new();
 
-/// Registers a fast OS-native screen capture backend (e.g. KDE KWin ScreenShot2 D-Bus
-/// on Linux Wayland) invoked before external CLI fallbacks.
+/// Registers a fast OS-native single-frame screen capture backend.
 pub fn register_native_capture_hook(
     hook: impl Fn() -> Option<CapturedFrame> + Send + Sync + 'static,
 ) {
     let _ = NATIVE_CAPTURE_HOOK.set(Box::new(hook));
+}
+
+/// Registers a per-screen native capture backend (e.g. KWin ScreenShot2
+/// `CaptureScreen(name)` for every QScreen/GDK monitor).
+pub fn register_native_desktop_capture_hook(
+    hook: impl Fn() -> Option<DesktopCapture> + Send + Sync + 'static,
+) {
+    let _ = NATIVE_DESKTOP_CAPTURE_HOOK.set(Box::new(hook));
 }
 
 pub use clipboard::{
@@ -57,8 +66,272 @@ pub struct CapturedFrame {
 
 impl CapturedFrame {
     pub fn to_sampler(&self) -> PixelSampler {
-        PixelSampler::from_rgba(self.width, self.height, self.width * 4, Arc::clone(&self.rgba))
+        PixelSampler::from_rgba(
+            self.width,
+            self.height,
+            self.width * 4,
+            Arc::clone(&self.rgba),
+        )
     }
+}
+
+/// Logical geometry and native pixel density of one physical display.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreenGeometry {
+    pub name: String,
+    /// Top-left corner in virtual-desktop logical coordinates (union origin at 0,0).
+    pub logical_x: f64,
+    pub logical_y: f64,
+    pub logical_width: f64,
+    pub logical_height: f64,
+    /// Native device pixels per logical point.
+    pub scale_factor: f64,
+}
+
+impl ScreenGeometry {
+    pub fn logical_rect(&self) -> Rect {
+        Rect::new(
+            self.logical_x,
+            self.logical_y,
+            self.logical_width,
+            self.logical_height,
+        )
+    }
+}
+
+/// One display's native-resolution capture plus its logical placement.
+#[derive(Debug, Clone)]
+pub struct ScreenCapture {
+    pub geometry: ScreenGeometry,
+    pub frame: CapturedFrame,
+}
+
+/// Virtual desktop composed of one native capture per display.
+///
+/// Selection/document coordinates live in the desktop's logical coordinate
+/// space (0..logical_width, 0..logical_height). Mixed-DPI desktops keep each
+/// display's own native frame and DPR; export picks an output scale from the
+/// screens the selection intersects and samples each screen at its own density.
+#[derive(Debug, Clone)]
+pub struct DesktopCapture {
+    pub screens: Vec<ScreenCapture>,
+    pub logical_width: f64,
+    pub logical_height: f64,
+    pub source_label: String,
+}
+
+impl DesktopCapture {
+    /// Normalizes screen rects so the virtual desktop union starts at (0,0).
+    pub fn from_screen_captures(mut screens: Vec<ScreenCapture>) -> Self {
+        let min_x = screens
+            .iter()
+            .map(|s| s.geometry.logical_x)
+            .fold(f64::INFINITY, f64::min);
+        let min_y = screens
+            .iter()
+            .map(|s| s.geometry.logical_y)
+            .fold(f64::INFINITY, f64::min);
+        let max_x = screens
+            .iter()
+            .map(|s| s.geometry.logical_x + s.geometry.logical_width)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let max_y = screens
+            .iter()
+            .map(|s| s.geometry.logical_y + s.geometry.logical_height)
+            .fold(f64::NEG_INFINITY, f64::max);
+        if screens.is_empty() {
+            return Self::from_frame(synthetic_demo_frame(1440, 900));
+        }
+        for s in &mut screens {
+            s.geometry.logical_x -= min_x;
+            s.geometry.logical_y -= min_y;
+        }
+        let logical_width = (max_x - min_x).max(1.0);
+        let logical_height = (max_y - min_y).max(1.0);
+        let source_label = if screens.len() == 1 {
+            screens[0].frame.source_label.clone()
+        } else {
+            format!("Desktop {} screens", screens.len())
+        };
+        Self {
+            screens,
+            logical_width,
+            logical_height,
+            source_label,
+        }
+    }
+
+    /// Wraps a single full-frame capture as a one-screen desktop.
+    pub fn from_frame(frame: CapturedFrame) -> Self {
+        let scale = frame.scale_factor.max(1.0);
+        let lw = (frame.width as f64 / scale).max(1.0);
+        let lh = (frame.height as f64 / scale).max(1.0);
+        let name = frame.source_label.clone();
+        let source_label = frame.source_label.clone();
+        Self {
+            screens: vec![ScreenCapture {
+                geometry: ScreenGeometry {
+                    name,
+                    logical_x: 0.0,
+                    logical_y: 0.0,
+                    logical_width: lw,
+                    logical_height: lh,
+                    scale_factor: scale,
+                },
+                frame,
+            }],
+            logical_width: lw,
+            logical_height: lh,
+            source_label,
+        }
+    }
+
+    pub fn bounds_logical(&self) -> Rect {
+        Rect::new(0.0, 0.0, self.logical_width, self.logical_height)
+    }
+
+    pub fn max_scale(&self) -> f64 {
+        self.screens
+            .iter()
+            .map(|s| s.geometry.scale_factor)
+            .fold(1.0, f64::max)
+            .max(1.0)
+    }
+
+    pub fn screen_rect(&self, index: usize) -> Option<Rect> {
+        self.screens.get(index).map(|s| s.geometry.logical_rect())
+    }
+
+    pub fn screen_index_at_logical(&self, x: f64, y: f64) -> Option<usize> {
+        self.screens.iter().position(|s| {
+            let r = s.geometry.logical_rect();
+            r.contains_point(msnip_core::Point::new(x, y))
+        })
+    }
+
+    /// Output pixels per logical point for exporting `selection`: the highest
+    /// DPR among screens the selection actually intersects.
+    pub fn export_scale_for(&self, selection: Rect) -> f64 {
+        let mut best: Option<f64> = None;
+        for s in &self.screens {
+            let r = s.geometry.logical_rect();
+            if let Some(inter) = r.intersection(selection)
+                && inter.width > 0.5
+                && inter.height > 0.5
+            {
+                let scale = s.geometry.scale_factor.max(1.0);
+                best = Some(best.map_or(scale, |b| b.max(scale)));
+            }
+        }
+        best.unwrap_or_else(|| self.max_scale())
+    }
+
+    /// Builds a sampler over the virtual desktop at `scale` pixels per logical point.
+    pub fn sampler(self: &Arc<Self>, scale: f64) -> DesktopSampler {
+        DesktopSampler {
+            desktop: Arc::clone(self),
+            scale: scale.max(0.1),
+        }
+    }
+}
+
+/// Zero-allocation sampler mapping scaled virtual-desktop coordinates onto
+/// each screen's native frame at that screen's own DPR.
+#[derive(Debug, Clone)]
+pub struct DesktopSampler {
+    desktop: Arc<DesktopCapture>,
+    scale: f64,
+}
+
+impl DesktopSampler {
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    pub fn desktop(&self) -> &Arc<DesktopCapture> {
+        &self.desktop
+    }
+}
+
+impl RgbSampler for DesktopSampler {
+    fn sample_rgb(&self, px: i32, py: i32) -> (i32, i32, i32) {
+        if self.desktop.screens.is_empty() {
+            return (128, 128, 128);
+        }
+        let lx = (px as f64 + 0.5) / self.scale;
+        let ly = (py as f64 + 0.5) / self.scale;
+        let screen = self
+            .desktop
+            .screens
+            .iter()
+            .find(|s| {
+                s.geometry
+                    .logical_rect()
+                    .contains_point(msnip_core::Point::new(lx, ly))
+            })
+            .or_else(|| {
+                // Outside all screens (gaps of an irregular layout): nearest screen edge.
+                self.desktop.screens.iter().min_by(|a, b| {
+                    let da = distance_to_rect(a.geometry.logical_rect(), lx, ly);
+                    let db = distance_to_rect(b.geometry.logical_rect(), lx, ly);
+                    da.total_cmp(&db)
+                })
+            });
+        let Some(screen) = screen else {
+            return (0, 0, 0);
+        };
+        let g = &screen.geometry;
+        let r = g.logical_rect();
+        if !r.contains_point(msnip_core::Point::new(lx, ly)) {
+            return (0, 0, 0);
+        }
+        let f = &screen.frame;
+        if f.width == 0 || f.height == 0 {
+            return (0, 0, 0);
+        }
+        let nx = (((lx - g.logical_x) / g.logical_width.max(0.001)) * f.width as f64)
+            .floor()
+            .clamp(0.0, (f.width - 1) as f64) as usize;
+        let ny = (((ly - g.logical_y) / g.logical_height.max(0.001)) * f.height as f64)
+            .floor()
+            .clamp(0.0, (f.height - 1) as f64) as usize;
+        let off = (ny * f.width + nx) * 4;
+        if off + 3 < f.rgba.len() {
+            (
+                f.rgba[off] as i32,
+                f.rgba[off + 1] as i32,
+                f.rgba[off + 2] as i32,
+            )
+        } else {
+            (128, 128, 128)
+        }
+    }
+
+    fn width(&self) -> usize {
+        (self.desktop.logical_width * self.scale).round().max(1.0) as usize
+    }
+
+    fn height(&self) -> usize {
+        (self.desktop.logical_height * self.scale).round().max(1.0) as usize
+    }
+}
+
+fn distance_to_rect(r: Rect, x: f64, y: f64) -> f64 {
+    let dx = if x < r.min_x() {
+        r.min_x() - x
+    } else if x > r.max_x() {
+        x - r.max_x()
+    } else {
+        0.0
+    };
+    let dy = if y < r.min_y() {
+        r.min_y() - y
+    } else if y > r.max_y() {
+        y - r.max_y()
+    } else {
+        0.0
+    };
+    dx.hypot(dy)
 }
 
 /// Runtime desktop session probe (Wayland/X11, compositor, GPU, layer-shell).
@@ -74,7 +347,8 @@ pub struct DesktopEnvironmentInfo {
 impl DesktopEnvironmentInfo {
     pub fn detect() -> Self {
         let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into());
-        let desktop_name = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".into());
+        let desktop_name =
+            std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".into());
         let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
         let supports_layer_shell = cfg!(target_os = "linux")
             && session_type.eq_ignore_ascii_case("wayland")
@@ -112,6 +386,28 @@ pub fn capture_primary_screen() -> CapturedFrame {
         }
     }
     synthetic_demo_frame(1440, 900)
+}
+
+/// Captures every display into a virtual desktop. Prefers the per-screen native
+/// hook; falls back to a single-frame capture wrapped as one screen.
+pub fn capture_desktop() -> DesktopCapture {
+    if let Some(hook) = NATIVE_DESKTOP_CAPTURE_HOOK.get()
+        && let Some(desktop) = hook()
+    {
+        return desktop;
+    }
+    if let Some(hook) = NATIVE_CAPTURE_HOOK.get()
+        && let Some(frame) = hook()
+    {
+        return DesktopCapture::from_frame(frame);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(frame) = try_linux_cli_capture() {
+            return DesktopCapture::from_frame(frame);
+        }
+    }
+    DesktopCapture::from_frame(synthetic_demo_frame(1440, 900))
 }
 
 #[cfg(target_os = "linux")]
@@ -191,9 +487,18 @@ fn decode_ppm_rgba(path: &std::path::Path, source: &str) -> Option<CapturedFrame
     if next_token(&mut i)? != b"P6" {
         return None;
     }
-    let w: usize = std::str::from_utf8(next_token(&mut i)?).ok()?.parse().ok()?;
-    let h: usize = std::str::from_utf8(next_token(&mut i)?).ok()?.parse().ok()?;
-    let maxval: usize = std::str::from_utf8(next_token(&mut i)?).ok()?.parse().ok()?;
+    let w: usize = std::str::from_utf8(next_token(&mut i)?)
+        .ok()?
+        .parse()
+        .ok()?;
+    let h: usize = std::str::from_utf8(next_token(&mut i)?)
+        .ok()?
+        .parse()
+        .ok()?;
+    let maxval: usize = std::str::from_utf8(next_token(&mut i)?)
+        .ok()?
+        .parse()
+        .ok()?;
     if w == 0 || h == 0 || maxval != 255 || i >= data.len() {
         return None;
     }

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use msnip_core::{
     Annotation, BackdropAspectRatio, BackdropStyle, CaptureExportFormat, CaptureWatermarkConfig,
-    PixelSampler, Point, Rect, WatermarkStyle,
+    Point, Rect, RgbSampler, WatermarkStyle,
 };
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 
@@ -139,7 +139,7 @@ impl RgbaImage {
 /// Complete specification for baking a selection + annotations + effects into an export image.
 #[derive(Debug, Clone)]
 pub struct ExportRequest<'a> {
-    pub sampler: &'a PixelSampler,
+    pub sampler: &'a dyn RgbSampler,
     pub selection: Rect,
     pub image_scale: f64,
     pub annotations: &'a [Arc<Annotation>],
@@ -154,7 +154,7 @@ pub struct ExportRequest<'a> {
 
 impl<'a> ExportRequest<'a> {
     pub fn simple(
-        sampler: &'a PixelSampler,
+        sampler: &'a dyn RgbSampler,
         selection: Rect,
         image_scale: f64,
         annotations: &'a [Arc<Annotation>],
@@ -175,20 +175,21 @@ impl<'a> ExportRequest<'a> {
     }
 }
 
-/// Bakes selection crop + vector annotations + corner radius + quick watermark + gradient backdrop
-/// into a crisp full-resolution `RgbaImage`.
+/// Bakes a logical-coordinate selection + vector annotations + corner radius +
+/// quick watermark + gradient backdrop into a crisp `RgbaImage`.
 ///
-/// `selection` and annotation coordinates are expressed in sampler pixels (the same coordinate
-/// space used by the capture overlay). `image_scale` is the display scale factor and is used
-/// only to size point-based effects (corner radius, watermark, backdrop) and to record DPI.
+/// `selection` and annotation coordinates are in virtual-desktop logical points.
+/// `image_scale` is output pixels per logical point (for mixed-DPI desktops the
+/// caller picks it from the screens the selection intersects). `sampler` is
+/// expected to expose scaled coordinates: `logical * image_scale`.
 pub fn bake_export_image(req: &ExportRequest<'_>) -> Option<RgbaImage> {
     let s = req.image_scale.max(1.0);
     let sw = req.sampler.width() as f64;
     let sh = req.sampler.height() as f64;
-    let x0 = req.selection.min_x().round().clamp(0.0, sw) as usize;
-    let y0 = req.selection.min_y().round().clamp(0.0, sh) as usize;
-    let x1 = req.selection.max_x().round().clamp(0.0, sw) as usize;
-    let y1 = req.selection.max_y().round().clamp(0.0, sh) as usize;
+    let x0 = (req.selection.min_x() * s).round().clamp(0.0, sw) as usize;
+    let y0 = (req.selection.min_y() * s).round().clamp(0.0, sh) as usize;
+    let x1 = (req.selection.max_x() * s).round().clamp(0.0, sw) as usize;
+    let y1 = (req.selection.max_y() * s).round().clamp(0.0, sh) as usize;
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
@@ -228,8 +229,8 @@ pub fn bake_export_image(req: &ExportRequest<'_>) -> Option<RgbaImage> {
         }
     }
 
-    // 1) Vector annotations in sampler pixel coordinates (identical to live preview)
-    let viewport_origin = Point::new(x0 as f64, y0 as f64);
+    // 1) Vector annotations in logical coordinates, scaled into output pixels
+    let viewport_origin = Point::new(x0 as f64 / s, y0 as f64 / s);
     draw_annotations(
         &mut pixmap.as_mut(),
         req.annotations,
@@ -237,12 +238,13 @@ pub fn bake_export_image(req: &ExportRequest<'_>) -> Option<RgbaImage> {
         None,
         Some(req.sampler),
         viewport_origin,
-        1.0,
+        s,
     );
 
     // 2) Quick watermark above annotations, inside corner radius
     if req.watermark_style != WatermarkStyle::None {
-        let is_dark = CaptureWatermarkConfig::estimate_is_dark(req.sampler, req.selection);
+        let scaled_sel = Rect::new(x0 as f64, y0 as f64, out_w as f64, out_h as f64);
+        let is_dark = CaptureWatermarkConfig::estimate_is_dark(req.sampler, scaled_sel);
         let eff_corner = if req.backdrop_style == BackdropStyle::None {
             req.corner_radius_pt
         } else if req.corner_radius_pt > 0.5 {

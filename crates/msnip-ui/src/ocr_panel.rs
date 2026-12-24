@@ -14,7 +14,7 @@ use msnip_core::ocr::{
     OCRLineObservation, OCRPresentationDecision, OCRTableFormatter, OCRTableResult,
     OCRTextFormatter, ParsedBarcodePayload, SensitiveBoxMatch, SensitiveMatchKind,
 };
-use msnip_core::{Rgba as CoreRgba, Size};
+use msnip_core::Size;
 use msnip_platform::OcrInstallGuidance;
 use nsh_core::desktop::{
     TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrameStyle,
@@ -25,8 +25,10 @@ use nsh_core::element::scroll;
 use nsh_core::prelude::*;
 
 use crate::capture_session::open_external_url;
-use crate::settings_tabs::{pill_btn, primary_btn, seg_btn};
 use crate::theme_bridge::{ThemeSignals, geek_card, to_hsla};
+use crate::ui::{
+    ButtonSize, ButtonVariant, Icon, icon_button, pill_button, primary_button, segmented,
+};
 
 /// Active right-pane content tab inside the dual-pane OCR panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -243,7 +245,7 @@ pub fn ocr_dual_pane_window(
     theme: ThemeSignals,
     lang: impl Fn() -> ResolvedLanguage + Copy + 'static,
     ocr_state: Signal<OcrPanelState>,
-    toast_msg: Signal<Option<String>>,
+    toast_msg: Signal<Option<SharedString>>,
     on_apply_redaction: impl Fn(Vec<SensitiveBoxMatch>) + Copy + 'static,
 ) -> impl IntoElement {
     let mut tb = TitleBarOptions::default();
@@ -277,7 +279,7 @@ pub fn ocr_dual_pane_window(
             view()
                 .flex_1()
                 .p_1()
-                .bg(to_hsla(CoreRgba(0x00000000)))
+                .bg(move || to_hsla(theme.geek().clear))
                 .child(
                     geek_card(theme, 13.0)
                         .flex_1()
@@ -334,7 +336,7 @@ pub fn ocr_dual_pane_window(
                                                 .gap_1()
                                                 .rounded(px(7.0))
                                                 .bg(move || to_hsla(theme.geek().seg_track_bg))
-                                                .child(seg_btn(
+                                                .child(segmented(
                                                     theme,
                                                     move || MSnipL10n::tr(lang(), "保持换行"),
                                                     move || {
@@ -352,7 +354,7 @@ pub fn ocr_dual_pane_window(
                                                         });
                                                     },
                                                 ))
-                                                .child(seg_btn(
+                                                .child(segmented(
                                                     theme,
                                                     move || MSnipL10n::tr(lang(), "合并段落"),
                                                     move || {
@@ -373,7 +375,7 @@ pub fn ocr_dual_pane_window(
                                                 .child(when(
                                                     move || ocr_state.get().has_table(),
                                                     move || {
-                                                        seg_btn(
+                                                        segmented(
                                                             theme,
                                                             move || MSnipL10n::tr(lang(), "表格"),
                                                             move || {
@@ -390,7 +392,7 @@ pub fn ocr_dual_pane_window(
                                                     },
                                                 )),
                                         )
-                                        .child(pill_btn(
+                                        .child(pill_button(
                                             theme,
                                             move || {
                                                 let cnt = ocr_state.get().sensitive_matches.len();
@@ -410,7 +412,7 @@ pub fn ocr_dual_pane_window(
                                                 }
                                             },
                                         ))
-                                        .child(primary_btn(
+                                        .child(primary_button(
                                             theme,
                                             move || MSnipL10n::tr(lang(), "复制全部"),
                                             move || {
@@ -419,18 +421,20 @@ pub fn ocr_dual_pane_window(
                                                 match msnip_platform::write_text_clipboard(
                                                     &text_val,
                                                 ) {
-                                                    Ok(()) => toast_msg.set(Some(MSnipL10n::tr(
+                                                    Ok(()) => toast_msg.set(Some(SharedString::from(MSnipL10n::tr(
                                                         lang(),
                                                         "已复制到剪贴板",
-                                                    ))),
-                                                    Err(err) => toast_msg.set(Some(err)),
+                                                    )))),
+                                                    Err(err) => toast_msg.set(Some(SharedString::from(err))),
                                                 }
                                             },
                                         ))
-                                        .child(pill_btn(
+                                        .child(icon_button(
                                             theme,
-                                            || "×".to_owned(),
-                                            false,
+                                            ButtonVariant::Ghost,
+                                            ButtonSize::IconSmall,
+                                            Icon::X,
+                                            || "关闭识字面板".into(),
                                             move || ocr_state.update(|s| s.open = false),
                                         )),
                                 ),
@@ -525,122 +529,161 @@ pub fn ocr_dual_pane_window(
 fn ocr_install_guidance_banner(
     theme: ThemeSignals,
     ocr_state: Signal<OcrPanelState>,
-    toast_msg: Signal<Option<String>>,
+    toast_msg: Signal<Option<SharedString>>,
 ) -> impl IntoElement {
-    dynamic(move || {
-        let Some(guide) = ocr_state.get().install_guidance else {
-            return view();
-        };
-        let primary_cmd = guide.primary_command.clone();
-        let copy_cmd = primary_cmd.clone();
-
-        let mut list = view().flex_col().gap_1();
-        for item in &guide.all_platforms {
-            let platform = item.platform.to_owned();
-            let cmd = item.command.to_owned();
-            let cmd_copy = cmd.clone();
-            list = list.child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(5.0))
-                    .bg(move || to_hsla(theme.geek().control_bg))
-                    .child(
+    let platforms = move || {
+        ocr_state
+            .get()
+            .install_guidance
+            .map(|g| g.all_platforms)
+            .unwrap_or_default()
+    };
+    view()
+        .p_3()
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(move || to_hsla(theme.geek().accent))
+        .bg(move || to_hsla(theme.geek().accent_soft))
+        .flex_col()
+        .gap_2()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(move || {
+                        ocr_state
+                            .get()
+                            .install_guidance
+                            .map(|g| g.headline)
+                            .unwrap_or_default()
+                    })
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(move || to_hsla(theme.geek().ink_primary)),
+                )
+                .child(primary_button(
+                    theme,
+                    move || {
+                        ocr_state
+                            .get()
+                            .install_guidance
+                            .map(|g| format!("复制 {} 安装命令", g.detected_platform))
+                            .unwrap_or_default()
+                    },
+                    move || {
+                        if let Some(cmd) = ocr_state
+                            .get_untracked()
+                            .install_guidance
+                            .map(|g| g.primary_command)
+                        {
+                            let _ = msnip_platform::write_text_clipboard(&cmd);
+                            toast_msg.set(Some(SharedString::from("已复制当前系统安装命令")));
+                        }
+                    },
+                )),
+        )
+        .child(
+            view()
+                .px_2()
+                .py_1()
+                .rounded(px(6.0))
+                .bg(move || to_hsla(theme.geek().input_bg))
+                .child(
+                    text(move || {
+                        ocr_state
+                            .get()
+                            .install_guidance
+                            .map(|g| g.primary_command)
+                            .unwrap_or_default()
+                    })
+                    .text_size(px(11.5))
+                    .text_color(move || to_hsla(theme.geek().accent)),
+                ),
+        )
+        .child(
+            scroll().h(px(136.0)).child(
+                view().flex_col().gap_1().child(each(
+                    platforms,
+                    |item| item.platform,
+                    move |item, _| {
+                        let platform = item.get_untracked().platform.to_owned();
+                        let cmd = item.get_untracked().command.to_owned();
+                        let cmd_copy = cmd.clone();
                         view()
-                            .flex_1()
-                            .flex_col()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.0))
+                            .bg(move || to_hsla(theme.geek().control_bg))
                             .child(
-                                text(platform)
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || to_hsla(theme.geek().ink_secondary)),
+                                view()
+                                    .flex_1()
+                                    .flex_col()
+                                    .child(
+                                        text(platform)
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(move || {
+                                                to_hsla(theme.geek().ink_secondary)
+                                            }),
+                                    )
+                                    .child(
+                                        text(cmd)
+                                            .text_size(px(11.0))
+                                            .text_color(move || {
+                                                to_hsla(theme.geek().ink_primary)
+                                            }),
+                                    ),
                             )
-                            .child(
-                                text(cmd)
-                                    .text_size(px(11.0))
-                                    .text_color(move || to_hsla(theme.geek().ink_primary)),
-                            ),
-                    )
-                    .child(pill_btn(
-                        theme,
-                        || "复制".to_owned(),
-                        false,
-                        move || {
-                            let _ = msnip_platform::write_text_clipboard(&cmd_copy);
-                            toast_msg.set(Some("已复制安装命令".into()));
-                        },
-                    )),
-            );
-        }
-
-        view()
-            .p_3()
-            .rounded(px(9.0))
-            .border_1()
-            .border_color(move || to_hsla(theme.geek().accent))
-            .bg(move || to_hsla(theme.geek().accent_soft))
-            .flex_col()
-            .gap_2()
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        text(guide.headline)
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(move || to_hsla(theme.geek().ink_primary)),
-                    )
-                    .child(primary_btn(
-                        theme,
-                        move || format!("复制 {} 安装命令", guide.detected_platform),
-                        move || {
-                            let _ = msnip_platform::write_text_clipboard(&copy_cmd);
-                            toast_msg.set(Some("已复制当前系统安装命令".into()));
-                        },
-                    )),
-            )
-            .child(
-                view()
-                    .px_2()
-                    .py_1()
-                    .rounded(px(6.0))
-                    .bg(move || to_hsla(theme.geek().input_bg))
-                    .child(
-                        text(primary_cmd)
-                            .text_size(px(11.5))
-                            .text_color(move || to_hsla(theme.geek().accent)),
-                    ),
-            )
-            .child(
-                scroll()
-                    .h(px(136.0))
-                    .child(list),
-            )
-    })
+                            .child(pill_button(
+                                theme,
+                                || "复制".to_owned(),
+                                false,
+                                move || {
+                                    let _ = msnip_platform::write_text_clipboard(&cmd_copy);
+                                    toast_msg.set(Some(SharedString::from("已复制安装命令")));
+                                },
+                            ))
+                    },
+                )),
+            ),
+        )
 }
 
 fn ocr_left_sidebar(
     theme: ThemeSignals,
     lang: impl Fn() -> ResolvedLanguage + Copy + 'static,
     ocr_state: Signal<OcrPanelState>,
-    toast_msg: Signal<Option<String>>,
+    toast_msg: Signal<Option<SharedString>>,
     on_apply_redaction: impl Fn(Vec<SensitiveBoxMatch>) + Copy + 'static,
 ) -> impl IntoElement {
-    dynamic(move || {
-        let st = ocr_state.get();
-        let current_lang = lang();
-        let mut col = view().flex_col().gap_3();
-
+    let sensitive_items = move || {
+        ocr_state
+            .get()
+            .sensitive_matches
+            .into_iter()
+            .enumerate()
+            .collect::<Vec<_>>()
+    };
+    let barcode_items = move || {
+        ocr_state
+            .get()
+            .parsed_barcodes
+            .into_iter()
+            .enumerate()
+            .collect::<Vec<_>>()
+    };
+    view()
+        .flex_col()
+        .gap_3()
         // Source metrics box
-        let line_count = st.observations.len();
-        col = col.child(
+        .child(
             view()
                 .p_3()
                 .rounded(px(9.0))
@@ -650,182 +693,249 @@ fn ocr_left_sidebar(
                 .flex_col()
                 .gap_1()
                 .child(
-                    text(MSnipL10n::tr(current_lang, "原图"))
+                    text(move || MSnipL10n::tr(lang(), "原图"))
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || to_hsla(theme.geek().ink_secondary)),
                 )
                 .child(
-                    text(format!("{} · {} lines", st.image_summary(), line_count))
-                        .text_size(px(12.0))
-                        .text_color(move || to_hsla(theme.geek().ink_primary)),
+                    text(move || {
+                        let st = ocr_state.get();
+                        format!("{} · {} lines", st.image_summary(), st.observations.len())
+                    })
+                    .text_size(px(12.0))
+                    .text_color(move || to_hsla(theme.geek().ink_primary)),
                 ),
-        );
-
+        )
         // Sensitive fields section ("一键打码")
-        if !st.sensitive_matches.is_empty() {
-            let matches_clone = st.sensitive_matches.clone();
-            let mut sens_col = view().flex_col().gap_1();
-            sens_col = sens_col.child(
+        .child(when(
+            move || !ocr_state.get().sensitive_matches.is_empty(),
+            move || {
                 view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap_1()
                     .child(
-                        text(format!(
-                            "{} ({})",
-                            MSnipL10n::tr(current_lang, "敏感字段"),
-                            st.sensitive_matches.len()
-                        ))
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                text(move || {
+                                    let st = ocr_state.get();
+                                    format!(
+                                        "{} ({})",
+                                        MSnipL10n::tr(lang(), "敏感字段"),
+                                        st.sensitive_matches.len()
+                                    )
+                                })
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(move || to_hsla(theme.geek().ink_secondary)),
+                            )
+                            .child(pill_button(
+                                theme,
+                                move || MSnipL10n::tr(lang(), "应用打码"),
+                                true,
+                                move || {
+                                    let matches =
+                                        ocr_state.get_untracked().sensitive_matches;
+                                    on_apply_redaction(matches);
+                                },
+                            )),
+                    )
+                    .child(each(
+                        sensitive_items,
+                        |(idx, m)| format!("{idx}:{:?}", m),
+                        move |item, _| {
+                            let (_, m) = item.get_untracked();
+                            let badge = sensitive_kind_badge(m.kind);
+                            let val = m.matched_text;
+                            view()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.0))
+                                .bg(move || to_hsla(theme.geek().control_bg))
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    text(badge)
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || to_hsla(theme.geek().accent)),
+                                )
+                                .child(
+                                    text(val)
+                                        .text_size(px(11.0))
+                                        .text_color(move || {
+                                            to_hsla(theme.geek().ink_primary)
+                                        }),
+                                )
+                        },
+                    ))
+            },
+        ))
+        // Multi-barcode / QR action cards
+        .child(when(
+            move || !ocr_state.get().parsed_barcodes.is_empty(),
+            move || {
+                view()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        text(move || {
+                            let st = ocr_state.get();
+                            format!(
+                                "{} ({})",
+                                MSnipL10n::tr(lang(), "扫描码"),
+                                st.parsed_barcodes.len()
+                            )
+                        })
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || to_hsla(theme.geek().ink_secondary)),
                     )
-                    .child(pill_btn(
-                        theme,
-                        move || MSnipL10n::tr(lang(), "应用打码"),
-                        true,
-                        move || on_apply_redaction(matches_clone.clone()),
-                    )),
-            );
-            for m in st.sensitive_matches.iter().take(12) {
-                let badge = sensitive_kind_badge(m.kind);
-                let val = m.matched_text.clone();
-                sens_col = sens_col.child(
-                    view()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(6.0))
-                        .bg(move || to_hsla(theme.geek().control_bg))
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            text(badge)
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || to_hsla(theme.geek().accent)),
-                        )
-                        .child(
-                            text(val)
-                                .text_size(px(11.0))
-                                .text_color(move || to_hsla(theme.geek().ink_primary)),
-                        ),
-                );
-            }
-            col = col.child(sens_col);
-        }
-
-        // Multi-barcode / QR action cards
-        if !st.parsed_barcodes.is_empty() {
-            let mut bc_col = view().flex_col().gap_2();
-            bc_col = bc_col.child(
-                text(format!(
-                    "{} ({})",
-                    MSnipL10n::tr(current_lang, "扫描码"),
-                    st.parsed_barcodes.len()
-                ))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(move || to_hsla(theme.geek().ink_secondary)),
-            );
-            for (idx, parsed) in st.parsed_barcodes.iter().enumerate() {
-                let sym = st
-                    .barcodes
-                    .get(idx)
-                    .map(|b| b.symbology.display_name())
-                    .unwrap_or("QR");
-                let title = parsed.short_title(current_lang);
-                let actions = parsed.suggested_actions();
-                let mut act_row = view().flex_row().items_center().gap_1();
-                for act in actions {
-                    match act {
-                        BarcodeActionKind::Copy
-                        | BarcodeActionKind::CopyPassword
-                        | BarcodeActionKind::CopyLink
-                        | BarcodeActionKind::CopyTotpSecret => {
-                            let label = parsed.primary_copy_label(current_lang);
-                            let copy_val = parsed.primary_copy_value().to_owned();
-                            let copied_msg = parsed.copied_toast_message(current_lang);
-                            act_row = act_row.child(pill_btn(
+                    .child(each(
+                        barcode_items,
+                        |(idx, parsed)| format!("{idx}:{}", parsed.raw_payload()),
+                        move |item, _| {
+                            barcode_card(
                                 theme,
-                                move || label.clone(),
-                                true,
-                                move || match msnip_platform::write_text_clipboard(&copy_val) {
-                                    Ok(()) => toast_msg.set(Some(copied_msg.clone())),
-                                    Err(err) => toast_msg.set(Some(err)),
-                                },
-                            ));
-                        }
-                        BarcodeActionKind::OpenUrl
-                        | BarcodeActionKind::ComposeEmail
-                        | BarcodeActionKind::CallPhone => {
-                            if let (Some(url), Some(lbl)) = (
-                                parsed.openable_url().map(str::to_owned),
-                                parsed.open_action_label(current_lang),
-                            ) {
-                                act_row = act_row.child(pill_btn(
-                                    theme,
-                                    move || lbl.clone(),
-                                    false,
-                                    move || {
-                                        if let Err(err) = open_external_url(&url) {
-                                            toast_msg.set(Some(err));
-                                        }
-                                    },
-                                ));
+                                lang,
+                                ocr_state,
+                                toast_msg,
+                                item,
+                            )
+                        },
+                    ))
+            },
+        ))
+}
+
+fn barcode_card(
+    theme: ThemeSignals,
+    lang: impl Fn() -> ResolvedLanguage + Copy + 'static,
+    ocr_state: Signal<OcrPanelState>,
+    toast_msg: Signal<Option<SharedString>>,
+    item: ReadSignal<(usize, ParsedBarcodePayload)>,
+) -> impl IntoElement {
+    let (idx, parsed) = item.get_untracked();
+    let current_lang = lang();
+    let sym = ocr_state
+        .get_untracked()
+        .barcodes
+        .get(idx)
+        .map(|b| b.symbology.display_name())
+        .unwrap_or("QR");
+    let title = parsed.short_title(current_lang);
+    let actions = parsed.suggested_actions();
+    let mut act_row = view().flex_row().items_center().gap_1();
+    for act in actions {
+        match act {
+            BarcodeActionKind::Copy
+            | BarcodeActionKind::CopyPassword
+            | BarcodeActionKind::CopyLink
+            | BarcodeActionKind::CopyTotpSecret => {
+                let label = parsed.primary_copy_label(current_lang);
+                let copy_val = parsed.primary_copy_value().to_owned();
+                let copied_msg = parsed.copied_toast_message(current_lang);
+                act_row = act_row.child(pill_button(
+                    theme,
+                    move || label.clone(),
+                    true,
+                    move || {
+                        let val = copy_val.clone();
+                        let msg = copied_msg.clone();
+                        spawn(async move {
+                            let res = blocking(move || {
+                                msnip_platform::write_text_clipboard(&val)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("复制任务失败: {e}")));
+                            match res {
+                                Ok(()) => toast_msg
+                                    .set(Some(SharedString::from(msg.clone()))),
+                                Err(err) => toast_msg
+                                    .set(Some(SharedString::from(err))),
                             }
-                        }
-                        BarcodeActionKind::SaveContact => {
-                            let raw_vc = parsed.raw_payload().to_owned();
-                            let lbl = MSnipL10n::tr(current_lang, "复制");
-                            act_row = act_row.child(pill_btn(
-                                theme,
-                                move || lbl.clone(),
-                                false,
-                                move || {
-                                    let _ = msnip_platform::write_text_clipboard(&raw_vc);
-                                    toast_msg.set(Some(MSnipL10n::tr(lang(), "已复制到剪贴板")));
-                                },
-                            ));
-                        }
-                    }
-                }
-                bc_col = bc_col.child(
-                    view()
-                        .p_2()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(move || to_hsla(theme.geek().border))
-                        .bg(move || to_hsla(theme.geek().control_bg))
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            text(sym)
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || to_hsla(theme.geek().accent)),
-                        )
-                        .child(
-                            text(title)
-                                .text_size(px(11.5))
-                                .text_color(move || to_hsla(theme.geek().ink_primary)),
-                        )
-                        .child(act_row),
-                );
+                        });
+                    },
+                ));
             }
-            col = col.child(bc_col);
+            BarcodeActionKind::OpenUrl
+            | BarcodeActionKind::ComposeEmail
+            | BarcodeActionKind::CallPhone => {
+                if let (Some(url), Some(lbl)) = (
+                    parsed.openable_url().map(str::to_owned),
+                    parsed.open_action_label(current_lang),
+                ) {
+                    act_row = act_row.child(pill_button(
+                        theme,
+                        move || lbl.clone(),
+                        false,
+                        move || {
+                            if let Err(err) = open_external_url(&url) {
+                                toast_msg.set(Some(SharedString::from(err)));
+                            }
+                        },
+                    ));
+                }
+            }
+            BarcodeActionKind::SaveContact => {
+                let raw_vc = parsed.raw_payload().to_owned();
+                let lbl = MSnipL10n::tr(current_lang, "复制");
+                let lang_copy = lang;
+                act_row = act_row.child(pill_button(
+                    theme,
+                    move || lbl.clone(),
+                    false,
+                    move || {
+                        let val = raw_vc.clone();
+                        spawn(async move {
+                            let res = blocking(move || {
+                                msnip_platform::write_text_clipboard(&val)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("复制任务失败: {e}")));
+                            match res {
+                                Ok(()) => toast_msg.set(Some(SharedString::from(
+                                    MSnipL10n::tr(lang_copy(), "已复制到剪贴板"),
+                                ))),
+                                Err(err) => toast_msg.set(Some(SharedString::from(err))),
+                            }
+                        });
+                    },
+                ));
+            }
         }
-
-        col
-    })
+    }
+    view()
+        .p_2()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(move || to_hsla(theme.geek().border))
+        .bg(move || to_hsla(theme.geek().control_bg))
+        .flex_col()
+        .gap_1()
+        .child(
+            text(sym)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || to_hsla(theme.geek().accent)),
+        )
+        .child(
+            text(title)
+                .text_size(px(11.5))
+                .text_color(move || to_hsla(theme.geek().ink_primary)),
+        )
+        .child(act_row)
 }
 
 fn ocr_table_pane(
     theme: ThemeSignals,
     lang: impl Fn() -> ResolvedLanguage + Copy + 'static,
     ocr_state: Signal<OcrPanelState>,
-    toast_msg: Signal<Option<String>>,
+    toast_msg: Signal<Option<SharedString>>,
 ) -> impl IntoElement {
     view()
         .flex_1()
@@ -836,25 +946,25 @@ fn ocr_table_pane(
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(pill_btn(
+                .child(pill_button(
                     theme,
                     move || MSnipL10n::tr(lang(), "复制 Markdown"),
                     true,
                     move || {
                         if let Some(tbl) = ocr_state.get().table_result {
                             let _ = msnip_platform::write_text_clipboard(&tbl.markdown);
-                            toast_msg.set(Some(MSnipL10n::tr(lang(), "已复制到剪贴板")));
+                            toast_msg.set(Some(SharedString::from(MSnipL10n::tr(lang(), "已复制到剪贴板"))));
                         }
                     },
                 ))
-                .child(pill_btn(
+                .child(pill_button(
                     theme,
                     move || MSnipL10n::tr(lang(), "复制 TSV"),
                     false,
                     move || {
                         if let Some(tbl) = ocr_state.get().table_result {
                             let _ = msnip_platform::write_text_clipboard(&tbl.tsv);
-                            toast_msg.set(Some(MSnipL10n::tr(lang(), "已复制到剪贴板")));
+                            toast_msg.set(Some(SharedString::from(MSnipL10n::tr(lang(), "已复制到剪贴板"))));
                         }
                     },
                 )),
@@ -918,7 +1028,7 @@ pub fn silent_ocr_toast_window(
                 .items_center()
                 .justify_center()
                 .p_1()
-                .bg(to_hsla(CoreRgba(0x00000000)))
+                .bg(move || to_hsla(theme.geek().clear))
                 .child(
                     geek_card(theme, 11.0)
                         .h(px(38.0))
@@ -933,7 +1043,7 @@ pub fn silent_ocr_toast_window(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || to_hsla(theme.geek().ink_primary)),
                         )
-                        .child(pill_btn(
+                        .child(pill_button(
                             theme,
                             move || MSnipL10n::tr(lang(), "改看双栏"),
                             true,

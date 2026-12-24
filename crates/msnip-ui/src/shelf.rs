@@ -2,9 +2,9 @@
 //!
 //! Displays recent `CaptureHistoryRing` thumbnails (loaded on demand via
 //! `"msnip.thumb"` and dropped when hidden) + custom text snippets + a compact
-//! 116pt right action rail (New Capture, Quick Note Pin, Clear History, Close).
+//! 132pt right action rail (New Capture, Quick Note Pin, Clear History, Close).
 
-use msnip_core::{CaptureHistoryEntry, Rgba as CoreRgba};
+use msnip_core::CaptureHistoryEntry;
 use msnip_platform::{CaptureHistoryRing, ConfigStore, ShelfStore};
 use nsh_core::desktop::{
     TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrameStyle,
@@ -15,13 +15,16 @@ use nsh_core::prelude::*;
 
 use crate::pin_pool::PinPoolStore;
 use crate::theme_bridge::{ThemeSignals, geek_card, to_hsla};
+use crate::ui::{
+    ButtonSize, ButtonVariant, Icon, button as ui_button, icon_button, text_button,
+};
 
 pub fn top_shelf_window(
     theme: ThemeSignals,
     shelf_open: Signal<bool>,
     history_rev: Signal<u64>,
     pin_rev: Signal<u64>,
-    toast_msg: Signal<Option<String>>,
+    toast_msg: Signal<Option<SharedString>>,
     on_capture: impl Fn() + Copy + 'static,
     on_open_settings: impl Fn() + Copy + 'static,
 ) -> impl IntoElement {
@@ -50,10 +53,23 @@ pub fn top_shelf_window(
         .open(shelf_open)
         .on_open_change(move |e| shelf_open.set(e.open))
         .content(move || {
+            let entries = computed(move || {
+                let _ = history_rev.get();
+                CaptureHistoryRing::global()
+                    .entries()
+                    .into_iter()
+                    .take(6)
+                    .collect::<Vec<_>>()
+            });
+            let is_empty = move || {
+                let _ = history_rev.get();
+                CaptureHistoryRing::global().entries().is_empty()
+                    && ShelfStore::global().items().is_empty()
+            };
             view()
                 .flex_1()
                 .p_1()
-                .bg(to_hsla(CoreRgba(0x00000000)))
+                .bg(move || to_hsla(theme.geek().clear))
                 .child(
                     geek_card(theme, 14.0)
                         .flex_1()
@@ -82,47 +98,46 @@ pub fn top_shelf_window(
                                 .gap_2()
                                 .overflow_hidden()
                                 .window_drag(false)
-                                .child(dynamic(move || {
-                                    let _ = history_rev.get();
-                                    let entries = CaptureHistoryRing::global().entries();
-                                    let custom = ShelfStore::global().items();
-                                    if entries.is_empty() && custom.is_empty() {
-                                        return view()
-                                            .flex_1()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap_2()
-                                            .child(
-                                                text("暂无最近截图")
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(move || {
-                                                        to_hsla(theme.geek().ink_secondary)
-                                                    }),
-                                            )
-                                            .child(
-                                                text("按 Alt+A 或点击右侧「截屏」后自动入架")
-                                                    .text_size(px(11.5))
-                                                    .text_color(move || {
-                                                        to_hsla(theme.geek().ink_muted)
-                                                    }),
-                                            );
-                                    }
-
-                                    let mut strip =
-                                        view().flex_1().h_full().flex_row().items_center().gap_2();
-                                    for entry in entries.into_iter().take(6) {
-                                        strip = strip.child(history_card(
-                                            theme,
-                                            entry,
-                                            history_rev,
-                                            pin_rev,
-                                            toast_msg,
-                                        ));
-                                    }
-                                    strip
-                                })),
+                                .child(when(is_empty, move || {
+                                    view()
+                                        .flex_1()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_2()
+                                        .child(
+                                            text("暂无最近截图")
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(move || {
+                                                    to_hsla(theme.geek().ink_secondary)
+                                                }),
+                                        )
+                                        .child(
+                                            text("按 Alt+A 或点击右侧「截屏」后自动入架")
+                                                .text_size(px(11.5))
+                                                .text_color(move || {
+                                                    to_hsla(theme.geek().ink_muted)
+                                                }),
+                                        )
+                                }))
+                                .child(
+                                    view().flex_1().h_full().flex_row().items_center().gap_2().child(
+                                        each(
+                                            entries,
+                                            |entry| entry.id.clone(),
+                                            move |entry, _| {
+                                                history_card(
+                                                    theme,
+                                                    entry,
+                                                    history_rev,
+                                                    pin_rev,
+                                                    toast_msg,
+                                                )
+                                            },
+                                        ),
+                                    ),
+                                ),
                         )
                         // Right 132pt compact action rail (2 button rows + footer count)
                         .child(
@@ -139,26 +154,55 @@ pub fn top_shelf_window(
                                     view()
                                         .flex_row()
                                         .gap_1()
-                                        .child(rail_btn(theme, "截屏", true, move || {
-                                            shelf_open.set(false);
-                                            on_capture();
-                                        }))
-                                        .child(rail_btn(theme, "收起", false, move || {
-                                            shelf_open.set(false);
-                                        })),
+                                        .child(rail_btn(
+                                            theme,
+                                            "截屏",
+                                            true,
+                                            move || {
+                                                shelf_open.set(false);
+                                                on_capture();
+                                            },
+                                        ))
+                                        .child(rail_btn(
+                                            theme,
+                                            "收起",
+                                            false,
+                                            move || {
+                                                shelf_open.set(false);
+                                            },
+                                        )),
                                 )
                                 .child(
                                     view()
                                         .flex_row()
                                         .gap_1()
-                                        .child(rail_btn(theme, "清空", false, move || {
-                                            CaptureHistoryRing::global().clear_all();
-                                            history_rev.update(|v| *v = v.wrapping_add(1));
-                                            toast_msg.set(Some("已清空截图历史".into()));
-                                        }))
-                                        .child(rail_btn(theme, "设置", false, move || {
-                                            on_open_settings();
-                                        })),
+                                        .child(rail_btn(
+                                            theme,
+                                            "清空",
+                                            false,
+                                            move || {
+                                                spawn(async move {
+                                                    let _ = blocking(|| {
+                                                        CaptureHistoryRing::global().clear_all();
+                                                    })
+                                                    .await;
+                                                    history_rev.update(|v| {
+                                                        *v = v.wrapping_add(1)
+                                                    });
+                                                    toast_msg.set(Some(SharedString::from(
+                                                        "已清空截图历史",
+                                                    )));
+                                                });
+                                            },
+                                        ))
+                                        .child(rail_btn(
+                                            theme,
+                                            "设置",
+                                            false,
+                                            move || {
+                                                on_open_settings();
+                                            },
+                                        )),
                                 )
                                 .child(
                                     text(move || {
@@ -176,17 +220,15 @@ pub fn top_shelf_window(
 
 fn history_card(
     theme: ThemeSignals,
-    entry: CaptureHistoryEntry,
+    entry: ReadSignal<CaptureHistoryEntry>,
     history_rev: Signal<u64>,
     pin_rev: Signal<u64>,
-    toast_msg: Signal<Option<String>>,
+    toast_msg: Signal<Option<SharedString>>,
 ) -> impl IntoElement {
-    let id_thumb = entry.id.clone();
-    let entry_thumb_copy = entry.clone();
-    let entry_copy = entry.clone();
-    let entry_pin = entry.clone();
-    let id_del = entry.id.clone();
-    let dim_label = format!("{}×{}", entry.pixel_width, entry.pixel_height);
+    let entry_thumb = entry;
+    let entry_copy = entry;
+    let entry_pin = entry;
+    let entry_del = entry;
 
     view()
         .w(px(116.0))
@@ -200,22 +242,35 @@ fn history_card(
         .flex_col()
         .justify_between()
         .child(
-            view()
+            ui_button(theme, ButtonVariant::Ghost, ButtonSize::Fill)
                 .flex_1()
                 .w_full()
-                .rounded(px(5.0))
-                .cursor(Cursor::Pointer)
+                .accessibility_label(|| Some("复制历史截图".into()))
                 .on_press(move || {
-                    if let Some(png) = CaptureHistoryRing::global().read_entry_png(&entry_thumb_copy) {
-                        match msnip_platform::write_image_smart(png, None, true, false) {
-                            Ok(_) => toast_msg.set(Some("已复制历史截图".into())),
-                            Err(e) => toast_msg.set(Some(e)),
+                    let e = entry_thumb.get_untracked();
+                    spawn(async move {
+                        let res = blocking(move || {
+                            let Some(png) =
+                                CaptureHistoryRing::global().read_entry_png(&e)
+                            else {
+                                return Err("历史截图文件不存在".to_owned());
+                            };
+                            msnip_platform::write_image_smart(png, None, true, false)
+                                .map(|_| "已复制历史截图".to_owned())
+                        })
+                        .await
+                        .unwrap_or_else(|err| Err(format!("复制任务失败: {err}")));
+                        match res {
+                            Ok(msg) => toast_msg.set(Some(SharedString::from(msg))),
+                            Err(e) => toast_msg.set(Some(SharedString::from(e))),
                         }
-                    }
+                    });
                 })
                 .child(
                     native("msnip.thumb")
-                        .prop("entryId", serde_json::json!(id_thumb))
+                        .prop("entryId", move || {
+                            serde_json::json!(entry_thumb.get().id)
+                        })
                         .flex_1()
                         .w_full()
                         .h_full(),
@@ -228,36 +283,111 @@ fn history_card(
                 .items_center()
                 .justify_between()
                 .child(
-                    text(dim_label)
-                        .text_size(px(9.5))
-                        .text_color(move || to_hsla(theme.geek().ink_muted)),
+                    text(move || {
+                        let e = entry.get();
+                        format!("{}×{}", e.pixel_width, e.pixel_height)
+                    })
+                    .text_size(px(9.5))
+                    .text_color(move || to_hsla(theme.geek().ink_muted)),
                 )
                 .child(
                     view()
                         .flex_row()
                         .gap_1()
-                        .child(card_mini_btn(theme, "复", move || {
-                            if let Some(png) = CaptureHistoryRing::global().read_entry_png(&entry_copy) {
-                                match msnip_platform::write_image_smart(png, None, true, false) {
-                                    Ok(_) => toast_msg.set(Some("已复制历史截图".into())),
-                                    Err(e) => toast_msg.set(Some(e)),
-                                }
-                            }
-                        }))
-                        .child(card_mini_btn(theme, "贴", move || {
-                            if let Some(png) = CaptureHistoryRing::global().read_entry_png(&entry_pin)
-                                && let Some(img) = msnip_render::decode_png_rgba_bytes(&png)
-                            {
-                                let glow = ConfigStore::global().snapshot().pin_glow_strength;
-                                let (_, rev) = PinPoolStore::global().add_pin(img, "历史贴图".into(), glow);
-                                pin_rev.set(rev);
-                                toast_msg.set(Some("已贴到桌面".into()));
-                            }
-                        }))
-                        .child(card_mini_btn(theme, "×", move || {
-                            CaptureHistoryRing::global().remove_entry(&id_del);
-                            history_rev.update(|v| *v = v.wrapping_add(1));
-                        })),
+                        .child(icon_button(
+                            theme,
+                            ButtonVariant::Ghost,
+                            ButtonSize::IconMicro,
+                            Icon::Copy,
+                            || "复制历史截图".into(),
+                            move || {
+                                let e = entry_copy.get_untracked();
+                                spawn(async move {
+                                    let res = blocking(move || {
+                                        let Some(png) = CaptureHistoryRing::global()
+                                            .read_entry_png(&e)
+                                        else {
+                                            return Err(
+                                                "历史截图文件不存在".to_owned()
+                                            );
+                                        };
+                                        msnip_platform::write_image_smart(
+                                            png, None, true, false,
+                                        )
+                                        .map(|_| "已复制历史截图".to_owned())
+                                    })
+                                    .await
+                                    .unwrap_or_else(|err| {
+                                        Err(format!("复制任务失败: {err}"))
+                                    });
+                                    match res {
+                                        Ok(msg) => toast_msg
+                                            .set(Some(SharedString::from(msg))),
+                                        Err(e) => toast_msg
+                                            .set(Some(SharedString::from(e))),
+                                    }
+                                });
+                            },
+                        ))
+                        .child(icon_button(
+                            theme,
+                            ButtonVariant::Ghost,
+                            ButtonSize::IconMicro,
+                            Icon::Pin,
+                            || "贴到桌面".into(),
+                            move || {
+                                let e = entry_pin.get_untracked();
+                                spawn(async move {
+                                    let res = blocking(move || {
+                                        let png = CaptureHistoryRing::global()
+                                            .read_entry_png(&e)?;
+                                        let img = msnip_render::decode_png_rgba_bytes(
+                                            &png,
+                                        )?;
+                                        let glow = ConfigStore::global()
+                                            .snapshot()
+                                            .pin_glow_strength;
+                                        Some(PinPoolStore::global().add_pin(
+                                            img,
+                                            "历史贴图".into(),
+                                            glow,
+                                        ))
+                                    })
+                                    .await
+                                    .unwrap_or(None);
+                                    if let Some((_, rev)) = res {
+                                        pin_rev.set(rev);
+                                        toast_msg.set(Some(SharedString::from(
+                                            "已贴到桌面",
+                                        )));
+                                    } else {
+                                        toast_msg.set(Some(SharedString::from(
+                                            "贴图失败：历史文件不存在",
+                                        )));
+                                    }
+                                });
+                            },
+                        ))
+                        .child(icon_button(
+                            theme,
+                            ButtonVariant::Ghost,
+                            ButtonSize::IconMicro,
+                            Icon::X,
+                            || "删除历史截图".into(),
+                            move || {
+                                let e = entry_del.get_untracked();
+                                spawn(async move {
+                                    let _ = blocking(move || {
+                                        CaptureHistoryRing::global()
+                                            .remove_entry(&e.id);
+                                    })
+                                    .await;
+                                    history_rev.update(|v| {
+                                        *v = v.wrapping_add(1)
+                                    });
+                                });
+                            },
+                        )),
                 ),
         )
 }
@@ -268,60 +398,16 @@ fn rail_btn(
     primary: bool,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    view()
-        .flex_1()
-        .h(px(24.0))
-        .rounded(px(5.5))
-        .items_center()
-        .justify_center()
-        .cursor(Cursor::Pointer)
-        .bg(move || {
-            if primary {
-                to_hsla(theme.ui().cta_top)
-            } else {
-                to_hsla(theme.geek().control_bg)
-            }
-        })
-        .border_1()
-        .border_color(move || {
-            if primary {
-                to_hsla(CoreRgba(0x00000000))
-            } else {
-                to_hsla(theme.geek().border)
-            }
-        })
-        .on_press(on_press)
-        .child(
-            text(label)
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if primary {
-                        white()
-                    } else {
-                        to_hsla(theme.geek().ink_primary)
-                    }
-                }),
-        )
-}
-
-fn card_mini_btn(
-    theme: ThemeSignals,
-    label: &'static str,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    view()
-        .px_1()
-        .h(px(16.0))
-        .rounded(px(3.5))
-        .items_center()
-        .justify_center()
-        .cursor(Cursor::Pointer)
-        .hover(move |s| s.bg(to_hsla(theme.geek().control_hover)))
-        .on_press(on_press)
-        .child(
-            text(label)
-                .text_size(px(9.5))
-                .text_color(move || to_hsla(theme.geek().ink_secondary)),
-        )
+    text_button(
+        theme,
+        if primary {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Secondary
+        },
+        ButtonSize::Toolbar,
+        move || label.to_owned(),
+        on_press,
+    )
+    .flex_1()
 }

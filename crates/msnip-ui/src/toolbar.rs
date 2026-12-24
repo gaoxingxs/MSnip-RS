@@ -6,52 +6,11 @@
 //!   + fine `-`/`+`, 6 MSnip preset colors + custom color + Eyedropper (`I`),
 //!     and inline text composer for `ToolKind::Text`.
 
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
-
 use msnip_core::{
-    ANNOTATION_PRESET_COLORS, AnnotationStyle, AppConfig, BackdropStyle, Rgba as CoreRgba,
-    ToolKind, WatermarkStyle,
+    ANNOTATION_PRESET_COLORS, AnnotationStyle, AppConfig, BackdropStyle, ToolKind, WatermarkStyle,
 };
 use nsh_core::element::input;
 use nsh_core::prelude::*;
-
-/// Runs a blocking OCR/vision task on a dedicated OS thread without stalling the GTK4 UI loop.
-fn spawn_blocking_task<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> impl Future<Output = T> {
-    struct BlockingFuture<T> {
-        state: Arc<Mutex<(Option<T>, Option<Waker>)>>,
-    }
-    impl<T> Future for BlockingFuture<T> {
-        type Output = T;
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(val) = st.0.take() {
-                Poll::Ready(val)
-            } else {
-                st.1 = Some(cx.waker().clone());
-                Poll::Pending
-            }
-        }
-    }
-    let state: Arc<Mutex<(Option<T>, Option<Waker>)>> = Arc::new(Mutex::new((None, None)));
-    let state_bg = Arc::clone(&state);
-    std::thread::spawn(move || {
-        let out = work();
-        let waker = {
-            let mut st = state_bg.lock().unwrap_or_else(|e| e.into_inner());
-            st.0 = Some(out);
-            st.1.take()
-        };
-        if let Some(w) = waker {
-            w.wake();
-        }
-    });
-    BlockingFuture { state }
-}
 
 use crate::capture_session::{CaptureSessionStore, ToolbarUiState};
 use crate::latex_panel::LatexPanelState;
@@ -59,6 +18,10 @@ use crate::ocr_panel::{
     OcrPanelState, SilentOcrToastState, decide_ocr_presentation, should_escalate_to_dual,
 };
 use crate::theme_bridge::{ThemeSignals, geek_card, to_hsla};
+use crate::ui::{
+    ButtonSize, ButtonVariant, Icon, choice_button, icon_button, icon_text_button,
+    icon_toggle_button, toggle_label_button,
+};
 
 /// Computed logical placement of the floating dual toolbar anchored to the selection rect.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -122,7 +85,8 @@ pub fn compute_toolbar_placement(state: &ToolbarUiState) -> ToolbarPlacement {
     } else if above_top >= margin {
         (above_top, true)
     } else {
-        let inside_top = (sel_b - total_h - 12.0).clamp(margin, (vh - total_h - margin).max(margin));
+        let inside_top =
+            (sel_b - total_h - 12.0).clamp(margin, (vh - total_h - margin).max(margin));
         (inside_top, true)
     };
 
@@ -135,9 +99,39 @@ pub fn compute_toolbar_placement(state: &ToolbarUiState) -> ToolbarPlacement {
     }
 }
 
+/// Toolbar placement in the local logical coordinates of overlay window
+/// `screen_index`, or hidden when the toolbar's center lies on another screen.
+pub fn compute_toolbar_placement_for_screen(
+    state: &ToolbarUiState,
+    screen_index: usize,
+) -> ToolbarPlacement {
+    let mut p = compute_toolbar_placement(state);
+    if !p.visible {
+        return p;
+    }
+    let Some(sr) = CaptureSessionStore::global().read(|s| s.desktop.screen_rect(screen_index))
+    else {
+        return p;
+    };
+    let has_undo = state.can_undo || state.can_redo;
+    let main_w: f64 = if has_undo { 866.0 } else { 800.0 };
+    let has_sub = state.active_tool.is_some();
+    let total_h: f64 = 36.0 + if has_sub { 34.0 + 6.0 } else { 0.0 };
+    let center = msnip_core::Point::new(p.left as f64 + main_w * 0.5, p.top as f64 + total_h * 0.5);
+    if !sr.contains_point(center) {
+        p.visible = false;
+        return p;
+    }
+    p.left = (p.left as f64 - sr.x) as f32;
+    p.top = (p.top as f64 - sr.y) as f32;
+    p
+}
+
 /// Logical hit-test rectangles `(main_bar, style_subbar)` with 4pt padding so
 /// canvas pointer gestures never swallow or leak clicks intended for the floating toolbar.
-pub fn toolbar_hit_rects(state: &ToolbarUiState) -> (Option<msnip_core::Rect>, Option<msnip_core::Rect>) {
+pub fn toolbar_hit_rects(
+    state: &ToolbarUiState,
+) -> (Option<msnip_core::Rect>, Option<msnip_core::Rect>) {
     let p = compute_toolbar_placement(state);
     if !p.visible {
         return (None, None);
@@ -159,12 +153,27 @@ pub fn toolbar_hit_rects(state: &ToolbarUiState) -> (Option<msnip_core::Rect>, O
             (y, y + main_h + gap)
         };
         (
-            Some(msnip_core::Rect::new(x - pad, main_y - pad, main_w + pad * 2.0, main_h + pad * 2.0)),
-            Some(msnip_core::Rect::new(x - pad, sub_y - pad, main_w + pad * 2.0, sub_h + pad * 2.0)),
+            Some(msnip_core::Rect::new(
+                x - pad,
+                main_y - pad,
+                main_w + pad * 2.0,
+                main_h + pad * 2.0,
+            )),
+            Some(msnip_core::Rect::new(
+                x - pad,
+                sub_y - pad,
+                main_w + pad * 2.0,
+                sub_h + pad * 2.0,
+            )),
         )
     } else {
         (
-            Some(msnip_core::Rect::new(x - pad, y - pad, main_w + pad * 2.0, main_h + pad * 2.0)),
+            Some(msnip_core::Rect::new(
+                x - pad,
+                y - pad,
+                main_w + pad * 2.0,
+                main_h + pad * 2.0,
+            )),
             None,
         )
     }
@@ -179,27 +188,28 @@ pub fn floating_dual_toolbar(
     pin_rev: Signal<u64>,
     pins_hidden: Signal<bool>,
     history_rev: Signal<u64>,
-    toast_msg: Signal<Option<String>>,
+    toast_msg: Signal<Option<SharedString>>,
     ocr_state: Signal<OcrPanelState>,
     silent_ocr_toast: Signal<SilentOcrToastState>,
     latex_state: Signal<LatexPanelState>,
+    screen_index: usize,
 ) -> impl IntoElement {
     let sync = move |next: ToolbarUiState| ui_state.set(next);
 
     when(
-        move || compute_toolbar_placement(&ui_state.get()).visible,
+        move || compute_toolbar_placement_for_screen(&ui_state.get(), screen_index).visible,
         move || {
             view()
                 .absolute()
-                .left(move || px(compute_toolbar_placement(&ui_state.get()).left))
-                .top(move || px(compute_toolbar_placement(&ui_state.get()).top))
+                .left(move || px(compute_toolbar_placement_for_screen(&ui_state.get(), screen_index).left))
+                .top(move || px(compute_toolbar_placement_for_screen(&ui_state.get(), screen_index).top))
                 .flex_col()
                 .style_when(
-                    move || compute_toolbar_placement(&ui_state.get()).align_end,
+                    move || compute_toolbar_placement_for_screen(&ui_state.get(), screen_index).align_end,
                     |s| s.items_end(),
                 )
                 .style_when(
-                    move || !compute_toolbar_placement(&ui_state.get()).align_end,
+                    move || !compute_toolbar_placement_for_screen(&ui_state.get(), screen_index).align_end,
                     |s| s.items_start(),
                 )
                 .gap(px(6.0))
@@ -237,29 +247,33 @@ pub fn floating_dual_toolbar(
                             .flex_row()
                             .items_center()
                             .gap(px(2.0))
-                            .child(tool_btn(
+                            .child(icon_button(
                                 theme,
-                                move || "↶",
-                                move || false,
+                                ButtonVariant::Ghost,
+                                ButtonSize::IconToolbar,
+                                Icon::Undo,
+                                || "撤销".into(),
                                 move || sync(CaptureSessionStore::global().undo()),
                             ))
-                            .child(tool_btn(
+                            .child(icon_button(
                                 theme,
-                                move || "↷",
-                                move || false,
+                                ButtonVariant::Ghost,
+                                ButtonSize::IconToolbar,
+                                Icon::Redo,
+                                || "重做".into(),
                                 move || sync(CaptureSessionStore::global().redo()),
                             ))
                             .child(bar_divider(theme))
                     },
                 ))
                 // 1) 7 Core Annotation Tool Groups (matching ToolbarView order)
-                .child(tool_btn(
+                .child(icon_toggle_button(
                     theme,
-                    move || match ui_state.get().last_shape_tool {
-                        ToolKind::Ellipse => "◯▾",
-                        ToolKind::Spotlight => "◉▾",
-                        _ => "▭▾",
-                    },
+                    ButtonVariant::Ghost,
+                    ButtonSize::IconToolbar,
+                    Icon::Rect,
+                    Some(Icon::ChevronDown),
+                    || "形状工具".into(),
                     move || {
                         matches!(
                             ui_state.get().active_tool,
@@ -276,13 +290,13 @@ pub fn floating_dual_toolbar(
                         sync(CaptureSessionStore::global().select_tool(next));
                     },
                 ))
-                .child(tool_btn(
+                .child(icon_toggle_button(
                     theme,
-                    move || match ui_state.get().last_brush_tool {
-                        ToolKind::Highlighter => "🖍▾",
-                        ToolKind::Line => "╱▾",
-                        _ => "✎▾",
-                    },
+                    ButtonVariant::Ghost,
+                    ButtonSize::IconToolbar,
+                    Icon::Pen,
+                    Some(Icon::ChevronDown),
+                    || "画笔工具".into(),
                     move || {
                         matches!(
                             ui_state.get().active_tool,
@@ -299,9 +313,13 @@ pub fn floating_dual_toolbar(
                         sync(CaptureSessionStore::global().select_tool(next));
                     },
                 ))
-                .child(tool_btn(
+                .child(icon_toggle_button(
                     theme,
-                    move || "↗",
+                    ButtonVariant::Ghost,
+                    ButtonSize::IconToolbar,
+                    Icon::Arrow,
+                    None,
+                    || "箭头".into(),
                     move || ui_state.get().active_tool == Some(ToolKind::Arrow),
                     move || {
                         let next = if ui_state.get().active_tool == Some(ToolKind::Arrow) {
@@ -312,9 +330,13 @@ pub fn floating_dual_toolbar(
                         sync(CaptureSessionStore::global().select_tool(next));
                     },
                 ))
-                .child(tool_btn(
+                .child(icon_toggle_button(
                     theme,
-                    move || "T▾",
+                    ButtonVariant::Ghost,
+                    ButtonSize::IconToolbar,
+                    Icon::Type,
+                    Some(Icon::ChevronDown),
+                    || "文字".into(),
                     move || ui_state.get().active_tool == Some(ToolKind::Text),
                     move || {
                         let next = if ui_state.get().active_tool == Some(ToolKind::Text) {
@@ -325,9 +347,13 @@ pub fn floating_dual_toolbar(
                         sync(CaptureSessionStore::global().select_tool(next));
                     },
                 ))
-                .child(tool_btn_owned(
+                .child(icon_toggle_button(
                     theme,
-                    move || format!("①{}", ui_state.get().next_step_number),
+                    ButtonVariant::Ghost,
+                    ButtonSize::IconToolbar,
+                    Icon::Step,
+                    None,
+                    move || format!("步骤 {}", ui_state.get().next_step_number),
                     move || ui_state.get().active_tool == Some(ToolKind::Step),
                     move || {
                         let next = if ui_state.get().active_tool == Some(ToolKind::Step) {
@@ -338,12 +364,13 @@ pub fn floating_dual_toolbar(
                         sync(CaptureSessionStore::global().select_tool(next));
                     },
                 ))
-                .child(tool_btn(
+                .child(icon_toggle_button(
                     theme,
-                    move || match ui_state.get().last_redact_tool {
-                        ToolKind::GaussianBlur => "◌▾",
-                        _ => "▦▾",
-                    },
+                    ButtonVariant::Ghost,
+                    ButtonSize::IconToolbar,
+                    Icon::Mosaic,
+                    Some(Icon::ChevronDown),
+                    || "打码工具".into(),
                     move || {
                         matches!(
                             ui_state.get().active_tool,
@@ -360,9 +387,13 @@ pub fn floating_dual_toolbar(
                         sync(CaptureSessionStore::global().select_tool(next));
                     },
                 ))
-                .child(tool_btn(
+                .child(icon_toggle_button(
                     theme,
-                    move || "⌫",
+                    ButtonVariant::Ghost,
+                    ButtonSize::IconToolbar,
+                    Icon::Eraser,
+                    None,
+                    || "橡皮擦".into(),
                     move || ui_state.get().active_tool == Some(ToolKind::Eraser),
                     move || {
                         let next = if ui_state.get().active_tool == Some(ToolKind::Eraser) {
@@ -375,9 +406,11 @@ pub fn floating_dual_toolbar(
                 ))
                 .child(bar_divider(theme))
                 // 2) Inspection & Appearance Quick Toggles
-                .child(tool_btn(
+                .child(toggle_label_button(
                     theme,
-                    move || "卡尺",
+                    Some(Icon::Caliper),
+                    ButtonSize::Toolbar,
+                    || "卡尺".into(),
                     move || ui_state.get().caliper_enabled,
                     move || {
                         let next = CaptureSessionStore::global().write(|s| {
@@ -387,8 +420,10 @@ pub fn floating_dual_toolbar(
                         sync(next);
                     },
                 ))
-                .child(tool_btn_owned(
+                .child(toggle_label_button(
                     theme,
+                    Some(Icon::CornerRadius),
+                    ButtonSize::Toolbar,
                     move || {
                         let r = ui_state.get().corner_radius_pt.round() as i32;
                         if r > 0 {
@@ -400,24 +435,28 @@ pub fn floating_dual_toolbar(
                     move || ui_state.get().corner_radius_pt > 0.5,
                     move || sync(CaptureSessionStore::global().cycle_corner_radius()),
                 ))
-                .child(tool_btn(
+                .child(toggle_label_button(
                     theme,
+                    Some(Icon::Watermark),
+                    ButtonSize::Toolbar,
                     move || match ui_state.get().watermark_style {
-                        WatermarkStyle::None => "水印",
-                        WatermarkStyle::Corner => "角标",
-                        WatermarkStyle::Tiled => "斜纹",
+                        WatermarkStyle::None => "水印".into(),
+                        WatermarkStyle::Corner => "角标".into(),
+                        WatermarkStyle::Tiled => "斜纹".into(),
                     },
                     move || ui_state.get().watermark_style != WatermarkStyle::None,
                     move || sync(CaptureSessionStore::global().cycle_watermark()),
                 ))
-                .child(tool_btn(
+                .child(toggle_label_button(
                     theme,
+                    Some(Icon::Backdrop),
+                    ButtonSize::Toolbar,
                     move || {
                         let b = ui_state.get().backdrop_style;
                         if b == BackdropStyle::None {
-                            "衬底"
+                            "衬底".into()
                         } else {
-                            b.title()
+                            b.title().to_owned()
                         }
                     },
                     move || ui_state.get().backdrop_style != BackdropStyle::None,
@@ -425,16 +464,18 @@ pub fn floating_dual_toolbar(
                 ))
                 .child(bar_divider(theme))
                 // 2.5) M3/M4 Intelligence Actions: OCR, LaTeX, One-Click Redact, Multi-Code, Longshot
-                .child(tool_btn(
+                .child(icon_text_button(
                     theme,
-                    move || "识字",
-                    move || false,
+                    ButtonVariant::Ghost,
+                    ButtonSize::Toolbar,
+                    Icon::ScanText,
+                    || "识字".into(),
                     move || {
                         let current_cfg = cfg.get();
                         let crop = match CaptureSessionStore::global().crop_selection_rgba() {
                             Ok(c) => c,
                             Err(err) => {
-                                toast_msg.set(Some(err));
+                                toast_msg.set(Some(SharedString::from(err)));
                                 return;
                             }
                         };
@@ -446,15 +487,18 @@ pub fn floating_dual_toolbar(
                             false,
                         );
                         let (w, h) = (crop.width, crop.height);
-                        overlay_open.set(false);
+                        // Keep the capture overlay mounted until OCR finishes: closing it
+                        // here would dispose this window's reactive owner and cancel the
+                        // spawned OCR task, making the screenshot area just vanish.
                         if !decision.opens_dual_pane {
                             silent_ocr_toast.update(|s| s.begin());
                         }
                         spawn(async move {
-                            let ocr_res = spawn_blocking_task(move || {
+                            let ocr_res = blocking(move || {
                                 CaptureSessionStore::global().invoke_ocr_hook(crop)
                             })
-                            .await;
+                            .await
+                            .unwrap_or_else(|e| Err(format!("识字任务失败: {e}")));
                             match ocr_res {
                                 Ok(res) => {
                                     let missing_zh = res.engine_label.contains("缺少中文包");
@@ -483,23 +527,31 @@ pub fn floating_dual_toolbar(
                                             &current_cfg.ocr_auto_open_policy,
                                         );
                                         if !clip_text.is_empty() {
-                                            let _ = msnip_platform::write_text_clipboard(&clip_text);
+                                            let clip = clip_text.clone();
+                                            let _ = blocking(move || {
+                                                msnip_platform::write_text_clipboard(&clip)
+                                            })
+                                            .await;
                                         }
                                         if escalate || (missing_zh && clip_text.is_empty()) {
                                             ocr_state.set(panel);
+                                            overlay_open.set(false);
                                         } else {
                                             panel.open = false;
                                             ocr_state.set(panel);
-                                            toast_msg.set(Some(if clip_text.is_empty() {
-                                                "未识别到文字".into()
-                                            } else if missing_zh {
-                                                "已复制文字 · 缺少中文语言包 chi_sim（可在设置中查看安装命令）".into()
-                                            } else {
-                                                "已识别并复制文字".into()
-                                            }));
+                                            toast_msg.set(Some(SharedString::from(
+                                                if clip_text.is_empty() {
+                                                    "未识别到文字"
+                                                } else if missing_zh {
+                                                    "已复制文字 · 缺少中文语言包 chi_sim（可在设置中查看安装命令）"
+                                                } else {
+                                                    "已识别并复制文字"
+                                                },
+                                            )));
                                         }
                                     } else {
                                         ocr_state.set(panel);
+                                        overlay_open.set(false);
                                     }
                                 }
                                 Err(err) => {
@@ -518,182 +570,241 @@ pub fn floating_dual_toolbar(
                                         ),
                                     );
                                     ocr_state.set(panel);
-                                    toast_msg.set(Some(format!("识字失败: {err}")));
+                                    overlay_open.set(false);
+                                    toast_msg.set(Some(SharedString::from(format!(
+                                        "识字失败: {err}"
+                                    ))));
                                 }
                             }
                         });
                     },
                 ))
-                .child(tool_btn(
+                .child(icon_text_button(
                     theme,
-                    move || "公式",
-                    move || false,
+                    ButtonVariant::Ghost,
+                    ButtonSize::Toolbar,
+                    Icon::Sigma,
+                    || "公式".into(),
                     move || {
-                        let current_cfg = cfg.get();
-                        let crop = match CaptureSessionStore::global().crop_selection_rgba() {
-                            Ok(c) => c,
-                            Err(err) => {
-                                toast_msg.set(Some(err));
-                                return;
+                        let engine_kind = cfg.get().latex_engine_kind;
+                        let wrap_format = cfg.get().latex_wrap_format;
+                        spawn(async move {
+                            let res = blocking(move || {
+                                let crop = CaptureSessionStore::global().crop_selection_rgba()?;
+                                let (w, h) = (crop.width, crop.height);
+                                let res = CaptureSessionStore::global().invoke_latex_hook(crop)?;
+                                Ok::<_, String>((res, w, h))
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("公式任务失败: {e}")));
+                            match res {
+                                Ok((res, w, h)) => {
+                                    overlay_open.set(false);
+                                    latex_state.set(LatexPanelState::from_result(
+                                        &res.latex,
+                                        engine_kind,
+                                        res.engine_label,
+                                        wrap_format,
+                                        w,
+                                        h,
+                                    ));
+                                }
+                                Err(err) => {
+                                    overlay_open.set(false);
+                                    toast_msg.set(Some(SharedString::from(format!(
+                                        "公式识别失败: {err}"
+                                    ))));
+                                }
                             }
-                        };
-                        let (w, h) = (crop.width, crop.height);
-                        overlay_open.set(false);
-                        match CaptureSessionStore::global().invoke_latex_hook(crop) {
-                            Ok(res) => {
-                                latex_state.set(LatexPanelState::from_result(
-                                    &res.latex,
-                                    current_cfg.latex_engine_kind,
-                                    res.engine_label,
-                                    current_cfg.latex_wrap_format,
-                                    w,
-                                    h,
-                                ));
-                            }
-                            Err(err) => toast_msg.set(Some(format!("公式识别失败: {err}"))),
-                        }
+                        });
                     },
                 ))
-                .child(tool_btn(
+                .child(icon_text_button(
                     theme,
-                    move || "打码",
-                    move || false,
+                    ButtonVariant::Ghost,
+                    ButtonSize::Toolbar,
+                    Icon::Shield,
+                    || "打码".into(),
                     move || {
                         let style_pref = cfg.get().redaction_style;
-                        let crop = match CaptureSessionStore::global().crop_selection_rgba() {
-                            Ok(c) => c,
-                            Err(err) => {
-                                toast_msg.set(Some(err));
-                                return;
+                        spawn(async move {
+                            let res = blocking(move || {
+                                let crop = CaptureSessionStore::global().crop_selection_rgba()?;
+                                CaptureSessionStore::global().invoke_redact_hook(crop)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("打码任务失败: {e}")));
+                            match res {
+                                Ok(matches) if !matches.is_empty() => {
+                                    let count = matches.len();
+                                    let next = CaptureSessionStore::global()
+                                        .apply_sensitive_redactions(&matches, style_pref);
+                                    sync(next);
+                                    toast_msg.set(Some(SharedString::from(format!(
+                                        "已打码 {count} 处敏感信息"
+                                    ))));
+                                }
+                                Ok(_) => toast_msg
+                                    .set(Some(SharedString::from("未发现敏感字段"))),
+                                Err(err) => toast_msg.set(Some(SharedString::from(format!(
+                                    "打码失败: {err}"
+                                )))),
                             }
-                        };
-                        match CaptureSessionStore::global().invoke_redact_hook(crop) {
-                            Ok(matches) if !matches.is_empty() => {
-                                let count = matches.len();
-                                let next = CaptureSessionStore::global()
-                                    .apply_sensitive_redactions(&matches, style_pref);
-                                sync(next);
-                                toast_msg.set(Some(format!("已打码 {count} 处敏感信息")));
-                            }
-                            Ok(_) => toast_msg.set(Some("未发现敏感字段".into())),
-                            Err(err) => toast_msg.set(Some(format!("打码失败: {err}"))),
-                        }
+                        });
                     },
                 ))
-                .child(tool_btn(
+                .child(icon_text_button(
                     theme,
-                    move || "扫码",
-                    move || false,
+                    ButtonVariant::Ghost,
+                    ButtonSize::Toolbar,
+                    Icon::QrCode,
+                    || "扫码".into(),
                     move || {
-                        let crop = match CaptureSessionStore::global().crop_selection_rgba() {
-                            Ok(c) => c,
-                            Err(err) => {
-                                toast_msg.set(Some(err));
-                                return;
+                        spawn(async move {
+                            let res = blocking(move || {
+                                let crop = CaptureSessionStore::global().crop_selection_rgba()?;
+                                let (w, h) = (crop.width, crop.height);
+                                let items = CaptureSessionStore::global().invoke_barcode_hook(crop)?;
+                                Ok::<_, String>((items, w, h))
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("扫码任务失败: {e}")));
+                            match res {
+                                Ok((items, w, h)) if !items.is_empty() => {
+                                    overlay_open.set(false);
+                                    let panel = OcrPanelState::from_result(
+                                        w,
+                                        h,
+                                        "Barcode",
+                                        Vec::new(),
+                                        items,
+                                        Vec::new(),
+                                    );
+                                    ocr_state.set(panel);
+                                }
+                                Ok(_) => toast_msg.set(Some(SharedString::from(
+                                    "未识别到二维码或条码",
+                                ))),
+                                Err(err) => toast_msg.set(Some(SharedString::from(format!(
+                                    "扫码失败: {err}"
+                                )))),
                             }
-                        };
-                        let (w, h) = (crop.width, crop.height);
-                        match CaptureSessionStore::global().invoke_barcode_hook(crop) {
-                            Ok(items) if !items.is_empty() => {
-                                overlay_open.set(false);
-                                let panel = OcrPanelState::from_result(
-                                    w,
-                                    h,
-                                    "Barcode",
-                                    Vec::new(),
-                                    items,
-                                    Vec::new(),
-                                );
-                                ocr_state.set(panel);
-                            }
-                            Ok(_) => toast_msg.set(Some("未识别到二维码或条码".into())),
-                            Err(err) => toast_msg.set(Some(format!("扫码失败: {err}"))),
-                        }
+                        });
                     },
                 ))
-                .child(tool_btn(
+                .child(icon_text_button(
                     theme,
-                    move || "长图",
-                    move || false,
-                    move || match CaptureSessionStore::global().invoke_longshot_hook() {
-                        Ok(msg) => {
-                            overlay_open.set(false);
-                            toast_msg.set(Some(msg));
-                        }
-                        Err(err) => toast_msg.set(Some(format!("长截图失败: {err}"))),
+                    ButtonVariant::Ghost,
+                    ButtonSize::Toolbar,
+                    Icon::Longshot,
+                    || "长图".into(),
+                    move || {
+                        spawn(async move {
+                            let res = blocking(move || {
+                                CaptureSessionStore::global().invoke_longshot_hook()
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("长截图任务失败: {e}")));
+                            match res {
+                                Ok(msg) => {
+                                    overlay_open.set(false);
+                                    toast_msg.set(Some(SharedString::from(msg)));
+                                }
+                                Err(err) => toast_msg.set(Some(SharedString::from(format!(
+                                    "长截图失败: {err}"
+                                )))),
+                            }
+                        });
                     },
                 ))
                 .child(bar_divider(theme))
                 // 3) Terminal Output Group: Pin, Quick Save, Cancel, Primary Copy CTA
-                .child(tool_btn(
+                .child(icon_text_button(
                     theme,
-                    move || "贴图",
-                    move || false,
+                    ButtonVariant::Ghost,
+                    ButtonSize::Toolbar,
+                    Icon::Pin,
+                    || "贴图".into(),
                     move || {
-                        let res = CaptureSessionStore::global().bake_and_pin();
-                        overlay_open.set(false);
-                        match res {
-                            Ok((_, rev, msg)) => {
-                                pins_hidden.set(false);
-                                pin_rev.set(rev);
-                                history_rev.update(|v| *v = v.wrapping_add(1));
-                                toast_msg.set(Some(msg));
+                        spawn(async move {
+                            let res = blocking(move || {
+                                CaptureSessionStore::global().bake_and_pin()
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("贴图任务失败: {e}")));
+                            overlay_open.set(false);
+                            match res {
+                                Ok((_, rev, msg)) => {
+                                    pins_hidden.set(false);
+                                    pin_rev.set(rev);
+                                    history_rev.update(|v| *v = v.wrapping_add(1));
+                                    toast_msg.set(Some(SharedString::from(msg)));
+                                }
+                                Err(err) => toast_msg.set(Some(SharedString::from(format!(
+                                    "贴图失败: {err}"
+                                )))),
                             }
-                            Err(err) => toast_msg.set(Some(format!("贴图失败: {err}"))),
-                        }
+                        });
                     },
                 ))
-                .child(tool_btn(
+                .child(icon_text_button(
                     theme,
-                    move || "保存",
-                    move || false,
+                    ButtonVariant::Ghost,
+                    ButtonSize::Toolbar,
+                    Icon::Download,
+                    || "保存".into(),
                     move || {
-                        let cfg = msnip_platform::ConfigStore::global().snapshot();
-                        let res = CaptureSessionStore::global()
-                            .bake_and_quick_save(cfg.export_image_format);
-                        overlay_open.set(false);
-                        history_rev.update(|v| *v = v.wrapping_add(1));
-                        match res {
-                            Ok(msg) => toast_msg.set(Some(msg)),
-                            Err(err) => toast_msg.set(Some(format!("保存失败: {err}"))),
-                        }
-                    },
-                ))
-                .child(tool_btn(
-                    theme,
-                    move || "✕",
-                    move || false,
-                    move || overlay_open.set(false),
-                ))
-                .child(
-                    view()
-                        .h(px(26.0))
-                        .px_3()
-                        .rounded(px(5.8))
-                        .border_curve(BorderCurve::Continuous)
-                        .bg(move || to_hsla(theme.ui().cta_top))
-                        .items_center()
-                        .justify_center()
-                        .cursor(Cursor::Pointer)
-                        .transition()
-                        .duration(110.0)
-                        .active(|s| s.scale(0.97))
-                        .on_press(move || {
-                            let res = CaptureSessionStore::global().bake_and_copy(false);
+                        let cfg_snapshot = msnip_platform::ConfigStore::global().snapshot();
+                        spawn(async move {
+                            let res = blocking(move || {
+                                CaptureSessionStore::global()
+                                    .bake_and_quick_save(cfg_snapshot.export_image_format)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("保存任务失败: {e}")));
                             overlay_open.set(false);
                             history_rev.update(|v| *v = v.wrapping_add(1));
                             match res {
-                                Ok(msg) => toast_msg.set(Some(msg)),
-                                Err(err) => toast_msg.set(Some(format!("复制失败: {err}"))),
+                                Ok(msg) => toast_msg.set(Some(SharedString::from(msg))),
+                                Err(err) => toast_msg.set(Some(SharedString::from(format!(
+                                    "保存失败: {err}"
+                                )))),
                             }
-                        })
-                        .child(
-                            text("✓ 复制")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(white()),
-                        ),
-                ),
+                        });
+                    },
+                ))
+                .child(icon_button(
+                    theme,
+                    ButtonVariant::Ghost,
+                    ButtonSize::IconToolbar,
+                    Icon::X,
+                    || "取消截图".into(),
+                    move || overlay_open.set(false),
+                ))
+                .child(icon_text_button(
+                    theme,
+                    ButtonVariant::Primary,
+                    ButtonSize::Toolbar,
+                    Icon::Check,
+                    || "复制".into(),
+                    move || {
+                        spawn(async move {
+                            let res = blocking(move || {
+                                CaptureSessionStore::global().bake_and_copy(false)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("复制任务失败: {e}")));
+                            overlay_open.set(false);
+                            history_rev.update(|v| *v = v.wrapping_add(1));
+                            match res {
+                                Ok(msg) => toast_msg.set(Some(SharedString::from(msg))),
+                                Err(err) => toast_msg.set(Some(SharedString::from(format!(
+                                    "复制失败: {err}"
+                                )))),
+                            }
+                        });
+                    },
+                )),
         )
         // Secondary Style Subbar BELOW main bar when anchored below selection
         .child(when(
@@ -735,23 +846,31 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .child(tool_btn(
+                    .child(toggle_label_button(
                         theme,
-                        || "矩形",
+                        None,
+                        ButtonSize::Toolbar,
+                        || "矩形".into(),
                         move || ui_state.get().active_tool == Some(ToolKind::Rect),
-                        move || sync(CaptureSessionStore::global().select_tool(Some(ToolKind::Rect))),
+                        move || {
+                            sync(CaptureSessionStore::global().select_tool(Some(ToolKind::Rect)))
+                        },
                     ))
-                    .child(tool_btn(
+                    .child(toggle_label_button(
                         theme,
-                        || "椭圆",
+                        None,
+                        ButtonSize::Toolbar,
+                        || "椭圆".into(),
                         move || ui_state.get().active_tool == Some(ToolKind::Ellipse),
                         move || {
                             sync(CaptureSessionStore::global().select_tool(Some(ToolKind::Ellipse)))
                         },
                     ))
-                    .child(tool_btn(
+                    .child(toggle_label_button(
                         theme,
-                        || "聚光灯",
+                        None,
+                        ButtonSize::Toolbar,
+                        || "聚光灯".into(),
                         move || ui_state.get().active_tool == Some(ToolKind::Spotlight),
                         move || {
                             sync(
@@ -775,15 +894,21 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .child(tool_btn(
+                    .child(toggle_label_button(
                         theme,
-                        || "画笔",
+                        None,
+                        ButtonSize::Toolbar,
+                        || "画笔".into(),
                         move || ui_state.get().active_tool == Some(ToolKind::Pen),
-                        move || sync(CaptureSessionStore::global().select_tool(Some(ToolKind::Pen))),
+                        move || {
+                            sync(CaptureSessionStore::global().select_tool(Some(ToolKind::Pen)))
+                        },
                     ))
-                    .child(tool_btn(
+                    .child(toggle_label_button(
                         theme,
-                        || "荧光笔",
+                        None,
+                        ButtonSize::Toolbar,
+                        || "荧光笔".into(),
                         move || ui_state.get().active_tool == Some(ToolKind::Highlighter),
                         move || {
                             sync(
@@ -792,11 +917,15 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                             )
                         },
                     ))
-                    .child(tool_btn(
+                    .child(toggle_label_button(
                         theme,
-                        || "直线",
+                        None,
+                        ButtonSize::Toolbar,
+                        || "直线".into(),
                         move || ui_state.get().active_tool == Some(ToolKind::Line),
-                        move || sync(CaptureSessionStore::global().select_tool(Some(ToolKind::Line))),
+                        move || {
+                            sync(CaptureSessionStore::global().select_tool(Some(ToolKind::Line)))
+                        },
                     ))
                     .child(bar_divider(theme))
             },
@@ -813,17 +942,21 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .child(tool_btn(
+                    .child(toggle_label_button(
                         theme,
-                        || "马赛克",
+                        None,
+                        ButtonSize::Toolbar,
+                        || "马赛克".into(),
                         move || ui_state.get().active_tool == Some(ToolKind::Mosaic),
                         move || {
                             sync(CaptureSessionStore::global().select_tool(Some(ToolKind::Mosaic)))
                         },
                     ))
-                    .child(tool_btn(
+                    .child(toggle_label_button(
                         theme,
-                        || "毛玻璃",
+                        None,
+                        ButtonSize::Toolbar,
+                        || "毛玻璃".into(),
                         move || ui_state.get().active_tool == Some(ToolKind::GaussianBlur),
                         move || {
                             sync(
@@ -842,9 +975,11 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .child(tool_btn(
+                    .child(toggle_label_button(
                         theme,
-                        || "胶囊底",
+                        None,
+                        ButtonSize::Toolbar,
+                        || "胶囊底".into(),
                         move || ui_state.get().text_capsule,
                         move || sync(CaptureSessionStore::global().toggle_text_capsule()),
                     ))
@@ -876,22 +1011,41 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .child(tool_btn(
+                .child(icon_button(
                     theme,
-                    || "−",
-                    || false,
+                    ButtonVariant::Ghost,
+                    ButtonSize::IconToolbar,
+                    Icon::Minus,
+                    || "减小线宽".into(),
                     move || {
                         let w = ui_state.get().line_width - 1.0;
                         sync(CaptureSessionStore::global().set_stroke(w));
                     },
                 ))
-                .child(stroke_dot(theme, ui_state, AnnotationStyle::STROKE_PRESETS[0], 5.0))
-                .child(stroke_dot(theme, ui_state, AnnotationStyle::STROKE_PRESETS[1], 8.0))
-                .child(stroke_dot(theme, ui_state, AnnotationStyle::STROKE_PRESETS[2], 11.0))
-                .child(tool_btn(
+                .child(stroke_dot(
                     theme,
-                    || "+",
-                    || false,
+                    ui_state,
+                    AnnotationStyle::STROKE_PRESETS[0],
+                    5.0,
+                ))
+                .child(stroke_dot(
+                    theme,
+                    ui_state,
+                    AnnotationStyle::STROKE_PRESETS[1],
+                    8.0,
+                ))
+                .child(stroke_dot(
+                    theme,
+                    ui_state,
+                    AnnotationStyle::STROKE_PRESETS[2],
+                    11.0,
+                ))
+                .child(icon_button(
+                    theme,
+                    ButtonVariant::Ghost,
+                    ButtonSize::IconToolbar,
+                    Icon::Plus,
+                    || "增大线宽".into(),
                     move || {
                         let w = ui_state.get().line_width + 1.0;
                         sync(CaptureSessionStore::global().set_stroke(w));
@@ -908,7 +1062,12 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
             move || {
                 !matches!(
                     ui_state.get().active_tool,
-                    Some(ToolKind::Mosaic | ToolKind::GaussianBlur | ToolKind::Eraser | ToolKind::Spotlight)
+                    Some(
+                        ToolKind::Mosaic
+                            | ToolKind::GaussianBlur
+                            | ToolKind::Eraser
+                            | ToolKind::Spotlight
+                    )
                 )
             },
             move || {
@@ -923,9 +1082,11 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                     .child(color_dot(theme, ui_state, 3))
                     .child(color_dot(theme, ui_state, 4))
                     .child(color_dot(theme, ui_state, 5))
-                    .child(tool_btn(
+                    .child(toggle_label_button(
                         theme,
-                        || "吸管",
+                        None,
+                        ButtonSize::Toolbar,
+                        || "吸管".into(),
                         move || ui_state.get().eyedropper_active,
                         move || {
                             let next = CaptureSessionStore::global().write(|s| {
@@ -946,34 +1107,23 @@ fn stroke_dot(
     dia: f64,
 ) -> impl IntoElement {
     let active = move || (ui_state.get().line_width - stroke).abs() < 0.8;
-    view()
-        .size(px(22.0))
-        .rounded(px(5.0))
-        .items_center()
-        .justify_center()
-        .cursor(Cursor::Pointer)
-        .bg(move || {
-            if active() {
-                to_hsla(theme.geek().accent_soft)
-            } else {
-                to_hsla(CoreRgba(0x00000000))
-            }
-        })
-        .on_press(move || {
+    let label = format!("线宽 {} px", stroke.round() as i32);
+    choice_button(
+        theme,
+        ButtonSize::IconToolbar,
+        move || label.clone(),
+        active,
+        move || {
             ui_state.set(CaptureSessionStore::global().set_stroke(stroke));
-        })
-        .child(
-            view()
-                .size(px(dia as f32))
-                .rounded_full()
-                .bg(move || {
-                    if active() {
-                        to_hsla(theme.geek().accent)
-                    } else {
-                        to_hsla(theme.geek().ink_secondary)
-                    }
-                }),
-        )
+        },
+    )
+    .child(view().size(px(dia as f32)).rounded_full().bg(move || {
+        if active() {
+            to_hsla(theme.geek().accent)
+        } else {
+            to_hsla(theme.geek().ink_secondary)
+        }
+    }))
 }
 
 fn color_dot(
@@ -986,31 +1136,24 @@ fn color_dot(
         let s = ui_state.get();
         s.custom_color.is_none() && s.color_index == index
     };
-    view()
-        .size(px(20.0))
-        .rounded_full()
-        .items_center()
-        .justify_center()
-        .cursor(Cursor::Pointer)
-        .border_1()
-        .border_color(move || {
-            if selected() {
-                to_hsla(theme.geek().accent)
-            } else {
-                to_hsla(CoreRgba(0x00000000))
-            }
-        })
-        .on_press(move || {
+    let label = format!("颜色 {}", index + 1);
+    choice_button(
+        theme,
+        ButtonSize::IconToolbar,
+        move || label.clone(),
+        selected,
+        move || {
             ui_state.set(CaptureSessionStore::global().set_color_index(index));
-        })
-        .child(
-            view()
-                .size(px(13.0))
-                .rounded_full()
-                .bg(to_hsla(c))
-                .border_1()
-                .border_color(to_hsla(CoreRgba(0x00000033))),
-        )
+        },
+    )
+    .child(
+        view()
+            .size(px(14.0))
+            .rounded_full()
+            .border_1()
+            .border_color(move || to_hsla(theme.geek().swatch_border))
+            .bg(to_hsla(c)),
+    )
 }
 
 fn bar_divider(theme: ThemeSignals) -> impl IntoElement {
@@ -1019,78 +1162,6 @@ fn bar_divider(theme: ThemeSignals) -> impl IntoElement {
         .h(px(18.0))
         .mx_1()
         .bg(move || to_hsla(theme.geek().divider))
-}
-
-fn tool_btn(
-    theme: ThemeSignals,
-    label: impl Fn() -> &'static str + 'static,
-    active: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    view()
-        .h(px(26.0))
-        .px(px(6.0))
-        .rounded(px(5.5))
-        .border_curve(BorderCurve::Continuous)
-        .items_center()
-        .justify_center()
-        .cursor(Cursor::Pointer)
-        .bg(move || {
-            if active() {
-                to_hsla(theme.geek().accent_soft)
-            } else {
-                to_hsla(CoreRgba(0x00000000))
-            }
-        })
-        .hover(move |s| s.bg(to_hsla(theme.geek().control_hover)))
-        .on_press(on_press)
-        .child(
-            text(label)
-                .text_size(px(11.5))
-                .text_color(move || {
-                    if active() {
-                        to_hsla(theme.geek().accent)
-                    } else {
-                        to_hsla(theme.geek().ink_primary)
-                    }
-                }),
-        )
-}
-
-fn tool_btn_owned(
-    theme: ThemeSignals,
-    label: impl Fn() -> String + 'static,
-    active: impl Fn() -> bool + Copy + 'static,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    view()
-        .h(px(26.0))
-        .px(px(6.0))
-        .rounded(px(5.5))
-        .border_curve(BorderCurve::Continuous)
-        .items_center()
-        .justify_center()
-        .cursor(Cursor::Pointer)
-        .bg(move || {
-            if active() {
-                to_hsla(theme.geek().accent_soft)
-            } else {
-                to_hsla(CoreRgba(0x00000000))
-            }
-        })
-        .hover(move |s| s.bg(to_hsla(theme.geek().control_hover)))
-        .on_press(on_press)
-        .child(
-            text(label)
-                .text_size(px(11.5))
-                .text_color(move || {
-                    if active() {
-                        to_hsla(theme.geek().accent)
-                    } else {
-                        to_hsla(theme.geek().ink_primary)
-                    }
-                }),
-        )
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@
 
 use std::ops::RangeInclusive;
 
-use crate::geometry::{PixelSampler, Point, Rect};
+use crate::geometry::{Point, Rect, RgbSampler};
 use crate::visual_detector::VisualDetector;
 
 impl VisualDetector {
@@ -13,7 +13,7 @@ impl VisualDetector {
     pub fn enclosing_panels(
         point: Point,
         bounds: Rect,
-        sampler: &PixelSampler,
+        sampler: &dyn RgbSampler,
         scale: f64,
         semantic_frames: &[Rect],
     ) -> Vec<Rect> {
@@ -59,7 +59,7 @@ impl VisualDetector {
     pub fn enclosing_panel(
         point: Point,
         bounds: Rect,
-        sampler: &PixelSampler,
+        sampler: &dyn RgbSampler,
         scale: f64,
         semantic_frames: &[Rect],
     ) -> Option<Rect> {
@@ -82,7 +82,7 @@ impl VisualDetector {
 }
 
 struct PanelFrameProbe<'a> {
-    sampler: &'a PixelSampler,
+    sampler: &'a dyn RgbSampler,
     scale: f64,
     bounds: Rect,
     x0: i32,
@@ -102,7 +102,7 @@ struct Side {
 impl<'a> PanelFrameProbe<'a> {
     const MIN_CONTRAST: i32 = 5;
 
-    fn new(bounds: Rect, sampler: &'a PixelSampler, scale: f64) -> Self {
+    fn new(bounds: Rect, sampler: &'a dyn RgbSampler, scale: f64) -> Self {
         let x0 = ((bounds.min_x() * scale).round() as i32).max(0);
         let x1 = ((bounds.max_x() * scale).round() as i32).min(sampler.width() as i32);
         let y0 = ((bounds.min_y() * scale).round() as i32).max(0);
@@ -154,10 +154,7 @@ impl<'a> PanelFrameProbe<'a> {
                     continue;
                 }
                 if let (Some(a), Some(b)) = (&left.span, &right.span)
-                    && (a.start() - b.start())
-                        .abs()
-                        .max((a.end() - b.end()).abs())
-                        > self.corner
+                    && (a.start() - b.start()).abs().max((a.end() - b.end()).abs()) > self.corner
                 {
                     continue;
                 }

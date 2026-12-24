@@ -4,7 +4,8 @@
 #![cfg(target_os = "linux")]
 
 use msnip_core::{
-    Annotation, AnnotationDocument, AnnotationPayload, CanvasAction, Geometry, Point, ToolKind,
+    Annotation, AnnotationDocument, AnnotationPayload, CanvasAction, Geometry, Point, RgbSampler,
+    ToolKind,
 };
 use msnip_platform::CapturedFrame;
 use msnip_ui::CaptureSessionStore;
@@ -42,7 +43,10 @@ pub fn update_draft(tool: ToolKind, start: Point, cur: Point, points: &[Point], 
                 } else {
                     cur
                 };
-                AnnotationPayload::Arrow { from: start, to: end }
+                AnnotationPayload::Arrow {
+                    from: start,
+                    to: end,
+                }
             }
             ToolKind::Line => {
                 let end = if shift {
@@ -50,7 +54,10 @@ pub fn update_draft(tool: ToolKind, start: Point, cur: Point, points: &[Point], 
                 } else {
                     cur
                 };
-                AnnotationPayload::Line { from: start, to: end }
+                AnnotationPayload::Line {
+                    from: start,
+                    to: end,
+                }
             }
             ToolKind::Pen => AnnotationPayload::Pen {
                 points: points.to_vec(),
@@ -59,12 +66,13 @@ pub fn update_draft(tool: ToolKind, start: Point, cur: Point, points: &[Point], 
                 points: points.to_vec(),
             },
             ToolKind::Step => {
-                let tail = (start.distance_to(cur) > style.step_badge_radius() + 6.0)
-                    .then_some(if shift {
+                let tail = (start.distance_to(cur) > style.step_badge_radius() + 6.0).then_some(
+                    if shift {
                         Geometry::angle_snapped_end(start, cur)
                     } else {
                         cur
-                    });
+                    },
+                );
                 AnnotationPayload::Step {
                     center: start,
                     tail,
@@ -222,7 +230,10 @@ fn handle_canvas_action(
                 }
             } else if let Some(mp) = mouse_pos {
                 let color_str = store.read(|s| {
-                    let (r, g, b) = s.sampler.sample_rgb(mp.x as i32, mp.y as i32);
+                    let cs = s.sampler_scale;
+                    let (r, g, b) = s
+                        .sampler
+                        .sample_rgb((mp.x * cs).round() as i32, (mp.y * cs).round() as i32);
                     s.color_format.format(r, g, b)
                 });
                 let _ = msnip_platform::write_text_clipboard(color_str.clone());
@@ -242,12 +253,18 @@ fn handle_canvas_action(
             }
         }
         CanvasAction::Pin => match store.bake_and_pin() {
-            Ok((_, _, msg)) => ctx.emit("close", serde_json::json!({ "toast": msg, "pinned": true })),
+            Ok((_, _, msg)) => {
+                ctx.emit("close", serde_json::json!({ "toast": msg, "pinned": true }))
+            }
             Err(err) => ctx.emit("toast", serde_json::json!({ "text": err })),
         },
         CanvasAction::Cancel => ctx.emit("close", serde_json::json!({})),
         CanvasAction::Rect => {
-            store.select_tool(Some(if shift { ToolKind::Ellipse } else { ToolKind::Rect }));
+            store.select_tool(Some(if shift {
+                ToolKind::Ellipse
+            } else {
+                ToolKind::Rect
+            }));
             ctx.emit("sync", serde_json::json!({}));
         }
         CanvasAction::Arrow => {
@@ -318,7 +335,10 @@ fn handle_canvas_action(
             if let Some(mp) = mouse_pos {
                 let txt = format!("{}, {}", mp.x.round() as i32, mp.y.round() as i32);
                 let _ = msnip_platform::write_text_clipboard(txt.clone());
-                ctx.emit("toast", serde_json::json!({ "text": format!("已复制坐标 ({txt})") }));
+                ctx.emit(
+                    "toast",
+                    serde_json::json!({ "text": format!("已复制坐标 ({txt})") }),
+                );
             }
         }
         _ => {}

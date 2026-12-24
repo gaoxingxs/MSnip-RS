@@ -1,8 +1,10 @@
-//! Fast native Linux KDE Plasma Wayland screen capture via `org.kde.KWin.ScreenShot2` D-Bus.
+//! Fast native Linux KDE Plasma Wayland multi-monitor capture via
+//! `org.kde.KWin.ScreenShot2` D-Bus.
 //!
-//! Captures the active monitor directly over an in-memory Unix pipe (~25–40ms for 2560×1440)
-//! with zero external process spawning and zero temporary disk files. Falls back cleanly to
-//! CLI capture (`spectacle` / `grim`) on non-KDE compositors.
+//! Enumerates GDK monitors (logical geometry + DPR + connector name), then calls
+//! `CaptureScreen(screen_name)` in parallel for each display over in-memory Unix
+//! pipes. Each screen keeps its native pixels and its own DPR; the returned
+//! `DesktopCapture` normalizes the union of logical screen rects to (0,0).
 
 #![cfg(target_os = "linux")]
 
@@ -11,17 +13,135 @@ use std::io::Read;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::Arc;
 
-use msnip_platform::CapturedFrame;
+use msnip_platform::{CapturedFrame, DesktopCapture, ScreenCapture, ScreenGeometry};
 use nsh_platform_linux::gtk4::{
+    gdk,
+    gdk::{prelude::DisplayExt, prelude::MonitorExt},
     gio::{self, prelude::*},
     glib,
 };
 
 pub fn register_linux_capture() {
-    msnip_platform::register_native_capture_hook(capture_kwin_active_screen);
+    msnip_platform::register_native_desktop_capture_hook(capture_kwin_desktop);
 }
 
-fn capture_kwin_active_screen() -> Option<CapturedFrame> {
+#[derive(Debug, Clone)]
+struct MonitorInfo {
+    name: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    scale: f64,
+}
+
+fn gdk_monitors() -> Vec<MonitorInfo> {
+    let Some(display) = gdk::Display::default() else {
+        return Vec::new();
+    };
+    let monitors = display.monitors();
+    let mut out = Vec::new();
+    for i in 0..monitors.n_items() {
+        let Some(monitor) = monitors.item(i).and_downcast::<gdk::Monitor>() else {
+            continue;
+        };
+        let g = monitor.geometry();
+        let name = monitor
+            .connector()
+            .map(|s| s.to_string())
+            .or_else(|| monitor.model().map(|s| s.to_string()))
+            .unwrap_or_else(|| format!("monitor-{i}"));
+        out.push(MonitorInfo {
+            name,
+            x: g.x() as f64,
+            y: g.y() as f64,
+            width: g.width().max(1) as f64,
+            height: g.height().max(1) as f64,
+            scale: monitor.scale_factor().max(1) as f64,
+        });
+    }
+    out
+}
+
+/// Captures every monitor with `CaptureScreen(connector)` concurrently, then
+/// combines them into a virtual desktop preserving each screen's logical rect
+/// and native DPR. Returns `None` if any screen fails so the caller can fall
+/// back to CLI full-desktop capture.
+fn capture_kwin_desktop() -> Option<DesktopCapture> {
+    let monitors = gdk_monitors();
+    if monitors.is_empty() {
+        return capture_kwin_active_screen_frame().map(DesktopCapture::from_frame);
+    }
+    let captured: Vec<Option<(MonitorInfo, CapturedFrame)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = monitors
+            .iter()
+            .cloned()
+            .map(|m| {
+                scope.spawn(move || {
+                    let frame = capture_kwin_screen(&m.name, m.scale);
+                    (m, frame)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().ok().and_then(|(m, f)| f.map(|f| (m, f))))
+            .collect()
+    });
+    if captured.iter().any(|c| c.is_none()) {
+        return None;
+    }
+    let screens: Vec<ScreenCapture> = captured
+        .into_iter()
+        .flatten()
+        .map(|(m, mut frame)| {
+            // The overlay/NSH coordinate space is GDK logical; derive the real
+            // pixels-per-point from the native frame so mixed/fractional DPI
+            // desktops export at the exact density the overlays use.
+            let ratio_x = frame.width as f64 / m.width.max(1.0);
+            let ratio_y = frame.height as f64 / m.height.max(1.0);
+            let scale = ((ratio_x + ratio_y) * 0.5).max(1.0);
+            frame.scale_factor = scale;
+            ScreenCapture {
+                geometry: ScreenGeometry {
+                    name: m.name,
+                    logical_x: m.x,
+                    logical_y: m.y,
+                    logical_width: m.width,
+                    logical_height: m.height,
+                    scale_factor: scale,
+                },
+                frame,
+            }
+        })
+        .collect();
+    Some(DesktopCapture::from_screen_captures(screens))
+}
+
+fn capture_kwin_active_screen_frame() -> Option<CapturedFrame> {
+    capture_kwin_call(
+        "CaptureActiveScreen",
+        None,
+        1.0,
+        String::from("KWin Wayland"),
+    )
+}
+
+fn capture_kwin_screen(screen_name: &str, fallback_scale: f64) -> Option<CapturedFrame> {
+    capture_kwin_call(
+        "CaptureScreen",
+        Some(screen_name),
+        fallback_scale,
+        format!("KWin {screen_name}"),
+    )
+}
+
+fn capture_kwin_call(
+    method: &str,
+    screen_name: Option<&str>,
+    fallback_scale: f64,
+    source_label: String,
+) -> Option<CapturedFrame> {
     let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
 
     // Create a Unix pipe: KWin writes raw screen pixels into write_fd, we read from read_fd.
@@ -39,13 +159,16 @@ fn capture_kwin_active_screen() -> Option<CapturedFrame> {
 
     let mut options: HashMap<&str, glib::Variant> = HashMap::new();
     options.insert("native-resolution", true.to_variant());
-    let params = (options, glib::variant::Handle(fd_idx)).to_variant();
+    let params = match screen_name {
+        Some(name) => (name, options, glib::variant::Handle(fd_idx)).to_variant(),
+        None => (options, glib::variant::Handle(fd_idx)).to_variant(),
+    };
 
     let result = bus.call_with_unix_fd_list_sync(
         Some("org.kde.KWin.ScreenShot2"),
         "/org/kde/KWin/ScreenShot2",
         "org.kde.KWin.ScreenShot2",
-        "CaptureActiveScreen",
+        method,
         Some(&params),
         Some(glib::VariantTy::new("(a{sv})").ok()?),
         gio::DBusCallFlags::NONE,
@@ -68,22 +191,28 @@ fn capture_kwin_active_screen() -> Option<CapturedFrame> {
         return None;
     }
 
-    let rgba =
-        msnip_platform::decode_qimage_to_rgba(raw, meta.width, meta.height, meta.stride, meta.format)
-            .or_else(|| {
-                log::warn!(
-                    "Unsupported KWin ScreenShot2 QImage format {}; falling back to CLI",
-                    meta.format
-                );
-                None
-            })?;
+    let rgba = msnip_platform::decode_qimage_to_rgba(
+        raw,
+        meta.width,
+        meta.height,
+        meta.stride,
+        meta.format,
+    )
+    .or_else(|| {
+        log::warn!(
+            "Unsupported KWin ScreenShot2 QImage format {}; falling back to CLI",
+            meta.format
+        );
+        None
+    })?;
+    let scale = meta.scale.unwrap_or(fallback_scale).max(1.0);
     Some(CapturedFrame {
         width: meta.width,
         height: meta.height,
-        scale_factor: meta.scale.max(1.0),
+        scale_factor: scale,
         rgba: Arc::from(rgba),
         source_label: if meta.screen.is_empty() {
-            "KWin Wayland".into()
+            source_label
         } else {
             format!("KWin {}", meta.screen)
         },
@@ -95,7 +224,7 @@ struct KWinMeta {
     height: usize,
     stride: usize,
     format: u32,
-    scale: f64,
+    scale: Option<f64>,
     screen: String,
 }
 
@@ -104,7 +233,7 @@ fn parse_kwin_meta(dict: &glib::Variant) -> Option<KWinMeta> {
     let mut height: Option<usize> = None;
     let mut stride: Option<usize> = None;
     let mut format: Option<u32> = None;
-    let mut scale: f64 = 1.0;
+    let mut scale: Option<f64> = None;
     let mut screen = String::new();
 
     for i in 0..dict.n_children() {
@@ -118,7 +247,7 @@ fn parse_kwin_meta(dict: &glib::Variant) -> Option<KWinMeta> {
             "format" => format = variant_to_usize(&val).map(|v| v as u32),
             "scale" => {
                 if let Some(s) = val.get::<f64>() {
-                    scale = s;
+                    scale = Some(s);
                 }
             }
             "screen" => {
@@ -157,24 +286,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kwin_dbus_capture_is_fast_when_available() {
-        // Warm session bus once, then measure actual capture latency
-        let _ = capture_kwin_active_screen();
+    fn kwin_desktop_capture_covers_all_monitors() {
+        let _ = nsh_platform_linux::gtk4::init();
+        let _ = capture_kwin_desktop();
         let t0 = std::time::Instant::now();
-        if let Some(frame) = capture_kwin_active_screen() {
+        if let Some(desktop) = capture_kwin_desktop() {
             let elapsed = t0.elapsed();
-            assert!(frame.width > 0 && frame.height > 0);
-            assert_eq!(frame.rgba.len(), frame.width * frame.height * 4);
+            assert!(!desktop.screens.is_empty());
+            for screen in &desktop.screens {
+                let f = &screen.frame;
+                assert!(f.width > 0 && f.height > 0);
+                assert_eq!(f.rgba.len(), f.width * f.height * 4);
+                assert!(screen.geometry.logical_width > 0.0);
+                eprintln!(
+                    "KWin ScreenShot2 captured {} screen(s): {} {}x{} logical {}x{} @{}x ({:.1}ms)",
+                    desktop.screens.len(),
+                    screen.geometry.name,
+                    f.width,
+                    f.height,
+                    screen.geometry.logical_width,
+                    screen.geometry.logical_height,
+                    screen.geometry.scale_factor,
+                    elapsed.as_secs_f64() * 1000.0
+                );
+            }
             eprintln!(
-                "KWin ScreenShot2 captured {}x{} ({}) in {:.1}ms",
-                frame.width,
-                frame.height,
-                frame.source_label,
-                elapsed.as_secs_f64() * 1000.0
+                "Desktop logical {}x{}",
+                desktop.logical_width, desktop.logical_height
             );
             assert!(
-                elapsed.as_millis() < 150,
-                "KWin D-Bus capture should complete well under 150ms, took {}ms",
+                elapsed.as_millis() < 400,
+                "multi-screen KWin D-Bus capture should stay under 400ms, took {}ms",
                 elapsed.as_millis()
             );
         }

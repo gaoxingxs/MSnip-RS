@@ -586,6 +586,16 @@ impl PixelCaliperResult {
     }
 }
 
+/// Coordinate-agnostic RGB sampler used by detection, redaction and export.
+///
+/// Implementations may be backed by a single image (`PixelSampler`) or a
+/// virtual desktop composed of several per-screen frames (`DesktopSampler`).
+pub trait RgbSampler: Send + Sync + std::fmt::Debug {
+    fn sample_rgb(&self, px: i32, py: i32) -> (i32, i32, i32);
+    fn width(&self) -> usize;
+    fn height(&self) -> usize;
+}
+
 /// Safe, zero-allocation RGBA/BGRA pixel buffer sampler.
 #[derive(Debug, Clone)]
 pub struct PixelSampler {
@@ -681,6 +691,23 @@ impl PixelSampler {
     }
 }
 
+impl RgbSampler for PixelSampler {
+    #[inline]
+    fn sample_rgb(&self, px: i32, py: i32) -> (i32, i32, i32) {
+        PixelSampler::sample_rgb(self, px, py)
+    }
+
+    #[inline]
+    fn width(&self) -> usize {
+        PixelSampler::width(self)
+    }
+
+    #[inline]
+    fn height(&self) -> usize {
+        PixelSampler::height(self)
+    }
+}
+
 /// 4-way raycast pixel caliper (exact 1px edge distance measurement).
 pub struct PixelCaliper;
 
@@ -688,7 +715,7 @@ impl PixelCaliper {
     pub fn measure(
         px: i32,
         py: i32,
-        sampler: &PixelSampler,
+        sampler: &dyn RgbSampler,
         origin_threshold: i32,
         step_threshold: i32,
     ) -> Option<PixelCaliperResult> {

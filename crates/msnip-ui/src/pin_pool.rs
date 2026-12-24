@@ -12,15 +12,20 @@ use std::sync::{Arc, OnceLock, RwLock};
 use msnip_core::Rgba as CoreRgba;
 use msnip_render::RgbaImage;
 use nsh_core::desktop::{
-    ResizeEdge, TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrame,
-    WindowFrameStyle, WindowKind, WindowLevel, WindowPointerEvents,
+    ResizeEdge, TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowCloseCause,
+    WindowFrame, WindowFrameStyle, WindowKind, WindowLevel, WindowPointerEvents,
 };
 use nsh_core::element::desktop::{current_window, window as app_window};
 use nsh_core::prelude::*;
 
-use crate::theme_bridge::{ThemeSignals, geek_card, to_hsla};
+use crate::theme_bridge::{ThemeSignals, geek_card, runtime_capabilities, to_hsla};
+use crate::ui::{ButtonSize, ButtonVariant, Icon, icon_button};
 
 pub const PIN_POOL_SLOTS: usize = 8;
+
+/// Transparent margin around a pin image for its soft ambient shadow/glow
+/// (matches the original MSnip `PinGlowContainerView.glowPadding = 14`).
+pub const PIN_GLOW_PADDING: f32 = 14.0;
 
 static NEXT_PIN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -35,6 +40,9 @@ pub struct PinItem {
     pub glow_strength: f64,
     pub ghost_mode: bool,
     pub title: String,
+    /// Optional global logical position (top-left of the pin image) where the
+    /// pin should open. `None`: cascade near the primary monitor's top-left.
+    pub position: Option<(f64, f64)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -129,13 +137,14 @@ impl PinPoolStore {
         let factor = scale_max * scale_min;
         let w = (target_w * factor).round().clamp(120.0, 1600.0) as f32;
         let h = (target_h * factor).round().clamp(80.0, 1000.0) as f32;
+        let pad = PIN_GLOW_PADDING * 2.0;
         PinSlotSummary {
             open: true,
             id: item.id,
             revision: item.revision,
             size_rev: item.size_rev,
-            width_pt: w + 4.0,
-            height_pt: h + 4.0,
+            width_pt: w + pad,
+            height_pt: h + pad,
             zoom: item.zoom,
             opacity: item.opacity,
             ghost_mode: item.ghost_mode,
@@ -152,18 +161,25 @@ impl PinPoolStore {
     }
 
     pub fn add_pin(&self, image: RgbaImage, title: String, glow_strength: f64) -> (usize, u64) {
+        self.add_pin_at(image, title, glow_strength, None)
+    }
+
+    pub fn add_pin_at(
+        &self,
+        image: RgbaImage,
+        title: String,
+        glow_strength: f64,
+        position: Option<(f64, f64)>,
+    ) -> (usize, u64) {
         let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
-        let slot = guard
-            .iter()
-            .position(|s| s.is_none())
-            .unwrap_or_else(|| {
-                guard
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, s)| s.as_ref().map(|p| p.id).unwrap_or(0))
-                    .map(|(i, _)| i)
-                    .unwrap_or(0)
-            });
+        let slot = guard.iter().position(|s| s.is_none()).unwrap_or_else(|| {
+            guard
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.as_ref().map(|p| p.id).unwrap_or(0))
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        });
         let id = NEXT_PIN_ID.fetch_add(1, Ordering::Relaxed);
         guard[slot] = Some(PinItem {
             id,
@@ -175,6 +191,7 @@ impl PinPoolStore {
             glow_strength: glow_strength.clamp(0.0, 1.0),
             ghost_mode: false,
             title,
+            position,
         });
         drop(guard);
         (slot, self.bump())
@@ -195,6 +212,22 @@ impl PinPoolStore {
         let card = msnip_render::render_text_pin_card(trimmed, 2.0)?;
         let (slot, rev) = self.add_pin(card, "便签贴图".into(), glow);
         Some((slot, rev, "已生成文本便签贴图".into()))
+    }
+
+    pub fn slot_position(&self, slot: usize) -> Option<(f64, f64)> {
+        self.slots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .and_then(|item| item.position)
+    }
+
+    pub fn set_slot_position(&self, slot: usize, x: f64, y: f64) {
+        let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(item)) = guard.get_mut(slot) {
+            item.position = Some((x, y));
+        }
     }
 
     pub fn close_slot(&self, slot: usize) -> u64 {
@@ -259,8 +292,9 @@ impl PinPoolStore {
             let s = item.image.scale_factor.max(1.0);
             let base_w = (item.image.width as f64 / s).max(1.0);
             let base_h = (item.image.height as f64 / s).max(1.0);
-            let z = ((width_pt - 4.0).max(1.0) / base_w)
-                .min((height_pt - 4.0).max(1.0) / base_h)
+            let pad = (PIN_GLOW_PADDING * 2.0) as f64;
+            let z = ((width_pt - pad).max(1.0) / base_w)
+                .min((height_pt - pad).max(1.0) / base_h)
                 .clamp(0.25, 4.0);
             if (z - item.zoom).abs() > 0.015 {
                 item.zoom = z;
@@ -301,19 +335,29 @@ impl PinPoolStore {
     }
 
     pub fn copy_slot(&self, slot: usize) -> Result<String, String> {
-        let item = self.slot_item(slot).ok_or_else(|| "贴图已关闭".to_owned())?;
-        let png = msnip_render::encode_png_bytes(&item.image)
-            .ok_or_else(|| "PNG 编码失败".to_owned())?;
+        let item = self
+            .slot_item(slot)
+            .ok_or_else(|| "贴图已关闭".to_owned())?;
+        let png =
+            msnip_render::encode_png_bytes(&item.image).ok_or_else(|| "PNG 编码失败".to_owned())?;
         msnip_platform::write_image_smart(png, None, true, false)?;
-        Ok(format!("已复制贴图 {}×{}", item.image.width, item.image.height))
+        Ok(format!(
+            "已复制贴图 {}×{}",
+            item.image.width, item.image.height
+        ))
     }
 
     pub fn save_slot(&self, slot: usize) -> Result<String, String> {
-        let item = self.slot_item(slot).ok_or_else(|| "贴图已关闭".to_owned())?;
+        let item = self
+            .slot_item(slot)
+            .ok_or_else(|| "贴图已关闭".to_owned())?;
         let cfg = msnip_platform::ConfigStore::global().snapshot();
-        let (bytes, actual) =
-            msnip_render::encode_with_fallback(&item.image, cfg.export_image_format, cfg.export_at_1x)
-                .ok_or_else(|| "贴图编码失败".to_owned())?;
+        let (bytes, actual) = msnip_render::encode_with_fallback(
+            &item.image,
+            cfg.export_image_format,
+            cfg.export_at_1x,
+        )
+        .ok_or_else(|| "贴图编码失败".to_owned())?;
         let dir = msnip_platform::resolved_save_directory(&cfg);
         let path = msnip_platform::quick_save_image(
             &bytes,
@@ -333,7 +377,7 @@ pub fn pin_window_slot(
     theme: ThemeSignals,
     pin_rev: Signal<u64>,
     pins_hidden: Signal<bool>,
-    toast_msg: Signal<Option<String>>,
+    toast_msg: Signal<Option<SharedString>>,
 ) -> impl IntoElement {
     let mut tb = TitleBarOptions::default();
     tb.style = TitleBarStyle::Hidden;
@@ -352,6 +396,7 @@ pub fn pin_window_slot(
     attrs.focusable = Some(true);
     attrs.pointer_events = Some(WindowPointerEvents::Auto);
     attrs.close_on_escape = Some(true);
+    attrs.close_on_blur = Some(false);
 
     let win_id = format!("pin-slot-{slot}");
     let summary = move || {
@@ -367,14 +412,35 @@ pub fn pin_window_slot(
         .attributes(attrs)
         .open(move || !pins_hidden.get() && summary().open)
         .on_open_change(move |e| {
-            if !e.open && !pins_hidden.get() {
-                pin_rev.set(PinPoolStore::global().close_slot(slot));
+            if e.open || pins_hidden.get() {
+                return;
             }
+            // A pin is a persistent floating document, never an ephemeral panel:
+            // losing focus must only drop its active glow, not its state.
+            if matches!(
+                e.reason,
+                WindowCloseCause::Blur | WindowCloseCause::ParentClose
+            ) {
+                return;
+            }
+            pin_rev.set(PinPoolStore::global().close_slot(slot));
         })
         .content(move || {
             let win = current_window();
             let hovered = signal(false);
             let last_sized = stored((0u64, 0u64));
+
+            // Apply the pin's real bounds during the first render so the window does
+            // not flash at the placeholder default size before the effect resizes it.
+            let initial = summary();
+            if initial.open && last_sized.get() != (initial.id, initial.size_rev) {
+                last_sized.replace((initial.id, initial.size_rev));
+                win.set_bounds(WindowFrame {
+                    width: Some(px(initial.width_pt)),
+                    height: Some(px(initial.height_pt)),
+                    ..Default::default()
+                });
+            }
 
             // Resize pin window automatically on initial open, scroll-zoom, 1:1 reset, or 90° rotation.
             effect(move || {
@@ -395,8 +461,8 @@ pub fn pin_window_slot(
             view()
                 .flex_1()
                 .relative()
-                .p(px(2.0))
-                .bg(to_hsla(CoreRgba(0x00000000)))
+                .group()
+                .bg(move || to_hsla(theme.geek().clear))
                 .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
                 .on_mouse_leave(move |_: &MouseEvent| {
                     hovered.set(false);
@@ -417,12 +483,15 @@ pub fn pin_window_slot(
                                 "h": s.height_pt,
                             })
                         })
+                        // Drive the blue glow from the same hover state as the action pill,
+                        // so moving onto the pill never drops the glow and there is no lag.
+                        .prop("hovered", move || serde_json::json!(hovered.get()))
                         .on_native_event(move |ev: &NativeEvent| match ev.name.as_ref() {
                             "sync" => pin_rev.set(PinPoolStore::global().revision()),
                             "close" => pin_rev.set(PinPoolStore::global().close_slot(slot)),
                             "toast" => {
                                 if let Some(t) = ev.data.get("text").and_then(|v| v.as_str()) {
-                                    toast_msg.set(Some(t.to_owned()));
+                                    toast_msg.set(Some(SharedString::from(t.to_owned())));
                                 }
                             }
                             _ => {}
@@ -431,10 +500,9 @@ pub fn pin_window_slot(
                         .w_full()
                         .h_full(),
                 )
-                // Hover-revealed floating micro action pill (keeps pin crisp and unobstructed)
-                .child(when(
-                    move || hovered.get(),
-                    move || {
+                // Hover-revealed floating micro action pill driven by the native
+                // hover state of the pin group (no per-hover signal rebuild).
+                .child(
                         view()
                             .absolute()
                             .top(px(8.0))
@@ -442,6 +510,11 @@ pub fn pin_window_slot(
                             .right(px(8.0))
                             .items_center()
                             .pointer_events(PointerEvents::BoxNone)
+                            .opacity(0.0)
+                            .group_hover(move |s| s.opacity(1.0))
+                            .transition_opacity()
+                            .duration(crate::ui::motion::INSTANT_MS)
+                            .ease_out()
                             .child(
                                 geek_card(theme, 7.5)
                                     .h(px(28.0))
@@ -450,6 +523,7 @@ pub fn pin_window_slot(
                                     .items_center()
                                     .gap_1()
                                     .window_drag(true)
+                                    .pointer_events(PointerEvents::Auto)
                                     .on_mouse_enter(move |_: &MouseEvent| {
                                         PinPoolStore::global().set_bar_hovered(slot, true);
                                     })
@@ -470,47 +544,97 @@ pub fn pin_window_slot(
                                             .items_center()
                                             .gap(px(2.0))
                                             .window_drag(false)
-                                            .child(pin_btn(theme, "复制", move || {
-                                                match PinPoolStore::global().copy_slot(slot) {
-                                                    Ok(m) => toast_msg.set(Some(m)),
-                                                    Err(e) => toast_msg.set(Some(e)),
-                                                }
+                                            .child(pin_btn(theme, Icon::Copy, "复制贴图", move || {
+                                                spawn(async move {
+                                                    let res = blocking(move || {
+                                                        PinPoolStore::global().copy_slot(slot)
+                                                    })
+                                                    .await
+                                                    .unwrap_or_else(|e| {
+                                                        Err(format!("复制任务失败: {e}"))
+                                                    });
+                                                    match res {
+                                                        Ok(m) => toast_msg.set(Some(SharedString::from(m))),
+                                                        Err(e) => toast_msg.set(Some(SharedString::from(e))),
+                                                    }
+                                                });
                                             }))
-                                            .child(pin_btn(theme, "存", move || {
-                                                match PinPoolStore::global().save_slot(slot) {
-                                                    Ok(m) => toast_msg.set(Some(m)),
-                                                    Err(e) => toast_msg.set(Some(e)),
-                                                }
+                                            .child(pin_btn(theme, Icon::Download, "保存贴图", move || {
+                                                spawn(async move {
+                                                    let res = blocking(move || {
+                                                        PinPoolStore::global().save_slot(slot)
+                                                    })
+                                                    .await
+                                                    .unwrap_or_else(|e| {
+                                                        Err(format!("保存任务失败: {e}"))
+                                                    });
+                                                    match res {
+                                                        Ok(m) => toast_msg.set(Some(SharedString::from(m))),
+                                                        Err(e) => toast_msg.set(Some(SharedString::from(e))),
+                                                    }
+                                                });
                                             }))
-                                            .child(pin_btn(theme, "↻", move || {
-                                                pin_rev.set(PinPoolStore::global().rotate_cw90(slot));
-                                            }))
-                                            .child(pin_btn(theme, "⇄", move || {
+                                            .child(pin_btn(theme, Icon::RotateCw, "旋转 90 度", move || {
                                                 pin_rev
-                                                    .set(PinPoolStore::global().flip_horizontal(slot));
+                                                    .set(PinPoolStore::global().rotate_cw90(slot));
                                             }))
-                                            .child(pin_btn(theme, "透", move || {
-                                                pin_rev.set(PinPoolStore::global().toggle_ghost(slot));
+                                            .child(pin_btn(theme, Icon::FlipHorizontal, "水平翻转", move || {
+                                                pin_rev.set(
+                                                    PinPoolStore::global().flip_horizontal(slot),
+                                                );
                                             }))
-                                            .child(pin_btn(theme, "1:1", move || {
-                                                pin_rev.set(PinPoolStore::global().reset_zoom(slot));
+                                            .child(pin_btn(theme, Icon::Ghost, "切换穿透模式", move || {
+                                                pin_rev
+                                                    .set(PinPoolStore::global().toggle_ghost(slot));
                                             }))
-                                            .child(pin_btn(theme, "✕", move || {
-                                                pin_rev.set(PinPoolStore::global().close_slot(slot));
+                                            .child(pin_btn(theme, Icon::Ratio, "恢复 1:1 缩放", move || {
+                                                pin_rev
+                                                    .set(PinPoolStore::global().reset_zoom(slot));
+                                            }))
+                                            .child(pin_btn(theme, Icon::X, "关闭贴图", move || {
+                                                pin_rev
+                                                    .set(PinPoolStore::global().close_slot(slot));
                                             })),
                                     ),
                             )
+                )
+                // On layer-shell Wayland pins (KDE Wayland) the native component owns edge
+                // resizing because xdg_toplevel begin_resize is unavailable there. On other
+                // backends keep NSH's 8-direction invisible frameless resize handles.
+                .child(when(
+                    move || !runtime_capabilities().layer_shell_supported,
+                    move || {
+                        view()
+                            .child(resize_edge_top())
+                            .child(resize_edge_bottom())
+                            .child(resize_edge_left())
+                            .child(resize_edge_right())
+                            .child(resize_corner(
+                                ResizeEdge::TopLeft,
+                                Cursor::NwseResize,
+                                true,
+                                true,
+                            ))
+                            .child(resize_corner(
+                                ResizeEdge::TopRight,
+                                Cursor::NeswResize,
+                                true,
+                                false,
+                            ))
+                            .child(resize_corner(
+                                ResizeEdge::BottomLeft,
+                                Cursor::NeswResize,
+                                false,
+                                true,
+                            ))
+                            .child(resize_corner(
+                                ResizeEdge::BottomRight,
+                                Cursor::NwseResize,
+                                false,
+                                false,
+                            ))
                     },
                 ))
-                // 8-direction invisible frameless window resize handles (native Wayland/X11/macOS resize)
-                .child(resize_edge_top())
-                .child(resize_edge_bottom())
-                .child(resize_edge_left())
-                .child(resize_edge_right())
-                .child(resize_corner(ResizeEdge::TopLeft, Cursor::NwseResize, true, true))
-                .child(resize_corner(ResizeEdge::TopRight, Cursor::NeswResize, true, false))
-                .child(resize_corner(ResizeEdge::BottomLeft, Cursor::NeswResize, false, true))
-                .child(resize_corner(ResizeEdge::BottomRight, Cursor::NwseResize, false, false))
         })
 }
 
@@ -564,7 +688,11 @@ fn resize_corner(edge: ResizeEdge, cursor: Cursor, top: bool, left: bool) -> imp
         .size(px(12.0))
         .cursor(cursor)
         .window_resize(edge);
-    let v = if top { v.top(px(0.0)) } else { v.bottom(px(0.0)) };
+    let v = if top {
+        v.top(px(0.0))
+    } else {
+        v.bottom(px(0.0))
+    };
     if left {
         v.left(px(0.0))
     } else {
@@ -574,23 +702,18 @@ fn resize_corner(edge: ResizeEdge, cursor: Cursor, top: bool, left: bool) -> imp
 
 fn pin_btn(
     theme: ThemeSignals,
+    glyph: Icon,
     label: &'static str,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
-    view()
-        .h(px(20.0))
-        .px(px(5.0))
-        .rounded(px(4.5))
-        .items_center()
-        .justify_center()
-        .cursor(Cursor::Pointer)
-        .hover(move |s| s.bg(to_hsla(theme.geek().control_hover)))
-        .on_press(on_press)
-        .child(
-            text(label)
-                .text_size(px(10.5))
-                .text_color(move || to_hsla(theme.geek().ink_primary)),
-        )
+    icon_button(
+        theme,
+        ButtonVariant::Ghost,
+        ButtonSize::IconMicro,
+        glyph,
+        move || label.to_owned(),
+        on_press,
+    )
 }
 
 #[cfg(test)]
@@ -614,14 +737,14 @@ mod tests {
         let s0 = store.slot_summary(slot);
         assert!(s0.open);
         assert_eq!(s0.size_rev, 1);
-        assert!((s0.width_pt - 404.0).abs() < 1.0);
-        assert!((s0.height_pt - 204.0).abs() < 1.0);
+        assert!((s0.width_pt - 428.0).abs() < 1.0);
+        assert!((s0.height_pt - 228.0).abs() < 1.0);
 
         store.adjust_zoom(slot, 0.5);
         let s1 = store.slot_summary(slot);
         assert_eq!(s1.size_rev, 2);
-        assert!((s1.width_pt - 604.0).abs() < 1.0);
-        assert!((s1.height_pt - 304.0).abs() < 1.0);
+        assert!((s1.width_pt - 628.0).abs() < 1.0);
+        assert!((s1.height_pt - 328.0).abs() < 1.0);
 
         // Opacity change must NOT bump size_rev (avoids fighting manual edge-drag resize)
         store.adjust_opacity(slot, -0.2);
@@ -632,14 +755,14 @@ mod tests {
         store.rotate_cw90(slot);
         let s3 = store.slot_summary(slot);
         assert_eq!(s3.size_rev, 3);
-        assert!((s3.width_pt - 304.0).abs() < 1.0);
-        assert!((s3.height_pt - 604.0).abs() < 1.0);
+        assert!((s3.width_pt - 328.0).abs() < 1.0);
+        assert!((s3.height_pt - 628.0).abs() < 1.0);
 
         // Reset zoom returns to 1:1
         store.reset_zoom(slot);
         let s4 = store.slot_summary(slot);
         assert_eq!(s4.size_rev, 4);
-        assert!((s4.width_pt - 204.0).abs() < 1.0);
-        assert!((s4.height_pt - 404.0).abs() < 1.0);
+        assert!((s4.width_pt - 228.0).abs() < 1.0);
+        assert!((s4.height_pt - 428.0).abs() < 1.0);
     }
 }

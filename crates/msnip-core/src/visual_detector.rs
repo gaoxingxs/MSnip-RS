@@ -1,7 +1,7 @@
 //! 4-side closed-perimeter visual rectangle detector (zero accessibility
 //! permission required). 1:1 port of `VisualDetector.swift`.
 
-use crate::geometry::{PixelSampler, Point, Rect};
+use crate::geometry::{Point, Rect, RgbSampler};
 
 pub struct VisualDetector;
 
@@ -11,10 +11,14 @@ impl VisualDetector {
     pub fn detect_visual_rects(
         point: Point,
         limit_rect: Rect,
-        sampler: &PixelSampler,
+        sampler: &dyn RgbSampler,
         scale: f64,
     ) -> Vec<Rect> {
-        if !limit_rect.contains_point(point) || scale <= 0.0 || sampler.width() == 0 || sampler.height() == 0 {
+        if !limit_rect.contains_point(point)
+            || scale <= 0.0
+            || sampler.width() == 0
+            || sampler.height() == 0
+        {
             return Vec::new();
         }
 
@@ -75,7 +79,11 @@ impl VisualDetector {
                 }
                 let right_is_limit = rx >= max_x - 2;
                 let w = rx - lx;
-                let h_min_strength = if left_is_limit && right_is_limit { 24 } else { 18 };
+                let h_min_strength = if left_is_limit && right_is_limit {
+                    24
+                } else {
+                    18
+                };
 
                 let valid_tops: Vec<i32> = tops
                     .iter()
@@ -142,7 +150,11 @@ impl VisualDetector {
                             continue;
                         }
 
-                        let v_min_strength = if top_is_limit && bottom_is_limit { 24 } else { 18 };
+                        let v_min_strength = if top_is_limit && bottom_is_limit {
+                            24
+                        } else {
+                            18
+                        };
                         let left_ok = left_is_limit
                             || Self::check_edge_adaptive(
                                 false,
@@ -253,7 +265,7 @@ impl VisualDetector {
         sharp: i32,
         wide: i32,
         scale: f64,
-        sampler: &PixelSampler,
+        sampler: &dyn RgbSampler,
     ) -> Vec<i32> {
         let mut found: Vec<i32> = Vec::new();
         let mut m = from_main + dir * sharp.max(2);
@@ -271,26 +283,53 @@ impl VisualDetector {
         let long_offsets: [i32; 4] = raw_long.map(|v| (v as f64 * scale).round() as i32);
         let short_offsets: [i32; 4] = raw_short.map(|v| (v as f64 * scale).round() as i32);
 
-        while (if dir > 0 { m < to_main - sharp } else { m > to_main + sharp }) && found.len() < 20
+        while (if dir > 0 {
+            m < to_main - sharp
+        } else {
+            m > to_main + sharp
+        }) && found.len() < 20
         {
             if (m - last_m).abs() >= gap
                 && Self::edge_strength(sampler, is_horizontal, m, at_cross, sharp, wide) >= 20
             {
                 let is_long = Self::passes_local_probes(
-                    is_horizontal, m, at_cross, &long_offsets, min_cross, max_cross, sharp, wide,
+                    is_horizontal,
+                    m,
+                    at_cross,
+                    &long_offsets,
+                    min_cross,
+                    max_cross,
+                    sharp,
+                    wide,
                     sampler,
                 );
                 let is_short = !is_long
                     && found.len() < 12
                     && Self::passes_local_probes(
-                        is_horizontal, m, at_cross, &short_offsets, min_cross, max_cross, sharp,
-                        wide, sampler,
+                        is_horizontal,
+                        m,
+                        at_cross,
+                        &short_offsets,
+                        min_cross,
+                        max_cross,
+                        sharp,
+                        wide,
+                        sampler,
                     );
                 if is_long || is_short {
                     let exact_m = Self::refine_peak(
-                        is_horizontal, m, at_cross, min_cross, max_cross, wide + 1, sampler,
+                        is_horizontal,
+                        m,
+                        at_cross,
+                        min_cross,
+                        max_cross,
+                        wide + 1,
+                        sampler,
                     );
-                    if found.last().is_none_or(|&prev| (prev - exact_m).abs() >= gap / 2) {
+                    if found
+                        .last()
+                        .is_none_or(|&prev| (prev - exact_m).abs() >= gap / 2)
+                    {
                         found.push(exact_m);
                         last_m = exact_m;
                         m = exact_m + dir * gap;
@@ -313,7 +352,7 @@ impl VisualDetector {
         max_cross: i32,
         sharp: i32,
         wide: i32,
-        sampler: &PixelSampler,
+        sampler: &dyn RgbSampler,
     ) -> bool {
         let mut hits = 0;
         let mut tested = 0;
@@ -339,7 +378,7 @@ impl VisualDetector {
         sharp: i32,
         wide: i32,
         scale: f64,
-        sampler: &PixelSampler,
+        sampler: &dyn RgbSampler,
         start_is_limit: bool,
         end_is_limit: bool,
         min_strength: i32,
@@ -347,7 +386,15 @@ impl VisualDetector {
         let span = end - start;
         let c1 = ((5.0 * scale).round() as i32).min(span / 8);
         if Self::check_edge_span(
-            is_horizontal, main, start + c1, end - c1, sharp, wide, scale, sampler, min_strength,
+            is_horizontal,
+            main,
+            start + c1,
+            end - c1,
+            sharp,
+            wide,
+            scale,
+            sampler,
+            min_strength,
         ) {
             return true;
         }
@@ -366,12 +413,48 @@ impl VisualDetector {
         let in_bounds = out1 > 1 && out2 < main_limit - 2;
         let start_blocked = start_is_limit
             || (in_bounds
-                && Self::best_edge_hit(!is_horizontal, start, out1, sharp, wide, sampler, min_strength).is_some()
-                && Self::best_edge_hit(!is_horizontal, start, out2, sharp, wide, sampler, min_strength).is_some());
+                && Self::best_edge_hit(
+                    !is_horizontal,
+                    start,
+                    out1,
+                    sharp,
+                    wide,
+                    sampler,
+                    min_strength,
+                )
+                .is_some()
+                && Self::best_edge_hit(
+                    !is_horizontal,
+                    start,
+                    out2,
+                    sharp,
+                    wide,
+                    sampler,
+                    min_strength,
+                )
+                .is_some());
         let end_blocked = end_is_limit
             || (in_bounds
-                && Self::best_edge_hit(!is_horizontal, end, out1, sharp, wide, sampler, min_strength).is_some()
-                && Self::best_edge_hit(!is_horizontal, end, out2, sharp, wide, sampler, min_strength).is_some());
+                && Self::best_edge_hit(
+                    !is_horizontal,
+                    end,
+                    out1,
+                    sharp,
+                    wide,
+                    sampler,
+                    min_strength,
+                )
+                .is_some()
+                && Self::best_edge_hit(
+                    !is_horizontal,
+                    end,
+                    out2,
+                    sharp,
+                    wide,
+                    sampler,
+                    min_strength,
+                )
+                .is_some());
         if start_blocked && end_blocked {
             return false;
         }
@@ -382,7 +465,15 @@ impl VisualDetector {
             return false;
         }
         Self::check_edge_span(
-            is_horizontal, main, c_start, c_end, sharp, wide, scale, sampler, min_strength,
+            is_horizontal,
+            main,
+            c_start,
+            c_end,
+            sharp,
+            wide,
+            scale,
+            sampler,
+            min_strength,
         )
     }
 
@@ -392,7 +483,7 @@ impl VisualDetector {
         cross: i32,
         sharp: i32,
         wide: i32,
-        sampler: &PixelSampler,
+        sampler: &dyn RgbSampler,
         min_strength: i32,
     ) -> Option<i32> {
         let s0 = Self::edge_strength(sampler, is_horizontal, main, cross, sharp, wide);
@@ -420,13 +511,21 @@ impl VisualDetector {
         sharp: i32,
         wide: i32,
         scale: f64,
-        sampler: &PixelSampler,
+        sampler: &dyn RgbSampler,
         min_strength: i32,
     ) -> bool {
         let span = end - start;
         if span <= 0
-            || Self::best_edge_hit(is_horizontal, main, start, sharp, wide, sampler, min_strength)
-                .is_none()
+            || Self::best_edge_hit(
+                is_horizontal,
+                main,
+                start,
+                sharp,
+                wide,
+                sampler,
+                min_strength,
+            )
+            .is_none()
             || Self::best_edge_hit(is_horizontal, main, end, sharp, wide, sampler, min_strength)
                 .is_none()
         {
@@ -515,7 +614,7 @@ impl VisualDetector {
         min_cross: i32,
         max_cross: i32,
         radius: i32,
-        sampler: &PixelSampler,
+        sampler: &dyn RgbSampler,
     ) -> i32 {
         let cs = [
             (at_cross - 3).max(min_cross + 1),
@@ -541,7 +640,7 @@ impl VisualDetector {
     }
 
     fn edge_strength(
-        sampler: &PixelSampler,
+        sampler: &dyn RgbSampler,
         is_horizontal: bool,
         main: i32,
         cross: i32,
@@ -563,7 +662,7 @@ impl VisualDetector {
 
     #[inline]
     fn sample_axis(
-        sampler: &PixelSampler,
+        sampler: &dyn RgbSampler,
         is_horizontal: bool,
         main: i32,
         cross: i32,

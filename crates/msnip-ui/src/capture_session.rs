@@ -5,16 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use msnip_core::config::RedactionStylePreference;
-use msnip_core::ocr::{
-    DetectedBarcode, OCRLineObservation, SensitiveBoxMatch,
-};
+use msnip_core::ocr::{DetectedBarcode, OCRLineObservation, SensitiveBoxMatch};
 use msnip_core::{
     ANNOTATION_PRESET_COLORS, Annotation, AnnotationDocument, AnnotationPayload, AnnotationStyle,
     AppConfig, BackdropAspectRatio, BackdropStyle, CaptureExportFormat, CaptureWatermarkConfig,
-    ColorCopyFormat, PixelSampler, Point, Rect, Rgba, Size, ToolKind, WatermarkStyle,
+    ColorCopyFormat, Point, Rect, Rgba, Size, ToolKind, WatermarkStyle,
 };
-use msnip_platform::CapturedFrame;
-use msnip_render::{ExportRequest, bake_and_encode, bake_export_image};
+use msnip_platform::{CapturedFrame, DesktopCapture, DesktopSampler};
+use msnip_render::{ExportRequest, RgbaImage, bake_and_encode, bake_export_image};
 
 // ============================================================================
 // Decoupled Backend Hooks (wired by `msnip-app` without circular crate deps)
@@ -198,8 +196,13 @@ impl Default for ToolbarUiState {
 pub struct CaptureSession {
     pub frame_gen: u64,
     pub revision: u64,
-    pub frame: Arc<CapturedFrame>,
-    pub sampler: PixelSampler,
+    /// Bumped on every mutation (including silent high-frequency ones) so
+    /// sibling monitor overlays know to repaint shared selection/draft state.
+    pub visual_seq: u64,
+    pub desktop: Arc<DesktopCapture>,
+    /// Desktop sampler at `sampler_scale` (max screen DPR) for interaction probes.
+    pub sampler: DesktopSampler,
+    pub sampler_scale: f64,
     pub selection: Option<Rect>,
     pub is_dragging_new: bool,
     pub viewport_w: f64,
@@ -231,15 +234,20 @@ pub struct CaptureSession {
 
 impl CaptureSession {
     fn new() -> Self {
-        let frame = Arc::new(msnip_platform::synthetic_demo_frame(1440, 900));
-        let sampler = frame.to_sampler();
-        let fw = frame.width as f64;
-        let fh = frame.height as f64;
+        let desktop = Arc::new(DesktopCapture::from_frame(
+            msnip_platform::synthetic_demo_frame(1440, 900),
+        ));
+        let sampler_scale = desktop.max_scale();
+        let sampler = desktop.sampler(sampler_scale);
+        let fw = desktop.logical_width;
+        let fh = desktop.logical_height;
         let mut session = Self {
             frame_gen: 1,
             revision: 1,
-            frame,
+            visual_seq: 1,
+            desktop,
             sampler,
+            sampler_scale,
             selection: None,
             is_dragging_new: false,
             viewport_w: fw,
@@ -306,8 +314,8 @@ impl CaptureSession {
             sel_y: sel.y.round() as i32,
             sel_w: sel.width.round() as i32,
             sel_h: sel.height.round() as i32,
-            frame_w: self.frame.width.max(1) as f64,
-            frame_h: self.frame.height.max(1) as f64,
+            frame_w: self.desktop.logical_width.max(1.0),
+            frame_h: self.desktop.logical_height.max(1.0),
             viewport_w: self.viewport_w.max(1.0),
             viewport_h: self.viewport_h.max(1.0),
             active_tool: self.active_tool,
@@ -338,6 +346,7 @@ impl CaptureSession {
 
     fn bump(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        self.visual_seq = self.visual_seq.wrapping_add(1);
     }
 
     pub fn remember_tool(&mut self, tool: Option<ToolKind>) {
@@ -403,25 +412,45 @@ impl CaptureSessionStore {
         r
     }
 
-    /// Mutates without bumping revision (e.g., high-frequency hover/fps updates).
+    /// Mutates without bumping toolbar revision (e.g., high-frequency drag/draft
+    /// updates) but still advances `visual_seq` for sibling overlay repaints.
     pub fn write_silent<R>(&self, f: impl FnOnce(&mut CaptureSession) -> R) -> R {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard)
+        let r = f(&mut guard);
+        guard.visual_seq = guard.visual_seq.wrapping_add(1);
+        r
     }
 
     pub fn ui_snapshot(&self) -> ToolbarUiState {
         self.read(|s| s.ui_snapshot())
     }
 
-    pub fn reset_with_frame(&self, frame: CapturedFrame, frontmost_app: Option<String>) -> ToolbarUiState {
+    pub fn reset_with_frame(
+        &self,
+        frame: CapturedFrame,
+        frontmost_app: Option<String>,
+    ) -> ToolbarUiState {
+        self.reset_with_desktop(DesktopCapture::from_frame(frame), frontmost_app)
+    }
+
+    /// Replaces the session with a new virtual-desktop capture. Selection and
+    /// annotations use virtual-desktop logical coordinates.
+    pub fn reset_with_desktop(
+        &self,
+        desktop: DesktopCapture,
+        frontmost_app: Option<String>,
+    ) -> ToolbarUiState {
         self.toolbar_hovered.store(false, Ordering::Relaxed);
         self.write(|s| {
-            let scale = frame.scale_factor.max(1.0);
+            let desktop = Arc::new(desktop);
+            let scale = desktop.max_scale();
             s.frame_gen = s.frame_gen.wrapping_add(1);
-            s.sampler = frame.to_sampler();
-            s.viewport_w = frame.width as f64 / scale;
-            s.viewport_h = frame.height as f64 / scale;
-            s.frame = Arc::new(frame);
+            s.visual_seq = s.visual_seq.wrapping_add(1);
+            s.sampler_scale = scale;
+            s.sampler = desktop.sampler(scale);
+            s.viewport_w = desktop.logical_width;
+            s.viewport_h = desktop.logical_height;
+            s.desktop = desktop;
             s.selection = None;
             s.is_dragging_new = false;
             s.doc = AnnotationDocument::new();
@@ -433,6 +462,37 @@ impl CaptureSessionStore {
             let cfg = msnip_platform::ConfigStore::global().snapshot();
             s.apply_config(&cfg);
             s.ui_snapshot()
+        })
+    }
+
+    pub fn export_scale_for_selection(&self, sel: Rect) -> f64 {
+        self.read(|s| s.desktop.export_scale_for(sel))
+    }
+
+    /// Bakes `selection` (logical coords) and annotations into a real image.
+    pub fn bake_selection_image(&self) -> Option<RgbaImage> {
+        self.read(|s| {
+            let sel = s.selection.unwrap_or_else(|| s.desktop.bounds_logical());
+            let scale = s.desktop.export_scale_for(sel);
+            let sampler = s.desktop.sampler(scale);
+            let ts = msnip_platform::local_timestamp_parts();
+            let wm_text = s
+                .watermark_config
+                .resolved_text(Some((ts.year, ts.month, ts.day)));
+            let req = ExportRequest {
+                sampler: &sampler,
+                selection: sel,
+                image_scale: scale,
+                annotations: s.doc.objects(),
+                corner_radius_pt: s.corner_radius_pt,
+                backdrop_style: s.backdrop_style,
+                backdrop_aspect_ratio: BackdropAspectRatio::Auto,
+                watermark_style: s.watermark_style,
+                watermark_text: &wm_text,
+                watermark_opacity: s.watermark_config.opacity,
+                watermark_size_scale: s.watermark_config.size_scale,
+            };
+            bake_export_image(&req)
         })
     }
 
@@ -478,7 +538,8 @@ impl CaptureSessionStore {
             s.eyedropper_active = false;
             s.style.color = color;
             if let Some(sel) = s.selected_annotation {
-                s.doc.modify_with_history(sel, |ann| ann.style.color = color);
+                s.doc
+                    .modify_with_history(sel, |ann| ann.style.color = color);
             }
             s.ui_snapshot()
         })
@@ -505,7 +566,8 @@ impl CaptureSessionStore {
             s.style.text_capsule = !s.style.text_capsule;
             let cap = s.style.text_capsule;
             if let Some(sel) = s.selected_annotation {
-                s.doc.modify_with_history(sel, |ann| ann.style.text_capsule = cap);
+                s.doc
+                    .modify_with_history(sel, |ann| ann.style.text_capsule = cap);
             }
             s.ui_snapshot()
         })
@@ -592,15 +654,17 @@ impl CaptureSessionStore {
     /// and writes to the smart system clipboard (auto-projecting path in terminals).
     pub fn bake_and_copy(&self, force_include_path: bool) -> Result<String, String> {
         let (png_bytes, thumb_bytes, w, h, scale, frontmost) = self.read(|s| {
-            let sel = s.selection.unwrap_or_else(|| {
-                Rect::new(0.0, 0.0, s.frame.width as f64, s.frame.height as f64)
-            });
+            let sel = s.selection.unwrap_or_else(|| s.desktop.bounds_logical());
+            let export_scale = s.desktop.export_scale_for(sel);
+            let sampler = s.desktop.sampler(export_scale);
             let ts = msnip_platform::local_timestamp_parts();
-            let wm_text = s.watermark_config.resolved_text(Some((ts.year, ts.month, ts.day)));
+            let wm_text = s
+                .watermark_config
+                .resolved_text(Some((ts.year, ts.month, ts.day)));
             let req = ExportRequest {
-                sampler: &s.sampler,
+                sampler: &sampler,
                 selection: sel,
-                image_scale: s.frame.scale_factor.max(1.0),
+                image_scale: export_scale,
                 annotations: s.doc.objects(),
                 corner_radius_pt: s.corner_radius_pt,
                 backdrop_style: s.backdrop_style,
@@ -611,8 +675,8 @@ impl CaptureSessionStore {
                 watermark_size_scale: s.watermark_config.size_scale,
             };
             let baked = bake_export_image(&req).ok_or_else(|| "选区渲染失败".to_owned())?;
-            let png = msnip_render::encode_png_bytes(&baked)
-                .ok_or_else(|| "PNG 编码失败".to_owned())?;
+            let png =
+                msnip_render::encode_png_bytes(&baked).ok_or_else(|| "PNG 编码失败".to_owned())?;
             let thumb = msnip_render::make_thumbnail(&baked, 212, 124);
             let thumb_png = msnip_render::encode_png_bytes(&thumb);
             Ok::<_, String>((
@@ -653,16 +717,22 @@ impl CaptureSessionStore {
 
     /// Bakes current selection into a floating Desktop Pin window and records into history.
     pub fn bake_and_pin(&self) -> Result<(usize, u64, String), String> {
+        let selection_origin = self.read(|s| {
+            let sel = s.selection.unwrap_or_else(|| s.desktop.bounds_logical());
+            (sel.x, sel.y)
+        });
         let baked = self.read(|s| {
-            let sel = s.selection.unwrap_or_else(|| {
-                Rect::new(0.0, 0.0, s.frame.width as f64, s.frame.height as f64)
-            });
+            let sel = s.selection.unwrap_or_else(|| s.desktop.bounds_logical());
+            let export_scale = s.desktop.export_scale_for(sel);
+            let sampler = s.desktop.sampler(export_scale);
             let ts = msnip_platform::local_timestamp_parts();
-            let wm_text = s.watermark_config.resolved_text(Some((ts.year, ts.month, ts.day)));
+            let wm_text = s
+                .watermark_config
+                .resolved_text(Some((ts.year, ts.month, ts.day)));
             let req = ExportRequest {
-                sampler: &s.sampler,
+                sampler: &sampler,
                 selection: sel,
-                image_scale: s.frame.scale_factor.max(1.0),
+                image_scale: export_scale,
                 annotations: s.doc.objects(),
                 corner_radius_pt: s.corner_radius_pt,
                 backdrop_style: s.backdrop_style,
@@ -685,8 +755,13 @@ impl CaptureSessionStore {
         let glow = msnip_platform::ConfigStore::global()
             .snapshot()
             .pin_glow_strength;
-        let (slot, rev) =
-            crate::pin_pool::PinPoolStore::global().add_pin(baked, format!("贴图 {w}×{h}"), glow);
+        let pad = crate::pin_pool::PIN_GLOW_PADDING as f64;
+        let (slot, rev) = crate::pin_pool::PinPoolStore::global().add_pin_at(
+            baked,
+            format!("贴图 {w}×{h}"),
+            glow,
+            Some((selection_origin.0 - pad, selection_origin.1 - pad)),
+        );
         msnip_render::purge_text_caches();
         Ok((slot, rev, format!("已贴图 {w}×{h} px")))
     }
@@ -695,15 +770,17 @@ impl CaptureSessionStore {
     pub fn bake_and_quick_save(&self, format: CaptureExportFormat) -> Result<String, String> {
         let cfg = msnip_platform::ConfigStore::global().snapshot();
         let (bytes, actual_fmt, w, h) = self.read(|s| {
-            let sel = s.selection.unwrap_or_else(|| {
-                Rect::new(0.0, 0.0, s.frame.width as f64, s.frame.height as f64)
-            });
+            let sel = s.selection.unwrap_or_else(|| s.desktop.bounds_logical());
+            let export_scale = s.desktop.export_scale_for(sel);
+            let sampler = s.desktop.sampler(export_scale);
             let ts = msnip_platform::local_timestamp_parts();
-            let wm_text = s.watermark_config.resolved_text(Some((ts.year, ts.month, ts.day)));
+            let wm_text = s
+                .watermark_config
+                .resolved_text(Some((ts.year, ts.month, ts.day)));
             let req = ExportRequest {
-                sampler: &s.sampler,
+                sampler: &sampler,
                 selection: sel,
-                image_scale: s.frame.scale_factor.max(1.0),
+                image_scale: export_scale,
                 annotations: s.doc.objects(),
                 corner_radius_pt: s.corner_radius_pt,
                 backdrop_style: s.backdrop_style,
@@ -713,8 +790,7 @@ impl CaptureSessionStore {
                 watermark_opacity: s.watermark_config.opacity,
                 watermark_size_scale: s.watermark_config.size_scale,
             };
-            bake_and_encode(&req, format, cfg.export_at_1x)
-                .ok_or_else(|| "导出编码失败".to_owned())
+            bake_and_encode(&req, format, cfg.export_at_1x).ok_or_else(|| "导出编码失败".to_owned())
         })?;
 
         let dir = msnip_platform::resolved_save_directory(&cfg);
@@ -734,12 +810,11 @@ impl CaptureSessionStore {
     /// Redaction / Barcode recognition hooks.
     pub fn crop_selection_rgba(&self) -> Result<CaptureCropPayload, String> {
         self.read(|s| {
-            let sel = s.selection.unwrap_or_else(|| {
-                Rect::new(0.0, 0.0, s.frame.width as f64, s.frame.height as f64)
-            });
-            let scale = s.frame.scale_factor.max(1.0);
+            let sel = s.selection.unwrap_or_else(|| s.desktop.bounds_logical());
+            let scale = s.desktop.export_scale_for(sel);
+            let sampler = s.desktop.sampler(scale);
             let req = ExportRequest {
-                sampler: &s.sampler,
+                sampler: &sampler,
                 selection: sel,
                 image_scale: scale,
                 annotations: s.doc.objects(),
@@ -778,9 +853,7 @@ impl CaptureSessionStore {
             if matches.is_empty() {
                 return s.ui_snapshot();
             }
-            let sel = s.selection.unwrap_or_else(|| {
-                Rect::new(0.0, 0.0, s.frame.width as f64, s.frame.height as f64)
-            });
+            let sel = s.selection.unwrap_or_else(|| s.desktop.bounds_logical());
             s.doc.begin_transaction();
             let mut changed = false;
             for m in matches {
@@ -807,7 +880,8 @@ impl CaptureSessionStore {
                         AnnotationPayload::Rect(canvas_rect)
                     }
                 };
-                s.doc.append_without_history(Annotation::new(payload, ann_style));
+                s.doc
+                    .append_without_history(Annotation::new(payload, ann_style));
                 changed = true;
             }
             s.doc.commit_transaction(changed);
@@ -858,11 +932,7 @@ impl CaptureSessionStore {
     }
 
     pub fn invoke_longshot_hook(&self) -> Result<String, String> {
-        let sel = self.read(|s| {
-            s.selection.unwrap_or_else(|| {
-                Rect::new(0.0, 0.0, s.frame.width as f64, s.frame.height as f64)
-            })
-        });
+        let sel = self.read(|s| s.selection.unwrap_or_else(|| s.desktop.bounds_logical()));
         if let Some(hook) = LONGSHOT_HOOK.get() {
             return hook(sel);
         }
@@ -936,5 +1006,80 @@ mod tests {
         let undone = store.undo();
         assert!(!undone.has_annotations);
         assert_eq!(store.read(|s| s.doc.objects().len()), 0);
+    }
+
+    fn solid_frame(width: usize, height: usize, scale: f64, rgb: [u8; 3]) -> CapturedFrame {
+        let mut px = Vec::with_capacity(width * height * 4);
+        for _ in 0..width * height {
+            px.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        CapturedFrame {
+            width,
+            height,
+            scale_factor: scale,
+            rgba: Arc::from(px),
+            source_label: "test".into(),
+        }
+    }
+
+    #[test]
+    fn mixed_dpi_session_exports_at_selection_screen_scale() {
+        use msnip_platform::{ScreenCapture, ScreenGeometry};
+
+        let desktop = DesktopCapture::from_screen_captures(vec![
+            ScreenCapture {
+                geometry: ScreenGeometry {
+                    name: "DP-1".into(),
+                    logical_x: 0.0,
+                    logical_y: 0.0,
+                    logical_width: 800.0,
+                    logical_height: 600.0,
+                    scale_factor: 2.0,
+                },
+                frame: solid_frame(1600, 1200, 2.0, [255, 0, 0]),
+            },
+            ScreenCapture {
+                geometry: ScreenGeometry {
+                    name: "DP-2".into(),
+                    logical_x: 800.0,
+                    logical_y: 0.0,
+                    logical_width: 800.0,
+                    logical_height: 600.0,
+                    scale_factor: 1.0,
+                },
+                frame: solid_frame(800, 600, 1.0, [0, 0, 255]),
+            },
+        ]);
+        let store = CaptureSessionStore {
+            inner: RwLock::new(CaptureSession::new()),
+            toolbar_hovered: AtomicBool::new(false),
+        };
+        let snap = store.reset_with_desktop(desktop, None);
+        assert_eq!((snap.frame_w, snap.frame_h), (1600.0, 600.0));
+        assert_eq!(
+            store.export_scale_for_selection(Rect::new(900.0, 0.0, 200.0, 100.0)),
+            1.0
+        );
+
+        // Selection spanning 2x + 1x screens exports at 2x, sampling each screen
+        // from its own native frame.
+        store.write(|s| {
+            s.selection = Some(Rect::new(400.0, 0.0, 800.0, 200.0));
+        });
+        let image = store.bake_selection_image().expect("mixed-dpi export");
+        assert_eq!((image.width, image.height), (1600, 400));
+        assert_eq!(image.scale_factor, 2.0);
+        let left = (100 * image.width + 100) * 4;
+        assert_eq!(&image.rgba[left..left + 3], &[255, 0, 0]);
+        let right = (100 * image.width + 1500) * 4;
+        assert_eq!(&image.rgba[right..right + 3], &[0, 0, 255]);
+
+        // A selection contained in the 1x screen stays at 1x.
+        store.write(|s| {
+            s.selection = Some(Rect::new(900.0, 0.0, 200.0, 100.0));
+        });
+        let image = store.bake_selection_image().expect("1x export");
+        assert_eq!((image.width, image.height), (200, 100));
+        assert_eq!(image.scale_factor, 1.0);
     }
 }

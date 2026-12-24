@@ -4,11 +4,13 @@
 //! 1:1 port of `ImageExportOptions.swift`, `BackdropBeautifier.swift` models,
 //! and `CaptureWatermarkAndQR.swift`.
 
-use crate::geometry::{PixelSampler, Point, Rect, Size};
+use crate::geometry::{Point, Rect, RgbSampler, Size};
 use crate::theme::Rgba;
 
 /// Gradient backdrop theme presets (exact parity with `BackdropStyle`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum BackdropStyle {
     #[default]
     None,
@@ -93,7 +95,9 @@ impl BackdropStyle {
 }
 
 /// Output aspect ratio for beautified backdrop cards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum BackdropAspectRatio {
     #[default]
     Auto,
@@ -114,7 +118,9 @@ impl BackdropAspectRatio {
 }
 
 /// Watermark presentation style.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum WatermarkStyle {
     #[default]
     None,
@@ -189,8 +195,8 @@ impl CaptureWatermarkConfig {
 
     pub fn size_level_for_scale(scale: f64) -> i32 {
         let s = Self::clamped_size_scale(scale);
-        let t = (s / Self::MIN_SIZE_SCALE).ln()
-            / (Self::MAX_SIZE_SCALE / Self::MIN_SIZE_SCALE).ln();
+        let t =
+            (s / Self::MIN_SIZE_SCALE).ln() / (Self::MAX_SIZE_SCALE / Self::MIN_SIZE_SCALE).ln();
         let raw = (t * (Self::MAX_SIZE_LEVEL - Self::MIN_SIZE_LEVEL) as f64).round() as i32
             + Self::MIN_SIZE_LEVEL;
         Self::clamped_size_level(raw)
@@ -217,7 +223,7 @@ impl CaptureWatermarkConfig {
 
     /// Samples a 6×6 grid inside `selection` (sampler pixel coordinates) to decide whether the
     /// image is dark (Rec.709 < 0.52).
-    pub fn estimate_is_dark(sampler: &PixelSampler, selection: Rect) -> bool {
+    pub fn estimate_is_dark(sampler: &dyn RgbSampler, selection: Rect) -> bool {
         let min_x = (selection.min_x().round() as i32).max(0);
         let min_y = (selection.min_y().round() as i32).max(0);
         let max_x = (selection.max_x().round() as i32 - 1).min(sampler.width() as i32 - 1);
@@ -242,7 +248,9 @@ impl CaptureWatermarkConfig {
 }
 
 /// Cross-platform image export formats.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum CaptureExportFormat {
     #[default]
     Png,
@@ -323,8 +331,12 @@ impl SaveFilenameTemplate {
             trimmed.to_owned()
         };
         let had_millis = stem.contains("{SSS}");
-        let w_str = pixel_width.map(|v| v.to_string()).unwrap_or_else(|| "0".into());
-        let h_str = pixel_height.map(|v| v.to_string()).unwrap_or_else(|| "0".into());
+        let w_str = pixel_width
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "0".into());
+        let h_str = pixel_height
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "0".into());
 
         for (token, val) in [
             ("{date}", date_str.as_str()),
@@ -414,15 +426,18 @@ impl OverlayToolbarLayout {
         let x = (self.selection.max_x() - size.width)
             .clamp(
                 self.safe_bounds.min_x() + 10.0,
-                (self.safe_bounds.max_x() - size.width - 10.0)
-                    .max(self.safe_bounds.min_x() + 10.0),
+                (self.safe_bounds.max_x() - size.width - 10.0).max(self.safe_bounds.min_x() + 10.0),
             )
             .round();
         let mut below = self.selection.max_y() + 10.0;
         let mut above = self.selection.min_y() - 10.0 - size.height;
-        if show_pills && x < self.anchor.max_x() + self.gap && x + size.width + self.gap > self.anchor.min_x() {
+        if show_pills
+            && x < self.anchor.max_x() + self.gap
+            && x + size.width + self.gap > self.anchor.min_x()
+        {
             below = below.max(self.safe_bounds.min_y() + self.anchor.height + self.gap);
-            above = above.min(self.safe_bounds.max_y() - self.anchor.height - self.gap - size.height);
+            above =
+                above.min(self.safe_bounds.max_y() - self.anchor.height - self.gap - size.height);
         }
         let y = if below + size.height + 40.0 <= self.safe_bounds.max_y() {
             below
@@ -506,7 +521,11 @@ impl OverlayToolbarLayout {
         }
         if best.is_none() {
             for &bar in &self.obstacles {
-                try_column(bar.min_x() - self.gap - rect.width, &mut best, &mut distance);
+                try_column(
+                    bar.min_x() - self.gap - rect.width,
+                    &mut best,
+                    &mut distance,
+                );
                 try_column(bar.max_x() + self.gap, &mut best, &mut distance);
             }
         }

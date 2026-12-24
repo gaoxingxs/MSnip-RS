@@ -10,6 +10,7 @@ pub mod shaders;
 pub mod shelf;
 pub mod theme_bridge;
 pub mod toolbar;
+pub mod ui;
 pub mod workbench;
 
 pub use capture_session::{

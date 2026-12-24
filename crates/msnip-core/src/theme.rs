@@ -114,10 +114,44 @@ pub struct GeekPalette {
     pub emerald_soft: Rgba,
     pub amber: Rgba,
     pub danger: Rgba,
+    // surface / effects roles (kept in the palette so presentation code never
+    // embeds raw color literals)
+    pub card_border: Rgba,
+    pub surface_fill: Rgba,
+    pub card_grad_from: Rgba,
+    pub card_grad_via: Rgba,
+    pub card_grad_to: Rgba,
+    pub card_shadow_rim: Rgba,
+    pub card_shadow_accent_rim: Rgba,
+    pub card_shadow_drop: Rgba,
+    pub card_sheen_top: Rgba,
+    pub card_sheen_bottom: Rgba,
+    pub window_grad_from: Rgba,
+    pub window_grad_via: Rgba,
+    pub window_grad_to: Rgba,
+    pub window_dot: Rgba,
+    pub window_close_hover: Rgba,
+    pub clear: Rgba,
+    pub on_accent: Rgba,
+    pub swatch_border: Rgba,
+    // capture overlay / native surface roles
+    pub overlay_dim: Rgba,
+    pub selection_border: Rgba,
+    pub selection_dash: Rgba,
+    pub handle_fill: Rgba,
+    pub hud_bg: Rgba,
+    pub hud_fg: Rgba,
+    pub overlay_dim_strong: Rgba,
+    pub caliper: Rgba,
+    pub loupe_bg: Rgba,
+    pub loupe_fg: Rgba,
+    pub pin_glow_inner: Rgba,
+    pub pin_glow_outer: Rgba,
+    pub pin_rim: Rgba,
 }
 
 impl GeekPalette {
-    const TABLE: [[u32; 6]; 25] = [
+    const TABLE: [[u32; 6]; 56] = [
         [0x111317FF, 0xF3F5F9FF, 0, 0, 0, 0],                                     //  0 window_bg
         [0x15181EFF, 0xFAFBFDFF, 0xFFFFFF11, 0xFFFFFF70, 0xFFFFFF0A, 0xFFFFFF38], //  1 bar_bg
         [0x1B1F26FF, 0xFFFFFFFF, 0xFFFFFF1A, 0xFFFFFF94, 0xFFFFFF14, 0xFFFFFF70], //  2 card_bg
@@ -143,6 +177,37 @@ impl GeekPalette {
         [0x34D39926, 0x0D94681F, 0, 0, 0, 0],                                     // 22 emerald_soft
         [0xF59E0BFF, 0xD87706FF, 0, 0, 0, 0],                                     // 23 amber
         [0xF87171FF, 0xDC2626FF, 0, 0, 0, 0],                                     // 24 danger
+        [0xFFFFFF14, 0x0F1A2E18, 0xFFFFFF2A, 0xFFFFFFCC, 0xFFFFFF44, 0xFFFFFFEA], // 25 card_border
+        [0x1B1F26FF, 0xFFFFFFFF, 0x1E2430CC, 0xFFFFFFC8, 0x1B2334B2, 0xFFFFFFAC], // 26 surface_fill
+        [0x1B1F26FF, 0xFFFFFFFF, 0x283142CC, 0xFFFFFFE2, 0x32415BC2, 0xFFFFFFF0], // 27 card_grad_from
+        [0x1B1F26FF, 0xFFFFFFFF, 0x283142CC, 0xFFFFFFE2, 0x19202EC8, 0xF3F7FFD4], // 28 card_grad_via
+        [0x1B1F26FF, 0xFFFFFFFF, 0x181D27D9, 0xF1F5FCCC, 0x1A2842D0, 0xE8F0FFCC], // 29 card_grad_to
+        [0x00000000, 0x00000000, 0xFFFFFF22, 0xFFFFFFFF, 0xFFFFFF4A, 0xFFFFFFFF], // 30 card_shadow_rim
+        [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x4F90FF26, 0x0C6EF318], // 31 card_shadow_accent_rim
+        [0x00000000, 0x0F1A2E0F, 0x00000048, 0x1E2D4A18, 0x0000005C, 0x162A5020], // 32 card_shadow_drop
+        [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0xFFFFFF1C, 0xFFFFFFB8], // 33 card_sheen_top
+        [0xFFFFFF00, 0xFFFFFF00, 0xFFFFFF00, 0xFFFFFF00, 0xFFFFFF00, 0xFFFFFF00], // 34 card_sheen_bottom
+        [0x111317FF, 0xF3F5F9FF, 0x131722FF, 0xE8EEF8FF, 0x101829FF, 0xDCE8FAFF], // 35 window_grad_from
+        [0x111317FF, 0xF3F5F9FF, 0x10131AFF, 0xEEF2F9FF, 0x0D121DFF, 0xEAF0FAFF], // 36 window_grad_via
+        [0x111317FF, 0xF3F5F9FF, 0x161C29FF, 0xE4ECF7FF, 0x142138FF, 0xDCE6F8FF], // 37 window_grad_to
+        [0xFA3D59FF, 0xFA3D59FF, 0xFA3D59FF, 0xFA3D59FF, 0xFA3D59FF, 0xFA3D59FF], // 38 window_dot
+        [0xE81123D8, 0xE81123D8, 0xE81123D8, 0xE81123D8, 0xE81123D8, 0xE81123D8], // 39 window_close_hover
+        [0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000], // 40 clear
+        [0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF], // 41 on_accent
+        [0x00000033, 0x00000033, 0x00000033, 0x00000033, 0x00000033, 0x00000033], // 42 swatch_border
+        [0x0A0F1A70, 0x0A0F1A70, 0x0A0F1A70, 0x0A0F1A70, 0x0A0F1A70, 0x0A0F1A70], // 43 overlay_dim
+        [0x4F90FFF5, 0x4F90FFF5, 0x4F90FFF5, 0x4F90FFF5, 0x4F90FFF5, 0x4F90FFF5], // 44 selection_border
+        [0x4F90FFF2, 0x4F90FFF2, 0x4F90FFF2, 0x4F90FFF2, 0x4F90FFF2, 0x4F90FFF2], // 45 selection_dash
+        [0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF], // 46 handle_fill
+        [0x141A24E0, 0x141A24E0, 0x141A24E0, 0x141A24E0, 0x141A24E0, 0x141A24E0], // 47 hud_bg
+        [0xF2F5FCFF, 0xF2F5FCFF, 0xF2F5FCFF, 0xF2F5FCFF, 0xF2F5FCFF, 0xF2F5FCFF], // 48 hud_fg
+        [0x0A0F1A40, 0x0A0F1A40, 0x0A0F1A40, 0x0A0F1A40, 0x0A0F1A40, 0x0A0F1A40], // 49 overlay_dim_strong
+        [0xF64160F2, 0xF64160F2, 0xF64160F2, 0xF64160F2, 0xF64160F2, 0xF64160F2], // 50 caliper
+        [0x141A24F0, 0x141A24F0, 0x141A24F0, 0x141A24F0, 0x141A24F0, 0x141A24F0], // 51 loupe_bg
+        [0xF2F5FCFF, 0xF2F5FCFF, 0xF2F5FCFF, 0xF2F5FCFF, 0xF2F5FCFF, 0xF2F5FCFF], // 52 loupe_fg
+        [0x4D9EFF85, 0x4D9EFF85, 0x4D9EFF85, 0x4D9EFF85, 0x4D9EFF85, 0x4D9EFF85], // 53 pin_glow_inner
+        [0x57ADFFE0, 0x57ADFFE0, 0x57ADFFE0, 0x57ADFFE0, 0x57ADFFE0, 0x57ADFFE0], // 54 pin_glow_outer
+        [0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF], // 55 pin_rim
     ];
 
     const fn pick(row: usize, dark: bool, style: SurfaceStyle) -> Rgba {
@@ -191,6 +256,37 @@ impl GeekPalette {
             emerald_soft: Self::pick(22, dark, style),
             amber: Self::pick(23, dark, style),
             danger: Self::pick(24, dark, style),
+            card_border: Self::pick(25, dark, style),
+            surface_fill: Self::pick(26, dark, style),
+            card_grad_from: Self::pick(27, dark, style),
+            card_grad_via: Self::pick(28, dark, style),
+            card_grad_to: Self::pick(29, dark, style),
+            card_shadow_rim: Self::pick(30, dark, style),
+            card_shadow_accent_rim: Self::pick(31, dark, style),
+            card_shadow_drop: Self::pick(32, dark, style),
+            card_sheen_top: Self::pick(33, dark, style),
+            card_sheen_bottom: Self::pick(34, dark, style),
+            window_grad_from: Self::pick(35, dark, style),
+            window_grad_via: Self::pick(36, dark, style),
+            window_grad_to: Self::pick(37, dark, style),
+            window_dot: Self::pick(38, dark, style),
+            window_close_hover: Self::pick(39, dark, style),
+            clear: Self::pick(40, dark, style),
+            on_accent: Self::pick(41, dark, style),
+            swatch_border: Self::pick(42, dark, style),
+            overlay_dim: Self::pick(43, dark, style),
+            selection_border: Self::pick(44, dark, style),
+            selection_dash: Self::pick(45, dark, style),
+            handle_fill: Self::pick(46, dark, style),
+            hud_bg: Self::pick(47, dark, style),
+            hud_fg: Self::pick(48, dark, style),
+            overlay_dim_strong: Self::pick(49, dark, style),
+            caliper: Self::pick(50, dark, style),
+            loupe_bg: Self::pick(51, dark, style),
+            loupe_fg: Self::pick(52, dark, style),
+            pin_glow_inner: Self::pick(53, dark, style),
+            pin_glow_outer: Self::pick(54, dark, style),
+            pin_rim: Self::pick(55, dark, style),
         }
     }
 }

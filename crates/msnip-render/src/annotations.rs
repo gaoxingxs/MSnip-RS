@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use msnip_core::{
-    Annotation, AnnotationPayload, AnnotationStyle, Geometry, PixelSampler, Point, Rect, Rgba, Size,
+    Annotation, AnnotationPayload, AnnotationStyle, Geometry, Point, Rect, RgbSampler, Rgba, Size,
 };
 use tiny_skia::{
     BlendMode, Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PixmapMut,
@@ -22,7 +22,7 @@ pub fn draw_annotations(
     annotations: &[Arc<Annotation>],
     draft: Option<&Annotation>,
     skip_index: Option<usize>,
-    sampler: Option<&PixelSampler>,
+    sampler: Option<&dyn RgbSampler>,
     viewport_origin: Point,
     scale: f64,
 ) {
@@ -73,7 +73,7 @@ pub fn draw_annotations(
 pub fn draw_single(
     pixmap: &mut PixmapMut<'_>,
     item: &Annotation,
-    sampler: Option<&PixelSampler>,
+    sampler: Option<&dyn RgbSampler>,
     origin: Point,
     scale: f64,
 ) {
@@ -153,16 +153,32 @@ pub fn draw_single(
             tail,
             number,
         } => {
-            draw_step_badge(pixmap, *center, *tail, *number, item.style, origin, s, xform);
+            draw_step_badge(
+                pixmap, *center, *tail, *number, item.style, origin, s, xform,
+            );
         }
         AnnotationPayload::Mosaic(rect) => {
             if let Some(sampler) = sampler {
-                draw_mosaic(pixmap, *rect, item.style.mosaic_block_size, sampler, origin, s);
+                draw_mosaic(
+                    pixmap,
+                    *rect,
+                    item.style.mosaic_block_size,
+                    sampler,
+                    origin,
+                    s,
+                );
             }
         }
         AnnotationPayload::GaussianBlur(rect) => {
             if let Some(sampler) = sampler {
-                draw_gaussian_blur(pixmap, *rect, item.style.mosaic_block_size, sampler, origin, s);
+                draw_gaussian_blur(
+                    pixmap,
+                    *rect,
+                    item.style.mosaic_block_size,
+                    sampler,
+                    origin,
+                    s,
+                );
             }
         }
         AnnotationPayload::Spotlight(rect) => {
@@ -184,7 +200,16 @@ pub fn draw_single(
             measured_size,
         } => {
             if item.style.text_capsule {
-                draw_capsule_text(pixmap, content, *text_origin, *measured_size, item.style, origin, s, xform);
+                draw_capsule_text(
+                    pixmap,
+                    content,
+                    *text_origin,
+                    *measured_size,
+                    item.style,
+                    origin,
+                    s,
+                    xform,
+                );
             } else {
                 draw_text_pixmap(
                     pixmap,
@@ -274,7 +299,7 @@ fn draw_highlighter(
     pixmap: &mut PixmapMut<'_>,
     points: &[Point],
     style: AnnotationStyle,
-    sampler: Option<&PixelSampler>,
+    sampler: Option<&dyn RgbSampler>,
     origin: Point,
     scale: f64,
 ) {
@@ -285,7 +310,10 @@ fn draw_highlighter(
     if let Some(sampler) = sampler
         && let Some(&mid) = points.get(points.len() / 2)
     {
-        let (r, g, b) = sampler.sample_rgb((mid.x * scale).round() as i32, (mid.y * scale).round() as i32);
+        let (r, g, b) = sampler.sample_rgb(
+            (mid.x * scale).round() as i32,
+            (mid.y * scale).round() as i32,
+        );
         let luma = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
         is_light_bg = luma > 135.0;
     }
@@ -302,8 +330,12 @@ fn draw_highlighter(
     }
     let layer_x = ((min_x - pad - origin.x) * scale).floor().max(0.0) as i32;
     let layer_y = ((min_y - pad - origin.y) * scale).floor().max(0.0) as i32;
-    let layer_r = ((max_x + pad - origin.x) * scale).ceil().min(pixmap.width() as f64) as i32;
-    let layer_b = ((max_y + pad - origin.y) * scale).ceil().min(pixmap.height() as f64) as i32;
+    let layer_r = ((max_x + pad - origin.x) * scale)
+        .ceil()
+        .min(pixmap.width() as f64) as i32;
+    let layer_b = ((max_y + pad - origin.y) * scale)
+        .ceil()
+        .min(pixmap.height() as f64) as i32;
     let lw = (layer_r - layer_x).max(0) as u32;
     let lh = (layer_b - layer_y).max(0) as u32;
     let Some(mut layer) = Pixmap::new(lw.max(1), lh.max(1)) else {
@@ -317,7 +349,12 @@ fn draw_highlighter(
     .post_scale(scale as f32, scale as f32);
 
     let mut paint = Paint::default();
-    paint.set_color(Color::from_rgba8(style.color.r(), style.color.g(), style.color.b(), 255));
+    paint.set_color(Color::from_rgba8(
+        style.color.r(),
+        style.color.g(),
+        style.color.b(),
+        255,
+    ));
     paint.anti_alias = true;
     let stroke = Stroke {
         width: style.highlighter_width() as f32,
@@ -521,7 +558,7 @@ pub fn draw_mosaic(
     pixmap: &mut PixmapMut<'_>,
     rect: Rect,
     block_size: f64,
-    sampler: &PixelSampler,
+    sampler: &dyn RgbSampler,
     origin: Point,
     scale: f64,
 ) {
@@ -563,7 +600,8 @@ pub fn draw_mosaic(
                 continue;
             }
             let (cr, cg, cb) = sampler.sample_rgb(sx, sy);
-            let Some(pm) = PremultipliedColorU8::from_rgba(cr as u8, cg as u8, cb as u8, 255) else {
+            let Some(pm) = PremultipliedColorU8::from_rgba(cr as u8, cg as u8, cb as u8, 255)
+            else {
                 continue;
             };
             for py in py0..py1 {
@@ -581,7 +619,7 @@ pub fn draw_gaussian_blur(
     pixmap: &mut PixmapMut<'_>,
     rect: Rect,
     block_size: f64,
-    sampler: &PixelSampler,
+    sampler: &dyn RgbSampler,
     origin: Point,
     scale: f64,
 ) {
@@ -599,7 +637,9 @@ pub fn draw_gaussian_blur(
     let full_h = sy1 - sy0;
     let blur_radius_px = (block_size * 1.45 * scale).max(6.0);
     let max_ds = (full_w / 4).min(full_h / 4).max(1);
-    let ds = ((blur_radius_px / 5.0).floor() as usize).clamp(1, 4).min(max_ds);
+    let ds = ((blur_radius_px / 5.0).floor() as usize)
+        .clamp(1, 4)
+        .min(max_ds);
     let sw = full_w.div_ceil(ds).max(2);
     let sh = full_h.div_ceil(ds).max(2);
 
@@ -619,7 +659,9 @@ pub fn draw_gaussian_blur(
         }
     }
 
-    let radius = ((blur_radius_px / ds as f64) * 0.6).round().clamp(1.0, 48.0) as usize;
+    let radius = ((blur_radius_px / ds as f64) * 0.6)
+        .round()
+        .clamp(1.0, 48.0) as usize;
     box_blur_rgba_3pass(&mut buf_a, sw, sh, radius);
 
     // Build small Pixmap and bilinearly draw clipped to destination rect
@@ -777,7 +819,12 @@ fn smooth_polyline_path(points: &[Point]) -> Option<Path> {
         for i in 1..(points.len() - 1) {
             let mid_x = (points[i].x + points[i + 1].x) * 0.5;
             let mid_y = (points[i].y + points[i + 1].y) * 0.5;
-            pb.quad_to(points[i].x as f32, points[i].y as f32, mid_x as f32, mid_y as f32);
+            pb.quad_to(
+                points[i].x as f32,
+                points[i].y as f32,
+                mid_x as f32,
+                mid_y as f32,
+            );
         }
         if let Some(&last) = points.last() {
             pb.line_to(last.x as f32, last.y as f32);

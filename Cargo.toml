@@ -15,11 +15,11 @@ edition = "2024"
 license = "PolyForm-Noncommercial-1.0.0"
 
 [workspace.dependencies]
-nsh-core = { version = "0.10.0", features = ["shader"] }
-nsh-base = "0.10.0"
-nsh-platform-linux = { version = "0.10.0", default-features = false, features = ["svg", "net", "shader"] }
-nsh-platform-macos = { version = "0.10.0", default-features = false, features = ["svg", "shader"] }
-nsh-platform-windows = { version = "0.10.0", default-features = false, features = ["svg", "net", "shader"] }
+nsh-core = { version = "0.11.0", features = ["shader"] }
+nsh-base = "0.11.0"
+nsh-platform-linux = { version = "0.11.0", default-features = false, features = ["svg", "net", "shader"] }
+nsh-platform-macos = { version = "0.11.0", default-features = false, features = ["svg", "shader"] }
+nsh-platform-windows = { version = "0.11.0", default-features = false, features = ["svg", "net", "shader"] }
 env_logger = "0.11"
 log = "0.4"
 
@@ -33,6 +33,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.msnip-platform]
+opt-level = 2
+
+[profile.dev.package.msnip-app]
 opt-level = 2
 
 [profile.release]

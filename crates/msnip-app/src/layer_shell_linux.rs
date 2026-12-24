@@ -6,7 +6,7 @@
 
 #![cfg(target_os = "linux")]
 
-use std::ffi::{CStr, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::OnceLock;
 
 type IsSupportedFn = unsafe extern "C" fn() -> c_int;
@@ -15,6 +15,9 @@ type SetLayerFn = unsafe extern "C" fn(*mut c_void, c_int);
 type SetAnchorFn = unsafe extern "C" fn(*mut c_void, c_int, c_int);
 type SetExclusiveZoneFn = unsafe extern "C" fn(*mut c_void, c_int);
 type SetKeyboardModeFn = unsafe extern "C" fn(*mut c_void, c_int);
+type SetMonitorFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+type SetMarginFn = unsafe extern "C" fn(*mut c_void, c_int, c_int);
+type SetNamespaceFn = unsafe extern "C" fn(*mut c_void, *const c_char);
 
 pub struct LayerShellApi {
     is_supported: IsSupportedFn,
@@ -23,6 +26,9 @@ pub struct LayerShellApi {
     set_anchor: SetAnchorFn,
     set_exclusive_zone: SetExclusiveZoneFn,
     set_keyboard_mode: SetKeyboardModeFn,
+    set_monitor: Option<SetMonitorFn>,
+    set_margin: SetMarginFn,
+    set_namespace: SetNamespaceFn,
 }
 
 unsafe impl Send for LayerShellApi {}
@@ -40,14 +46,12 @@ const EDGE_RIGHT: c_int = 1;
 const EDGE_TOP: c_int = 2;
 const EDGE_BOTTOM: c_int = 3;
 const KEYBOARD_MODE_EXCLUSIVE: c_int = 1;
+const KEYBOARD_MODE_ON_DEMAND: c_int = 2;
 
 fn load_api() -> Option<&'static LayerShellApi> {
     static API: OnceLock<Option<LayerShellApi>> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let names: &[&CStr] = &[
-            c"libgtk4-layer-shell.so.0",
-            c"libgtk4-layer-shell.so",
-        ];
+        let names: &[&CStr] = &[c"libgtk4-layer-shell.so.0", c"libgtk4-layer-shell.so"];
         let mut handle: *mut c_void = std::ptr::null_mut();
         for name in names {
             handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
@@ -67,6 +71,17 @@ fn load_api() -> Option<&'static LayerShellApi> {
                 std::mem::transmute::<*mut c_void, $ty>(ptr)
             }};
         }
+        let set_monitor_ptr = libc::dlsym(
+            handle,
+            c"gtk_layer_set_monitor".as_ptr() as *const libc::c_char,
+        );
+        let set_monitor = if set_monitor_ptr.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut c_void, SetMonitorFn>(
+                set_monitor_ptr,
+            ))
+        };
         Some(LayerShellApi {
             is_supported: sym!("gtk_layer_is_supported", IsSupportedFn),
             init_for_window: sym!("gtk_layer_init_for_window", InitForWindowFn),
@@ -74,6 +89,9 @@ fn load_api() -> Option<&'static LayerShellApi> {
             set_anchor: sym!("gtk_layer_set_anchor", SetAnchorFn),
             set_exclusive_zone: sym!("gtk_layer_set_exclusive_zone", SetExclusiveZoneFn),
             set_keyboard_mode: sym!("gtk_layer_set_keyboard_mode", SetKeyboardModeFn),
+            set_monitor,
+            set_margin: sym!("gtk_layer_set_margin", SetMarginFn),
+            set_namespace: sym!("gtk_layer_set_namespace", SetNamespaceFn),
         })
     })
     .as_ref()
@@ -118,8 +136,17 @@ pub fn is_runtime_supported() -> bool {
 
 /// Elevates an unrealized `gtk4::Window` into a fullscreen Wayland overlay
 /// surface (`ZWLR_LAYER_SHELL_LAYER_OVERLAY`) covering all 4 screen edges.
+/// When `monitor_ptr` is given (`GdkMonitor*`), the surface is bound to that
+/// display so one surface per monitor can coexist.
 #[allow(dead_code)]
 pub fn try_configure_overlay_window(gtk_window_ptr: *mut c_void) -> bool {
+    try_configure_overlay_window_with_monitor(gtk_window_ptr, None)
+}
+
+pub fn try_configure_overlay_window_with_monitor(
+    gtk_window_ptr: *mut c_void,
+    monitor_ptr: Option<*mut c_void>,
+) -> bool {
     let Some(api) = load_api() else {
         return false;
     };
@@ -128,6 +155,9 @@ pub fn try_configure_overlay_window(gtk_window_ptr: *mut c_void) -> bool {
             return false;
         }
         (api.init_for_window)(gtk_window_ptr);
+        if let (Some(m), Some(monitor)) = (api.set_monitor, monitor_ptr) {
+            m(gtk_window_ptr, monitor);
+        }
         (api.set_layer)(gtk_window_ptr, LAYER_OVERLAY);
         (api.set_exclusive_zone)(gtk_window_ptr, -1);
         (api.set_anchor)(gtk_window_ptr, EDGE_LEFT, 1);
@@ -135,6 +165,55 @@ pub fn try_configure_overlay_window(gtk_window_ptr: *mut c_void) -> bool {
         (api.set_anchor)(gtk_window_ptr, EDGE_TOP, 1);
         (api.set_anchor)(gtk_window_ptr, EDGE_BOTTOM, 1);
         (api.set_keyboard_mode)(gtk_window_ptr, KEYBOARD_MODE_EXCLUSIVE);
+    }
+    true
+}
+
+/// Configures an unrealized pin `gtk4::Window` as a movable layer-shell Wayland
+/// surface (`ZWLR_LAYER_SHELL_LAYER_OVERLAY`) anchored at the monitor's top-left
+/// with explicit margins. This is what keeps desktop pins above normal windows
+/// on KDE Wayland, where NSH's `WindowLevel::Floating` is not implemented.
+pub fn try_configure_pin_window(
+    gtk_window_ptr: *mut c_void,
+    monitor_ptr: Option<*mut c_void>,
+    margin_left: c_int,
+    margin_top: c_int,
+) -> bool {
+    let Some(api) = load_api() else {
+        return false;
+    };
+    unsafe {
+        if (api.is_supported)() == 0 {
+            return false;
+        }
+        (api.init_for_window)(gtk_window_ptr);
+        if let (Some(m), Some(monitor)) = (api.set_monitor, monitor_ptr) {
+            m(gtk_window_ptr, monitor);
+        }
+        (api.set_namespace)(gtk_window_ptr, c"msnip-pin".as_ptr());
+        // OVERLAY matches the original floating panel behavior: pins stay
+        // above every normal application window even when unfocused.
+        (api.set_layer)(gtk_window_ptr, LAYER_OVERLAY);
+        (api.set_exclusive_zone)(gtk_window_ptr, 0);
+        (api.set_anchor)(gtk_window_ptr, EDGE_LEFT, 1);
+        (api.set_anchor)(gtk_window_ptr, EDGE_TOP, 1);
+        (api.set_margin)(gtk_window_ptr, EDGE_LEFT, margin_left.max(0));
+        (api.set_margin)(gtk_window_ptr, EDGE_TOP, margin_top.max(0));
+        // On-demand keyboard focus: clicking the pin lets R/H/Esc/scroll work,
+        // while moving the pointer away never steals keys from the active app.
+        (api.set_keyboard_mode)(gtk_window_ptr, KEYBOARD_MODE_ON_DEMAND);
+    }
+    true
+}
+
+/// Moves a layer-shell pin surface to a new margin position on its output.
+pub fn pin_set_margin(gtk_window_ptr: *mut c_void, margin_left: c_int, margin_top: c_int) -> bool {
+    let Some(api) = load_api() else {
+        return false;
+    };
+    unsafe {
+        (api.set_margin)(gtk_window_ptr, EDGE_LEFT, margin_left.max(0));
+        (api.set_margin)(gtk_window_ptr, EDGE_TOP, margin_top.max(0));
     }
     true
 }

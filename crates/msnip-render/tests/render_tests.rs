@@ -185,7 +185,7 @@ fn color_and_text_pin_cards_and_thumbnail_roundtrip() {
 }
 
 #[test]
-fn hidpi_selection_and_annotations_use_pixel_coordinates() {
+fn hidpi_logical_selection_and_annotations_scale_to_pixels() {
     // Build a sampler whose RGB encodes its own pixel coordinates.
     let (sw, sh) = (240usize, 160usize);
     let mut px = vec![0u8; sw * sh * 4];
@@ -200,8 +200,8 @@ fn hidpi_selection_and_annotations_use_pixel_coordinates() {
     }
     let sampler = PixelSampler::from_rgba(sw, sh, sw * 4, Arc::from(px));
 
-    // On a 2x display the UI selection is already in physical pixels.
-    let req = ExportRequest::simple(&sampler, Rect::new(20.0, 10.0, 100.0, 60.0), 2.0, &[]);
+    // Selection is in logical points; image_scale 2 turns 50x30 pt into 100x60 px.
+    let req = ExportRequest::simple(&sampler, Rect::new(10.0, 5.0, 50.0, 30.0), 2.0, &[]);
     let baked = bake_export_image(&req).expect("bake on 2x display");
     assert_eq!((baked.width, baked.height), (100, 60));
     assert_eq!(baked.scale_factor, 2.0);
@@ -212,7 +212,7 @@ fn hidpi_selection_and_annotations_use_pixel_coordinates() {
     // Annotations use the same pixel coordinate space as the selection.
     let mut doc = AnnotationDocument::new();
     doc.append(Annotation::new(
-        AnnotationPayload::Rect(Rect::new(20.0, 10.0, 100.0, 60.0)),
+        AnnotationPayload::Rect(Rect::new(10.0, 5.0, 50.0, 30.0)),
         AnnotationStyle {
             color: Rgba::new(255, 0, 0, 255),
             line_width: 6.0,
@@ -221,7 +221,7 @@ fn hidpi_selection_and_annotations_use_pixel_coordinates() {
     ));
     let req = ExportRequest::simple(
         &sampler,
-        Rect::new(20.0, 10.0, 100.0, 60.0),
+        Rect::new(10.0, 5.0, 50.0, 30.0),
         2.0,
         doc.objects(),
     );

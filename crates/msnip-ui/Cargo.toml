@@ -10,5 +10,10 @@ msnip-core = { path = "../msnip-core" }
 msnip-render = { path = "../msnip-render" }
 msnip-platform = { path = "../msnip-platform" }
 nsh-core.workspace = true
+nsh-base.workspace = true
 log.workspace = true
 serde_json = "1"
+
+[dev-dependencies]
+nsh-engine = { version = "0.11.0", default-features = false }
+nsh-testing = { version = "0.11.0", default-features = false }

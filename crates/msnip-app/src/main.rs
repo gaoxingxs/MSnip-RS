@@ -45,6 +45,72 @@ fn register_linux_components(components: &platform::Components) {
     );
 }
 
+#[cfg(target_os = "linux")]
+fn ensure_layer_shell_preloaded() {
+    // gtk4-layer-shell must be loaded before libwayland-client (it shadows
+    // wayland-client symbols). Because GTK loads libwayland-client at startup
+    // and we load gtk4-layer-shell dynamically via dlopen, gtk_layer_is_supported()
+    // otherwise reports false ("linked after libwayland"). Re-exec ourselves once
+    // with LD_PRELOAD so the dynamic loader puts it first, without making it a
+    // hard link-time dependency (systems without the library keep working).
+    if std::env::var_os("MSNIP_LAYER_SHELL_PRELOADED").is_some() {
+        // The preload has already taken effect for this process; strip it from
+        // the environment so child processes (vision worker, external tools)
+        // don't inherit it.
+        if let Ok(cur) = std::env::var("LD_PRELOAD") {
+            let rest: Vec<&str> = cur
+                .split(':')
+                .filter(|p| !p.contains("gtk4-layer-shell"))
+                .filter(|p| !p.is_empty())
+                .collect();
+            unsafe {
+                if rest.is_empty() {
+                    std::env::remove_var("LD_PRELOAD");
+                } else {
+                    std::env::set_var("LD_PRELOAD", rest.join(":"));
+                }
+            }
+        }
+        unsafe {
+            std::env::remove_var("MSNIP_LAYER_SHELL_PRELOADED");
+        }
+        return;
+    }
+    if std::env::var("WAYLAND_DISPLAY").is_err() || std::env::var("WAYLAND_DISPLAY").map(|v| v.is_empty()).unwrap_or(true) {
+        return;
+    }
+    if std::env::var("GDK_BACKEND").is_ok_and(|v| !v.contains("wayland")) {
+        return;
+    }
+    let lib = [
+        "/usr/lib/x86_64-linux-gnu/libgtk4-layer-shell.so.0",
+        "/usr/lib/aarch64-linux-gnu/libgtk4-layer-shell.so.0",
+        "/usr/lib64/libgtk4-layer-shell.so.0",
+        "/usr/lib/libgtk4-layer-shell.so.0",
+        "/usr/local/lib/libgtk4-layer-shell.so.0",
+        "/lib/x86_64-linux-gnu/libgtk4-layer-shell.so.0",
+    ]
+    .into_iter()
+    .find(|p| std::path::Path::new(p).exists());
+    let Some(lib) = lib else {
+        return;
+    };
+    let preload = match std::env::var("LD_PRELOAD") {
+        Ok(existing) if existing.contains("gtk4-layer-shell") => existing,
+        Ok(existing) if !existing.is_empty() => format!("{lib}:{existing}"),
+        _ => lib.to_owned(),
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .env("LD_PRELOAD", preload)
+            .env("MSNIP_LAYER_SHELL_PRELOADED", "1")
+            .exec();
+        eprintln!("msnip: could not re-exec with gtk4-layer-shell preloaded: {err}");
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> impl std::process::Termination {
     // Isolated offline Vision subprocess (`--vision-worker`):
@@ -53,6 +119,9 @@ fn main() -> impl std::process::Termination {
     if std::env::args().any(|a| a == "--vision-worker") {
         msnip_platform::vision_worker::run_vision_worker_stdio_and_exit();
     }
+
+    #[cfg(target_os = "linux")]
+    ensure_layer_shell_preloaded();
 
     env_logger::init();
     vision_hooks::register_vision_hooks();
