@@ -10,6 +10,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::OnceLock;
 
 type IsSupportedFn = unsafe extern "C" fn() -> c_int;
+type IsLayerWindowFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type InitForWindowFn = unsafe extern "C" fn(*mut c_void);
 type SetLayerFn = unsafe extern "C" fn(*mut c_void, c_int);
 type SetAnchorFn = unsafe extern "C" fn(*mut c_void, c_int, c_int);
@@ -21,6 +22,7 @@ type SetNamespaceFn = unsafe extern "C" fn(*mut c_void, *const c_char);
 
 pub struct LayerShellApi {
     is_supported: IsSupportedFn,
+    is_layer_window: IsLayerWindowFn,
     init_for_window: InitForWindowFn,
     set_layer: SetLayerFn,
     set_anchor: SetAnchorFn,
@@ -84,6 +86,7 @@ fn load_api() -> Option<&'static LayerShellApi> {
         };
         Some(LayerShellApi {
             is_supported: sym!("gtk_layer_is_supported", IsSupportedFn),
+            is_layer_window: sym!("gtk_layer_is_layer_window", IsLayerWindowFn),
             init_for_window: sym!("gtk_layer_init_for_window", InitForWindowFn),
             set_layer: sym!("gtk_layer_set_layer", SetLayerFn),
             set_anchor: sym!("gtk_layer_set_anchor", SetAnchorFn),
@@ -154,7 +157,12 @@ pub fn try_configure_overlay_window_with_monitor(
         if (api.is_supported)() == 0 {
             return false;
         }
-        (api.init_for_window)(gtk_window_ptr);
+        // Idempotent: a second init on the same GtkWindow frees the old
+        // GtkLayerSurface via g_object_set_data_full without disconnecting its
+        // notify::default-width/height handlers, leaving dangling user_data.
+        if (api.is_layer_window)(gtk_window_ptr) == 0 {
+            (api.init_for_window)(gtk_window_ptr);
+        }
         if let (Some(m), Some(monitor)) = (api.set_monitor, monitor_ptr) {
             m(gtk_window_ptr, monitor);
         }
@@ -186,7 +194,9 @@ pub fn try_configure_pin_window(
         if (api.is_supported)() == 0 {
             return false;
         }
-        (api.init_for_window)(gtk_window_ptr);
+        if (api.is_layer_window)(gtk_window_ptr) == 0 {
+            (api.init_for_window)(gtk_window_ptr);
+        }
         if let (Some(m), Some(monitor)) = (api.set_monitor, monitor_ptr) {
             m(gtk_window_ptr, monitor);
         }

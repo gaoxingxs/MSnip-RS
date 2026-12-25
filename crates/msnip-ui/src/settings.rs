@@ -11,17 +11,21 @@ use msnip_core::{
 use msnip_platform::{CaptureHistoryRing, ConfigStore, DesktopEnvironmentInfo};
 use nsh_core::desktop::{WindowControl, WindowMode};
 use nsh_core::element::desktop::current_window;
-use nsh_core::element::{input, scroll};
+use nsh_core::element::{ImageSrc, input, scroll};
 use nsh_core::prelude::*;
 
 use crate::pin_pool::PinPoolStore;
 use crate::settings_tabs::{
-    about_tab, ai_tab, fmt_btn, lang_btn, row_label, section_title, segmented_row,
-    shelf_mode_btn, shortcuts_tab, tab_pill,
+    about_tab, ai_tab, fmt_btn, lang_btn, row_label, section_title, shelf_mode_btn,
+    shortcuts_tab, tab_pill,
 };
-use crate::theme_bridge::{RuntimeCapabilities, ThemeSignals, geek_card, to_hsla};
+use crate::theme_bridge::{
+    RuntimeCapabilities, ThemeSignals, blurred_desktop_src, geek_card,
+    has_blurred_desktop, refresh_blurred_desktop, to_hsla,
+};
 use crate::ui::{
     ButtonSize, ButtonVariant, Icon, icon_button, pill_button, primary_button, segmented,
+    segmented_track,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,18 +58,16 @@ pub fn settings_center_view(
     };
 
     view()
+        .relative()
         .flex_1()
         .flex_col()
         .bg(move || to_hsla(theme.geek().window_bg))
-        .style_when(
+        // Non-Classic modes put a blurred live desktop picture behind the glass
+        // cards and translucent titlebar (compositor blur is unavailable here).
+        .child(when(
             move || theme.surface() != SurfaceStyle::Classic,
-            |s| {
-                s.bg_linear_to_br()
-                    .gradient_from(move || to_hsla(theme.geek().window_grad_from))
-                    .gradient_via(move || to_hsla(theme.geek().window_grad_via))
-                    .gradient_to(move || to_hsla(theme.geek().window_grad_to))
-            },
-        )
+            move || blurred_desktop_layer(theme),
+        ))
         // Custom 46pt draggable titlebar with 4 Geek tabs + sleek custom window controls
         .child(
             view()
@@ -98,12 +100,7 @@ pub fn settings_center_view(
                         ),
                 )
                 .child(
-                    view()
-                        .flex_row()
-                        .p_1()
-                        .gap_1()
-                        .rounded(px(8.0))
-                        .bg(move || to_hsla(theme.geek().seg_track_bg))
+                    segmented_track(theme)
                         .window_drag(false)
                         .child(tab_pill(theme, lang, "常规", SettingsTab::General, tab))
                         .child(tab_pill(theme, lang, "快捷键", SettingsTab::Shortcuts, tab))
@@ -279,14 +276,10 @@ fn general_tab(
                 .flex_col()
                 .child(section_title(theme, move || MSnipL10n::tr(lang(), "外观与质感")))
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
+                    settings_row()
                         .child(row_label(theme, move || MSnipL10n::tr(lang(), "界面外观")))
-                        .child(segmented_row(
-                            theme,
-                            view()
+                        .child(
+                            segmented_track(theme)
                                 .child(segmented(
                                     theme,
                                     move || MSnipL10n::tr(lang(), "暗黑"),
@@ -318,51 +311,49 @@ fn general_tab(
                                     },
                                 )),
                         ),
-                ))
-                .child(segmented_row(
-                    theme,
-                    view()
-                        .child(segmented(
-                            theme,
-                            move || MSnipL10n::tr(lang(), "经典"),
-                            move || cfg.get().surface_style == SurfaceStyle::Classic,
-                            move || {
-                                cfg.set(ConfigStore::global().update(|c| {
-                                    c.surface_style = SurfaceStyle::Classic;
-                                }));
-                            },
-                        ))
-                        .child(segmented(
-                            theme,
-                            move || MSnipL10n::tr(lang(), "磨砂"),
-                            move || cfg.get().surface_style == SurfaceStyle::Frosted,
-                            move || {
-                                cfg.set(ConfigStore::global().update(|c| {
-                                    c.surface_style = SurfaceStyle::Frosted;
-                                }));
-                            },
-                        ))
-                        .child(segmented(
-                            theme,
-                            move || MSnipL10n::tr(lang(), "液态玻璃"),
-                            move || cfg.get().surface_style == SurfaceStyle::LiquidGlass,
-                            move || {
-                                cfg.set(ConfigStore::global().update(|c| {
-                                    c.surface_style = SurfaceStyle::LiquidGlass;
-                                }));
-                            },
-                        )),
-                ))
+                )
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
+                    settings_row()
+                        .child(row_label(theme, move || MSnipL10n::tr(lang(), "表面材质")))
+                        .child(
+                            segmented_track(theme)
+                                .child(segmented(
+                                    theme,
+                                    move || MSnipL10n::tr(lang(), "经典"),
+                                    move || cfg.get().surface_style == SurfaceStyle::Classic,
+                                    move || {
+                                        cfg.set(ConfigStore::global().update(|c| {
+                                            c.surface_style = SurfaceStyle::Classic;
+                                        }));
+                                    },
+                                ))
+                                .child(segmented(
+                                    theme,
+                                    move || MSnipL10n::tr(lang(), "磨砂"),
+                                    move || cfg.get().surface_style == SurfaceStyle::Frosted,
+                                    move || {
+                                        cfg.set(ConfigStore::global().update(|c| {
+                                            c.surface_style = SurfaceStyle::Frosted;
+                                        }));
+                                    },
+                                ))
+                                .child(segmented(
+                                    theme,
+                                    move || MSnipL10n::tr(lang(), "液态玻璃"),
+                                    move || cfg.get().surface_style == SurfaceStyle::LiquidGlass,
+                                    move || {
+                                        cfg.set(ConfigStore::global().update(|c| {
+                                            c.surface_style = SurfaceStyle::LiquidGlass;
+                                        }));
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    settings_row()
                         .child(row_label(theme, move || MSnipL10n::tr(lang(), "界面语言")))
                         .child(
-                            view()
-                                .flex_row()
-                                .gap_1()
+                            segmented_track(theme)
                                 .child(lang_btn(theme, cfg, "简体", InterfaceLanguage::ZhHans))
                                 .child(lang_btn(theme, cfg, "繁體", InterfaceLanguage::ZhHant))
                                 .child(lang_btn(theme, cfg, "EN", InterfaceLanguage::En)),
@@ -373,79 +364,81 @@ fn general_tab(
         .child(
             geek_card(theme, 11.5)
                 .p_4()
-                .gap_2()
+                .gap_3()
                 .flex_col()
                 .child(section_title(theme, move || MSnipL10n::tr(lang(), "截屏与导出")))
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
+                    settings_row()
                         .child(row_label(theme, move || MSnipL10n::tr(lang(), "导出图片格式")))
                         .child(
-                            view()
-                                .flex_row()
-                                .gap_1()
+                            segmented_track(theme)
                                 .child(fmt_btn(theme, cfg, "PNG", CaptureExportFormat::Png))
                                 .child(fmt_btn(theme, cfg, "JPG", CaptureExportFormat::Jpeg))
                                 .child(fmt_btn(theme, cfg, "WebP", CaptureExportFormat::Webp)),
                         ),
                 )
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
+                    settings_row()
                         .child(row_label(theme, move || {
                             MSnipL10n::tr(lang(), "历史截图保留数")
                         }))
                         .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
-                                .child(pill_button(theme, || "−5".into(), false, move || {
-                                    let next = CaptureHistoryLimitPolicy::stepped(
-                                        cfg.get().capture_history_limit,
-                                        -1,
-                                    );
-                                    cfg.set(ConfigStore::global().update(|c| {
-                                        c.capture_history_limit = next;
-                                    }));
-                                    CaptureHistoryRing::global().update_max_count(next);
-                                    history_rev.update(|v| *v = v.wrapping_add(1));
-                                }))
+                            segmented_track(theme)
+                                .child(icon_button(
+                                    theme,
+                                    ButtonVariant::Ghost,
+                                    ButtonSize::IconToolbar,
+                                    Icon::Minus,
+                                    || "减少历史保留数（步长 5）".into(),
+                                    move || {
+                                        let next = CaptureHistoryLimitPolicy::stepped(
+                                            cfg.get().capture_history_limit,
+                                            -1,
+                                        );
+                                        cfg.set(ConfigStore::global().update(|c| {
+                                            c.capture_history_limit = next;
+                                        }));
+                                        CaptureHistoryRing::global().update_max_count(next);
+                                        history_rev.update(|v| *v = v.wrapping_add(1));
+                                    },
+                                ))
                                 .child(
-                                    text(move || format!("{}", cfg.get().capture_history_limit))
+                                    view().w(px(42.0)).flex_none().flex_row().justify_center().child(
+                                        text(move || {
+                                            format!("{}", cfg.get().capture_history_limit)
+                                        })
                                         .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(move || to_hsla(theme.geek().ink_primary)),
+                                    ),
                                 )
-                                .child(pill_button(theme, || "+5".into(), false, move || {
-                                    let next = CaptureHistoryLimitPolicy::stepped(
-                                        cfg.get().capture_history_limit,
-                                        1,
-                                    );
-                                    cfg.set(ConfigStore::global().update(|c| {
-                                        c.capture_history_limit = next;
-                                    }));
-                                    CaptureHistoryRing::global().update_max_count(next);
-                                })),
+                                .child(icon_button(
+                                    theme,
+                                    ButtonVariant::Ghost,
+                                    ButtonSize::IconToolbar,
+                                    Icon::Plus,
+                                    || "增加历史保留数（步长 5）".into(),
+                                    move || {
+                                        let next = CaptureHistoryLimitPolicy::stepped(
+                                            cfg.get().capture_history_limit,
+                                            1,
+                                        );
+                                        cfg.set(ConfigStore::global().update(|c| {
+                                            c.capture_history_limit = next;
+                                        }));
+                                        CaptureHistoryRing::global().update_max_count(next);
+                                    },
+                                )),
                         ),
                 )
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
+                    settings_row()
                         .child(row_label(theme, move || MSnipL10n::tr(lang(), "提示停留秒数")))
                         .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_2()
+                            segmented_track(theme)
                                 .child(icon_button(
                                     theme,
-                                    ButtonVariant::Secondary,
+                                    ButtonVariant::Ghost,
                                     ButtonSize::IconToolbar,
                                     Icon::Minus,
                                     || "减少提示停留时间".into(),
@@ -460,13 +453,18 @@ fn general_tab(
                                     },
                                 ))
                                 .child(
-                                    text(move || format!("{:.1}s", cfg.get().toast_duration_seconds))
+                                    view().w(px(42.0)).flex_none().flex_row().justify_center().child(
+                                        text(move || {
+                                            format!("{:.1}s", cfg.get().toast_duration_seconds)
+                                        })
                                         .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(move || to_hsla(theme.geek().ink_primary)),
+                                    ),
                                 )
                                 .child(icon_button(
                                     theme,
-                                    ButtonVariant::Secondary,
+                                    ButtonVariant::Ghost,
                                     ButtonSize::IconToolbar,
                                     Icon::Plus,
                                     || "增加提示停留时间".into(),
@@ -483,15 +481,10 @@ fn general_tab(
                         ),
                 )
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
+                    settings_row()
                         .child(row_label(theme, move || MSnipL10n::tr(lang(), "顶部暂存架")))
                         .child(
-                            view()
-                                .flex_row()
-                                .gap_1()
+                            segmented_track(theme)
                                 .child(shelf_mode_btn(
                                     theme,
                                     cfg,
@@ -596,5 +589,89 @@ fn general_tab(
                             },
                         )),
                 ),
+        )
+}
+
+fn settings_row() -> View {
+    view()
+        .h(px(40.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_3()
+}
+
+fn blurred_desktop_layer(theme: ThemeSignals) -> impl IntoElement {
+    let rev = signal(0u64);
+    let started = signal(false);
+    if !started.get() {
+        started.set(true);
+        spawn(async move {
+            let _ = blocking(|| {
+                if !has_blurred_desktop() {
+                    refresh_blurred_desktop();
+                }
+            })
+            .await;
+            rev.update(|v| *v += 1);
+        });
+    }
+    view()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .bottom(px(0.0))
+        .overflow_hidden()
+        .child(when(
+            move || {
+                rev.get();
+                has_blurred_desktop()
+            },
+            move || {
+                image(move || {
+                    rev.get();
+                    blurred_desktop_src()
+                        .unwrap_or_else(|| ImageSrc::rgba(1, 1, [240, 244, 250, 255]))
+                })
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .object_fit(ResizeMode::Cover)
+            },
+        ))
+        // Ambient optical color wash over the blurred desktop so glass cards have
+        // smooth colored light gradients to refract (rather than flat white).
+        .child(
+            view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .bg_linear_to_br()
+                .gradient_from(move || {
+                    to_hsla(if theme.dark() {
+                        msnip_core::Rgba::new(44, 92, 190, 120)
+                    } else {
+                        msnip_core::Rgba::new(175, 214, 255, 110)
+                    })
+                })
+                .gradient_via(move || {
+                    to_hsla(if theme.dark() {
+                        msnip_core::Rgba::new(26, 32, 54, 90)
+                    } else {
+                        msnip_core::Rgba::new(255, 255, 255, 50)
+                    })
+                })
+                .gradient_to(move || {
+                    to_hsla(if theme.dark() {
+                        msnip_core::Rgba::new(112, 68, 175, 115)
+                    } else {
+                        msnip_core::Rgba::new(218, 205, 255, 110)
+                    })
+                }),
         )
 }

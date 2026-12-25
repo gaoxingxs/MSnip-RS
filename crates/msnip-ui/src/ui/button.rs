@@ -44,7 +44,8 @@ impl ButtonSize {
 
     pub const fn padding_x(self) -> f32 {
         match self {
-            Self::Toolbar | Self::Small => 8.0,
+            Self::Toolbar => 5.0,
+            Self::Small => 8.0,
             Self::Medium | Self::Large => 12.0,
             Self::IconToolbar | Self::IconSmall | Self::IconMicro | Self::Fill => 0.0,
         }
@@ -72,10 +73,10 @@ impl ButtonSize {
 
     pub const fn icon_size(self) -> f32 {
         match self {
-            Self::Toolbar | Self::IconToolbar => 14.0,
+            Self::Toolbar | Self::IconToolbar => 15.0,
             Self::Small | Self::IconSmall | Self::Medium | Self::Large => 15.0,
             Self::IconMicro => 11.0,
-            Self::Fill => 14.0,
+            Self::Fill => 15.0,
         }
     }
 
@@ -201,11 +202,9 @@ pub fn icon_button(
     };
     b.accessibility_label(move || Some(name().into()))
         .on_press(on_press)
-        .child(icon(
-            glyph,
-            size.icon_size(),
-            move || icon_color(theme, variant),
-        ))
+        .child(icon(glyph, size.icon_size(), move || {
+            icon_color(theme, variant)
+        }))
 }
 
 /// A toggle button (tool selection, etc.) with selected styling owned by ui.
@@ -228,8 +227,18 @@ pub fn icon_toggle_button(
         })
         .accessibility_label(move || Some(name().into()))
         .on_press(on_press);
+    let grouped = extra_glyph.is_some();
     let b = if size.is_icon() {
-        b.w(px(size.height()))
+        if grouped {
+            // Grouped tool button: keep the leading icon on the same optical
+            // spine as plain icon buttons while reserving room for the chevron.
+            b.w(px(size.height() + 8.0))
+                .pl(px(3.0))
+                .pr(px(2.0))
+                .justify_start()
+        } else {
+            b.w(px(size.height()))
+        }
     } else {
         b
     };
@@ -240,13 +249,14 @@ pub fn icon_toggle_button(
             icon_color(theme, variant)
         }
     };
-    let mut content = view().flex_row().items_center().gap(px(2.0)).child(icon(
-        glyph,
-        size.icon_size(),
-        fg,
-    ));
+    let mut content =
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .child(icon(glyph, size.icon_size(), fg));
     if let Some(extra) = extra_glyph {
-        content = content.child(icon(extra, 10.0, fg));
+        content = content.child(icon(extra, 9.0, fg));
     }
     b.child(content)
 }
@@ -260,6 +270,11 @@ pub fn segmented(
 ) -> ButtonElement {
     let name = label.clone();
     button(theme, ButtonVariant::Ghost, ButtonSize::Toolbar)
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .flex_none()
+        .whitespace_nowrap()
         .selected(selected)
         .selected_style(move |s| s.bg(move || to_hsla(theme.geek().seg_active_bg)))
         .accessibility_label(move || Some(name().into()))
@@ -276,6 +291,21 @@ pub fn segmented(
                     }
                 }),
         )
+}
+
+/// The shared segmented-control track container. Pair with `segmented` options
+/// (or compact Ghost stepper controls) so every button group shares one track,
+/// 26pt option height, 2pt inner gap and 6pt option radius.
+pub fn segmented_track(theme: ThemeSignals) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .p(px(2.0))
+        .gap(px(2.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(move || to_hsla(theme.geek().border))
+        .bg(move || to_hsla(theme.geek().seg_track_bg))
 }
 
 /// A custom-content choice (colour dot, stroke swatch, pill) with selected
@@ -418,5 +448,11 @@ pub fn primary_button(
     label: impl Fn() -> String + Clone + 'static,
     on_press: impl Fn() + 'static,
 ) -> ButtonElement {
-    text_button(theme, ButtonVariant::Primary, ButtonSize::Medium, label, on_press)
+    text_button(
+        theme,
+        ButtonVariant::Primary,
+        ButtonSize::Medium,
+        label,
+        on_press,
+    )
 }

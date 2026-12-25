@@ -1,17 +1,15 @@
-//! WGSL GPU shaders for MSnip's 3-tier visual surfaces:
-//! - Frosted Acrylic: 1px physical Retina monochrome noise + velvet matte wash + inner highlight rim
-//! - Liquid Glass: optical top specular gradient + curved specular rim + interactive pointer sheen
+//! WGSL GPU shaders for MSnip's Frosted Acrylic and Liquid Glass surfaces.
+//!
+//! Both families sample the live picture behind the view (`sample_backdrop`) so
+//! they blur/refract real background pixels rather than painting a flat gradient.
+//!
+//! Deliberately no `struct Uniforms` block: parameters are baked per variant
+//! (light/dark x frosted/liquid) so `@binding(1)` is never emitted. That avoids
+//! wgpu's GLES 3.30 multi-UBO `SHADER_BINDING_LAYOUT` driver bug on NVIDIA Linux.
 
-/// 1px physical Retina monochrome sandblasted acrylic noise + subtle inner rim.
-/// Matches `MSnipGlassBackdropView.acrylicNoiseImage` (`alpha = 14/255`, xorshift-like hash).
-pub const FROSTED_ACRYLIC_WGSL: &str = r#"
-struct Uniforms {
-    tint: vec4f,
-    rim_color: vec4f,
-    noise_opacity: f32,
-    corner_radius: f32,
-}
+use msnip_core::SurfaceStyle;
 
+const FROSTED_BODY: &str = r#"
 fn hash_u32(x_in: u32) -> u32 {
     var x = x_in;
     x = x ^ (x >> 16u);
@@ -22,80 +20,145 @@ fn hash_u32(x_in: u32) -> u32 {
     return x;
 }
 
-fn sd_rounded_box(p: vec2f, b: vec2f, r: f32) -> f32 {
-    let q = abs(p) - b + vec2f(r);
-    return min(max(q.x, q.y), 0.0) + length(max(q, vec2f(0.0))) - r;
+fn sample_pt(pt: vec2f) -> vec4f {
+    return sample_backdrop(pt / max(nsh.size, vec2f(1.0)));
 }
 
 fn shade(uv: vec2f) -> vec4f {
-    let px_coord = vec2u(floor(uv * nsh.size * nsh.scale));
-    let h = hash_u32(px_coord.x * 374761393u + px_coord.y * 668265263u + 0x9E3779B9u);
-    let grain = f32(h & 0xFFu) / 255.0;
+    let size = max(nsh.size, vec2f(1.0));
+    let center = uv * size;
+    // Creamy Vogel golden-angle disk blur (~20pt radius) over live backdrop pixels.
+    let radius = 20.0;
+    let n = 32u;
+    var premul = vec3f(0.0);
+    var alpha_sum = 0.0;
+    for (var i = 0u; i < n; i = i + 1u) {
+        let fi = f32(i) + 0.5;
+        let r = radius * sqrt(fi / f32(n));
+        let theta = fi * 2.39996323;
+        let offset = vec2f(cos(theta), sin(theta)) * r;
+        let c = sample_pt(center + offset);
+        premul = premul + c.rgb * c.a;
+        alpha_sum = alpha_sum + c.a;
+    }
+    var col = select(vec3f(0.93, 0.95, 0.99), vec3f(0.13, 0.15, 0.20), IS_DARK > 0.5);
+    if (alpha_sum > 0.001) {
+        col = premul / alpha_sum;
+    }
 
-    let half_sz = nsh.size * 0.5;
-    let p = uv * nsh.size - half_sz;
-    let r = min(uniforms.corner_radius, min(half_sz.x, half_sz.y));
-    let d = sd_rounded_box(p, half_sz - vec2f(0.9), max(1.0, r - 0.9));
-    let rim = smoothstep(1.3, 0.25, abs(d)) * (1.0 - smoothstep(0.0, 0.85, uv.y) * 0.55);
+    // Velvet matte wash: milky veil + gentle desaturation (acrylic, not clear glass).
+    let wash = select(vec4f(0.965, 0.975, 1.0, 0.38), vec4f(0.13, 0.155, 0.20, 0.48), IS_DARK > 0.5);
+    col = mix(col, wash.rgb, wash.a);
+    let lum = dot(col, vec3f(0.2126, 0.7152, 0.0722));
+    col = mix(vec3f(lum), col, 0.85);
 
-    let noise_alpha = (14.0 / 255.0) * uniforms.noise_opacity;
-    let base_rgb = uniforms.tint.rgb + vec3f(grain * noise_alpha * 1.4);
-    let out_rgb = mix(base_rgb, uniforms.rim_color.rgb, rim * uniforms.rim_color.a);
-    let out_a = clamp(uniforms.tint.a + noise_alpha + rim * uniforms.rim_color.a * 0.5, 0.0, 1.0);
-    return vec4f(out_rgb, out_a);
+    // Fine sandblasted micro-grain (subtle ~1.8% contrast, not harsh static).
+    let ip = vec2u(max(floor(center), vec2f(0.0)));
+    let h = hash_u32(ip.x * 374761393u + ip.y * 668265263u + 0x9E3779B9u);
+    let grain = (f32(h & 0xFFu) / 255.0 - 0.5) * 0.036;
+    col = col + vec3f(grain);
+
+    // Satin inner bevel highlight (matte, zero lens refraction).
+    let edge_d = min(min(uv.x, 1.0 - uv.x) * size.x, min(uv.y, 1.0 - uv.y) * size.y);
+    let rim = smoothstep(2.0, 0.5, edge_d) * (0.72 + 0.28 * (1.0 - uv.y));
+    let rim_a = rim * select(0.38, 0.15, IS_DARK > 0.5);
+    col = mix(col, vec3f(1.0), rim_a);
+
+    let base_a = select(0.82, 0.86, IS_DARK > 0.5);
+    let out_a = clamp(base_a + rim * 0.05, 0.0, 0.97);
+    return vec4f(clamp(col, vec3f(0.0), vec3f(1.0)), out_a);
 }
 "#;
 
-/// Liquid Glass optical refraction rim + top 42% specular wash + subtle animated caustic shimmer.
-/// Provides high-fidelity Liquid Glass look on Windows/Linux and macOS 14–15 fallback.
-pub const LIQUID_GLASS_WGSL: &str = r#"
-struct Uniforms {
-    tint: vec4f,
-    rim_color: vec4f,
-    accent: vec4f,
-    corner_radius: f32,
-    is_dark: f32,
-}
-
-fn sd_rounded_box(p: vec2f, b: vec2f, r: f32) -> f32 {
-    let q = abs(p) - b + vec2f(r);
-    return min(max(q.x, q.y), 0.0) + length(max(q, vec2f(0.0))) - r;
+const LIQUID_BODY: &str = r#"
+fn sample_pt(pt: vec2f) -> vec4f {
+    return sample_backdrop(pt / max(nsh.size, vec2f(1.0)));
 }
 
 fn shade(uv: vec2f) -> vec4f {
-    let half_sz = nsh.size * 0.5;
-    let p = uv * nsh.size - half_sz;
-    let r = min(uniforms.corner_radius, min(half_sz.x, half_sz.y));
-    let d = sd_rounded_box(p, half_sz - vec2f(1.0), max(1.0, r - 1.0));
+    let size = max(nsh.size, vec2f(1.0));
+    let pt = uv * size;
+    // Smooth quadratic bevel curve (zero slope at inner boundary -> no banding line).
+    let bevel_w = 16.0;
+    let bx_l = 1.0 - smoothstep(0.0, bevel_w, pt.x);
+    let bx_r = 1.0 - smoothstep(0.0, bevel_w, size.x - pt.x);
+    let by_t = 1.0 - smoothstep(0.0, bevel_w, pt.y);
+    let by_b = 1.0 - smoothstep(0.0, bevel_w, size.y - pt.y);
+    let lens_pull = vec2f(
+        (bx_l * bx_l - bx_r * bx_r) * 8.0,
+        (by_t * by_t - by_b * by_b) * 8.0,
+    );
+    let base = pt + lens_pull;
 
-    // Top 42% specular sheen (exact match to GlassPolishOverlayView)
-    let top_sheen = pow(clamp(1.0 - uv.y / 0.42, 0.0, 1.0), 1.6)
-        * select(0.32, 0.14, uniforms.is_dark > 0.5);
+    // Crystal-clear optical body: gentle 3pt anti-alias blur only.
+    let n = 12u;
+    var premul = vec3f(0.0);
+    var alpha_sum = 0.0;
+    for (var i = 0u; i < n; i = i + 1u) {
+        let fi = f32(i) + 0.5;
+        let r = 3.0 * sqrt(fi / f32(n));
+        let th = fi * 2.39996323;
+        let off = vec2f(cos(th), sin(th)) * r;
+        let c = sample_pt(base + off);
+        premul = premul + c.rgb * c.a;
+        alpha_sum = alpha_sum + c.a;
+    }
+    var col = select(vec3f(0.95, 0.97, 1.0), vec3f(0.10, 0.12, 0.16), IS_DARK > 0.5);
+    if (alpha_sum > 0.001) {
+        col = premul / alpha_sum;
+    }
 
-    // Curved specular refraction ring with gentle chromatic tint near edges
-    let rim_band = smoothstep(2.2, 0.25, abs(d));
-    let diag = 0.55 + 0.45 * cos((uv.x * 1.4 + uv.y * 0.9) * 3.14159);
-    let edge_spec = rim_band * (0.45 + 0.55 * diag);
+    // Pure optical tint: colorless in light, light smoked veil in dark.
+    let wash = select(vec4f(1.0, 1.0, 1.0, 0.06), vec4f(0.06, 0.08, 0.12, 0.22), IS_DARK > 0.5);
+    col = mix(col, wash.rgb, wash.a);
+    let lum = dot(col, vec3f(0.2126, 0.7152, 0.0722));
+    col = mix(vec3f(lum), col, 1.12);
 
-    // Very faint ambient lens accent near bottom-right corner
-    let corner_glow = smoothstep(0.95, 0.15, distance(uv, vec2f(0.88, 0.92)))
-        * select(0.06, 0.10, uniforms.is_dark > 0.5);
+    // Soft top specular reflection band (subtle, not milky).
+    let sheen = pow(clamp(1.0 - uv.y / 0.32, 0.0, 1.0), 1.8);
+    let sheen_a = sheen * select(0.20, 0.08, IS_DARK > 0.5);
+    col = mix(col, vec3f(1.0), sheen_a);
 
-    var rgb = uniforms.tint.rgb + vec3f(top_sheen) + uniforms.accent.rgb * corner_glow;
-    rgb = mix(rgb, uniforms.rim_color.rgb, edge_spec * uniforms.rim_color.a);
-    let alpha = clamp(uniforms.tint.a + top_sheen * 0.5 + edge_spec * uniforms.rim_color.a * 0.65, 0.0, 1.0);
-    return vec4f(rgb, alpha);
+    // Jewel-bright curved specular inner ring.
+    let edge_d = min(min(uv.x, 1.0 - uv.x) * size.x, min(uv.y, 1.0 - uv.y) * size.y);
+    let ring = smoothstep(2.2, 0.8, edge_d);
+    let diag = 0.65 + 0.35 * cos((uv.x * 1.2 - uv.y * 0.8) * 3.14159);
+    let ring_a = ring * diag * select(0.90, 0.40, IS_DARK > 0.5);
+    col = mix(col, vec3f(1.0), ring_a);
+
+    let base_a = select(0.52, 0.62, IS_DARK > 0.5);
+    let out_a = clamp(base_a + sheen_a * 0.12 + ring * 0.30, 0.0, 0.96);
+    return vec4f(clamp(col, vec3f(0.0), vec3f(1.0)), out_a);
 }
 "#;
+
+/// Returns the WGSL source for `(style, dark)` (falls back to Frosted for Classic).
+pub fn glass_shader_source(style: SurfaceStyle, dark: bool) -> String {
+    let body = match style {
+        SurfaceStyle::LiquidGlass => LIQUID_BODY,
+        SurfaceStyle::Classic | SurfaceStyle::Frosted => FROSTED_BODY,
+    };
+    format!("const IS_DARK: f32 = {}.0;\n{body}", if dark { 1 } else { 0 })
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nsh_core::shader::Shader;
+    use nsh_core::shader::{Shader, ShaderInput};
 
     #[test]
-    fn wgsl_shaders_compile_cleanly() {
-        Shader::compile(FROSTED_ACRYLIC_WGSL).expect("frosted acrylic WGSL must compile");
-        Shader::compile(LIQUID_GLASS_WGSL).expect("liquid glass WGSL must compile");
+    fn glass_shaders_compile_and_sample_live_backdrop() {
+        for style in [SurfaceStyle::Frosted, SurfaceStyle::LiquidGlass] {
+            for dark in [false, true] {
+                let src = glass_shader_source(style, dark);
+                let s = Shader::compile(&src)
+                    .unwrap_or_else(|e| panic!("glass shader {style:?} dark={dark} failed: {e}"));
+                assert!(
+                    s.inputs().contains(ShaderInput::Backdrop),
+                    "{style:?} dark={dark} must read sample_backdrop"
+                );
+                assert_eq!(s.uniform_size(), 0, "shaders must use zero custom UBOs");
+            }
+        }
     }
 }

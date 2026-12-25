@@ -23,6 +23,118 @@ use crate::ui::{
     icon_toggle_button, toggle_label_button,
 };
 
+/// Toolbar metrics shared with placement and hit testing.
+const BAR_PAD_X: f64 = 8.0;
+/// Space around section dividers between top-level bar groups.
+const SECTION_GAP: f64 = 6.0;
+/// Inner gap between the icon-only core annotation tools.
+const TOOL_GAP: f64 = 4.0;
+/// Inner gap between icon+label pills in the same section.
+const PILL_GAP: f64 = 2.0;
+const UNDO_GAP: f64 = 2.0;
+const CONTROL_H: f64 = 26.0;
+const GROUPED_W: f64 = 34.0;
+const LABEL_GAP: f64 = 4.0;
+const COPY_PAD_X: f64 = 8.0;
+
+fn label_text_width(label: &str) -> f64 {
+    let font = ButtonSize::Toolbar.font_size() as f64;
+    label
+        .chars()
+        .map(|c| if c.is_ascii() { font * 0.62 } else { font * 1.1 })
+        .sum()
+}
+
+fn label_button_width(label: &str) -> f64 {
+    // Border 1pt each side + horizontal inset + icon + gap + text.
+    2.0 + ButtonSize::Toolbar.padding_x() as f64 * 2.0
+        + ButtonSize::Toolbar.icon_size() as f64
+        + LABEL_GAP
+        + label_text_width(label)
+}
+
+fn copy_button_width() -> f64 {
+    label_button_width("复制") + (COPY_PAD_X - ButtonSize::Toolbar.padding_x() as f64) * 2.0
+}
+
+fn row_width(widths: &[f64], gap: f64) -> f64 {
+    let sum: f64 = widths.iter().sum();
+    if widths.is_empty() {
+        0.0
+    } else {
+        sum + gap * (widths.len() as f64 - 1.0)
+    }
+}
+
+/// Width of the primary toolbar row for the current labels and undo state.
+/// Mirrors the nested group containers of `floating_dual_toolbar` exactly.
+fn main_bar_width(state: &ToolbarUiState) -> f64 {
+    let has_undo = state.can_undo || state.can_redo;
+    let mut items: Vec<f64> = Vec::new();
+    if has_undo {
+        items.push(row_width(&[CONTROL_H, CONTROL_H], UNDO_GAP));
+        items.push(1.0); // divider
+    }
+    items.push(row_width(
+        &[
+            GROUPED_W, // shape
+            GROUPED_W, // brush
+            CONTROL_H, // arrow
+            GROUPED_W, // text
+            CONTROL_H, // step
+            GROUPED_W, // redact
+            CONTROL_H, // eraser
+        ],
+        TOOL_GAP,
+    ));
+    items.push(1.0); // divider
+    let corner_label = {
+        let r = state.corner_radius_pt.round() as i32;
+        if r > 0 {
+            format!("R{r}")
+        } else {
+            "圆角".to_owned()
+        }
+    };
+    let watermark_label = match state.watermark_style {
+        WatermarkStyle::None => "水印".to_owned(),
+        WatermarkStyle::Corner => "角标".to_owned(),
+        WatermarkStyle::Tiled => "斜纹".to_owned(),
+    };
+    let backdrop_label = if state.backdrop_style == BackdropStyle::None {
+        "衬底".to_owned()
+    } else {
+        state.backdrop_style.title().to_owned()
+    };
+    let appearance: Vec<f64> = [
+        "卡尺".to_owned(),
+        corner_label,
+        watermark_label,
+        backdrop_label,
+    ]
+    .iter()
+    .map(|s| label_button_width(s))
+    .collect();
+    items.push(row_width(&appearance, PILL_GAP));
+    items.push(1.0); // divider
+    let intelligence: Vec<f64> = ["识字", "公式", "打码", "扫码", "长图"]
+        .iter()
+        .map(|s| label_button_width(s))
+        .collect();
+    items.push(row_width(&intelligence, PILL_GAP));
+    items.push(1.0); // divider
+    items.push(row_width(
+        &[
+            label_button_width("贴图"),
+            label_button_width("保存"),
+            CONTROL_H,
+            copy_button_width(),
+        ],
+        PILL_GAP,
+    ));
+    row_width(&items, SECTION_GAP) + BAR_PAD_X * 2.0 + 2.0
+}
+
 /// Computed logical placement of the floating dual toolbar anchored to the selection rect.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ToolbarPlacement {
@@ -61,8 +173,7 @@ pub fn compute_toolbar_placement(state: &ToolbarUiState) -> ToolbarPlacement {
     let sel_r = (state.sel_x + state.sel_w) as f64 * sx;
     let sel_b = (state.sel_y + state.sel_h) as f64 * sy;
 
-    let has_undo = state.can_undo || state.can_redo;
-    let main_w: f64 = if has_undo { 866.0 } else { 800.0 };
+    let main_w = main_bar_width(state);
     let main_h: f64 = 36.0;
     let has_sub = state.active_tool.is_some();
     let sub_h: f64 = if has_sub { 34.0 + 6.0 } else { 0.0 };
@@ -113,8 +224,7 @@ pub fn compute_toolbar_placement_for_screen(
     else {
         return p;
     };
-    let has_undo = state.can_undo || state.can_redo;
-    let main_w: f64 = if has_undo { 866.0 } else { 800.0 };
+    let main_w = main_bar_width(state);
     let has_sub = state.active_tool.is_some();
     let total_h: f64 = 36.0 + if has_sub { 34.0 + 6.0 } else { 0.0 };
     let center = msnip_core::Point::new(p.left as f64 + main_w * 0.5, p.top as f64 + total_h * 0.5);
@@ -136,8 +246,7 @@ pub fn toolbar_hit_rects(
     if !p.visible {
         return (None, None);
     }
-    let has_undo = state.can_undo || state.can_redo;
-    let main_w: f64 = if has_undo { 866.0 } else { 800.0 };
+    let main_w = main_bar_width(state);
     let main_h: f64 = 36.0;
     let has_sub = state.active_tool.is_some();
     let sub_h: f64 = 34.0;
@@ -226,10 +335,10 @@ pub fn floating_dual_toolbar(
                 .child(
                     geek_card(theme, 8.5)
                         .h(px(36.0))
-                        .px_2()
+                        .px(px(BAR_PAD_X as f32))
                         .flex_row()
                         .items_center()
-                        .gap(px(2.0))
+                        .gap(px(SECTION_GAP as f32))
                         .on_mouse_enter(move |_: &MouseEvent| {
                             CaptureSessionStore::global().set_toolbar_hovered(true);
                         })
@@ -246,7 +355,7 @@ pub fn floating_dual_toolbar(
                         view()
                             .flex_row()
                             .items_center()
-                            .gap(px(2.0))
+                            .gap(px(UNDO_GAP as f32))
                             .child(icon_button(
                                 theme,
                                 ButtonVariant::Ghost,
@@ -263,11 +372,22 @@ pub fn floating_dual_toolbar(
                                 || "重做".into(),
                                 move || sync(CaptureSessionStore::global().redo()),
                             ))
-                            .child(bar_divider(theme))
                     },
                 ))
+                .child(when(
+                    move || {
+                        let s = ui_state.get();
+                        s.can_undo || s.can_redo
+                    },
+                    move || bar_divider(theme),
+                ))
                 // 1) 7 Core Annotation Tool Groups (matching ToolbarView order)
-                .child(icon_toggle_button(
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(TOOL_GAP as f32))
+                        .child(icon_toggle_button(
                     theme,
                     ButtonVariant::Ghost,
                     ButtonSize::IconToolbar,
@@ -403,10 +523,15 @@ pub fn floating_dual_toolbar(
                         };
                         sync(CaptureSessionStore::global().select_tool(next));
                     },
-                ))
+                )))
                 .child(bar_divider(theme))
                 // 2) Inspection & Appearance Quick Toggles
-                .child(toggle_label_button(
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(PILL_GAP as f32))
+                        .child(toggle_label_button(
                     theme,
                     Some(Icon::Caliper),
                     ButtonSize::Toolbar,
@@ -461,10 +586,15 @@ pub fn floating_dual_toolbar(
                     },
                     move || ui_state.get().backdrop_style != BackdropStyle::None,
                     move || sync(CaptureSessionStore::global().cycle_backdrop()),
-                ))
+                )))
                 .child(bar_divider(theme))
                 // 2.5) M3/M4 Intelligence Actions: OCR, LaTeX, One-Click Redact, Multi-Code, Longshot
-                .child(icon_text_button(
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(PILL_GAP as f32))
+                        .child(icon_text_button(
                     theme,
                     ButtonVariant::Ghost,
                     ButtonSize::Toolbar,
@@ -716,10 +846,15 @@ pub fn floating_dual_toolbar(
                             }
                         });
                     },
-                ))
+                )))
                 .child(bar_divider(theme))
                 // 3) Terminal Output Group: Pin, Quick Save, Cancel, Primary Copy CTA
-                .child(icon_text_button(
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(PILL_GAP as f32))
+                        .child(icon_text_button(
                     theme,
                     ButtonVariant::Ghost,
                     ButtonSize::Toolbar,
@@ -804,7 +939,8 @@ pub fn floating_dual_toolbar(
                             }
                         });
                     },
-                )),
+                )
+                .px(px(COPY_PAD_X as f32))))
         )
         // Secondary Style Subbar BELOW main bar when anchored below selection
         .child(when(
@@ -826,7 +962,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
         .px_2()
         .flex_row()
         .items_center()
-        .gap_2()
+        .gap_1()
         .on_mouse_enter(move |_: &MouseEvent| {
             CaptureSessionStore::global().set_toolbar_hovered(true);
         })
@@ -1159,8 +1295,7 @@ fn color_dot(
 fn bar_divider(theme: ThemeSignals) -> impl IntoElement {
     view()
         .w(px(1.0))
-        .h(px(18.0))
-        .mx_1()
+        .h(px(16.0))
         .bg(move || to_hsla(theme.geek().divider))
 }
 

@@ -155,6 +155,7 @@ impl MSnipL10n {
             "关于" => "About",
             "外观与质感" => "Appearance & Surface",
             "界面外观" => "Appearance",
+            "表面材质" => "Material",
             "跟随系统" => "System",
             "明亮" => "Light",
             "暗黑" => "Dark",

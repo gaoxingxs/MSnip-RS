@@ -49,7 +49,7 @@ struct PinSurfaceState {
     slot_set: bool,
     layer_shell: bool,
     layer_configured: bool,
-    win_ptr: Option<usize>,
+    win_weak: Option<glib::WeakRef<gtk::Window>>,
     mon_origin: (f64, f64),
     /// Global logical coordinates of the pin window's top-left corner.
     win_pos: (f64, f64),
@@ -117,7 +117,7 @@ impl LinuxPinSurface {
             slot_set: false,
             layer_shell: false,
             layer_configured: false,
-            win_ptr: None,
+            win_weak: None,
             mon_origin: (0.0, 0.0),
             win_pos: (0.0, 0.0),
             cached_rev: 0,
@@ -141,13 +141,16 @@ impl LinuxPinSurface {
             let state = Rc::clone(&state);
             let area_weak = area.downgrade();
             area.connect_root_notify(move |w| {
-                if let Some(root) = w.root()
-                    && let Ok(win) = root.downcast::<gtk::Window>()
-                {
+                let Some(root) = w.root() else {
+                    state.borrow_mut().win_weak = None;
+                    return;
+                };
+                if let Ok(win) = root.downcast::<gtk::Window>() {
                     win.set_decorated(false);
                     win.set_resizable(true);
                     let bind = {
                         let mut st = state.borrow_mut();
+                        st.win_weak = Some(win.downgrade());
                         st.focused = win.is_active();
                         if !st.focus_watch_bound {
                             st.focus_watch_bound = true;
@@ -284,7 +287,7 @@ impl LinuxPinSurface {
                     if let Some(area) = area_weak.upgrade() {
                         let summary = PinPoolStore::global().slot_summary(slot);
                         if summary.open {
-                            apply_pin_window_size(&area, summary.width_pt, summary.height_pt);
+                            apply_pin_window_size(&area, &state, summary.width_pt, summary.height_pt);
                         }
                     }
                 }
@@ -323,7 +326,7 @@ impl LinuxPinSurface {
                             PinPoolStore::global().rotate_cw90(slot);
                             if let Some(area) = area_weak.upgrade() {
                                 let s = PinPoolStore::global().slot_summary(slot);
-                                apply_pin_window_size(&area, s.width_pt, s.height_pt);
+                                apply_pin_window_size(&area, &state, s.width_pt, s.height_pt);
                             }
                             ctx_k.emit("sync", serde_json::json!({}));
                             return glib::Propagation::Stop;
@@ -337,7 +340,7 @@ impl LinuxPinSurface {
                             PinPoolStore::global().reset_zoom(slot);
                             if let Some(area) = area_weak.upgrade() {
                                 let s = PinPoolStore::global().slot_summary(slot);
-                                apply_pin_window_size(&area, s.width_pt, s.height_pt);
+                                apply_pin_window_size(&area, &state, s.width_pt, s.height_pt);
                             }
                             ctx_k.emit("sync", serde_json::json!({}));
                             return glib::Propagation::Stop;
@@ -708,30 +711,44 @@ fn pin_cursor_for_edge(edge: Option<ResizeEdges>) -> &'static str {
     }
 }
 
+fn resolve_pin_window(
+    area: &gtk::DrawingArea,
+    state: &Rc<RefCell<PinSurfaceState>>,
+) -> Option<gtk::Window> {
+    let weak = state.borrow().win_weak.clone();
+    if let Some(weak) = weak {
+        // Once bound to a window, only ever touch that window while it is alive;
+        // never fall back to a stale `area.root()` from a torn-down window tree.
+        return weak.upgrade();
+    }
+    area.root().and_then(|root| root.downcast::<gtk::Window>().ok())
+}
+
 fn apply_layer_pin_geometry(
     area: &gtk::DrawingArea,
     state: &Rc<RefCell<PinSurfaceState>>,
     pos: (f64, f64),
     size: (f64, f64),
 ) {
-    let (win_ptr, mon_origin, slot) = {
+    let (mon_origin, slot, layer_shell) = {
         let st = state.borrow();
-        (st.win_ptr, st.mon_origin, st.slot)
+        (st.mon_origin, st.slot, st.layer_shell)
     };
-    let pos = if win_ptr.is_some() {
+    let Some(win) = resolve_pin_window(area, state) else {
+        return;
+    };
+    let pos = if layer_shell {
         (pos.0.max(mon_origin.0), pos.1.max(mon_origin.1))
     } else {
         pos
     };
     state.borrow_mut().win_pos = pos;
-    if let Some(root) = area.root()
-        && let Ok(win) = root.downcast::<gtk::Window>()
-    {
-        win.set_default_size(size.0.round() as i32, size.1.round() as i32);
-    }
-    if let Some(ptr) = win_ptr {
+    win.set_default_size(size.0.round() as i32, size.1.round() as i32);
+    if layer_shell {
+        let ptr =
+            glib::translate::ToGlibPtr::<*mut _>::to_glib_none(&win).0 as *mut std::ffi::c_void;
         layer_shell_linux::pin_set_margin(
-            ptr as *mut std::ffi::c_void,
+            ptr,
             (pos.0 - mon_origin.0).round() as libc::c_int,
             (pos.1 - mon_origin.1).round() as libc::c_int,
         );
@@ -834,7 +851,7 @@ fn maybe_setup_pin_layer(area: &gtk::DrawingArea, state: &Rc<RefCell<PinSurfaceS
         let mut st = state.borrow_mut();
         st.layer_shell = true;
         st.layer_configured = true;
-        st.win_ptr = Some(ptr as usize);
+        st.win_weak = Some(win.downgrade());
         st.mon_origin = (ox, oy);
         st.win_pos = (ox + ml, oy + mt);
         log::info!(
@@ -849,12 +866,15 @@ fn maybe_setup_pin_layer(area: &gtk::DrawingArea, state: &Rc<RefCell<PinSurfaceS
     }
 }
 
-fn apply_pin_window_size(area: &gtk::DrawingArea, width_pt: f32, height_pt: f32) {
+fn apply_pin_window_size(
+    area: &gtk::DrawingArea,
+    state: &Rc<RefCell<PinSurfaceState>>,
+    width_pt: f32,
+    height_pt: f32,
+) {
     let w = (width_pt.round() as i32).max(120);
     let h = (height_pt.round() as i32).max(80);
-    if let Some(root) = area.root()
-        && let Ok(win) = root.downcast::<gtk::Window>()
-    {
+    if let Some(win) = resolve_pin_window(area, state) {
         win.set_resizable(true);
         win.set_default_size(w, h);
     }
@@ -1074,7 +1094,7 @@ impl NativeComponent for LinuxPinSurface {
                         }
                     };
                     if should_apply {
-                        apply_pin_window_size(&self.area, w, h);
+                        apply_pin_window_size(&self.area, &self.state, w, h);
                     }
                 }
             }

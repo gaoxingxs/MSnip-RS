@@ -211,3 +211,139 @@ fn toolbar_controls_toggle_and_cancel_through_accessible_buttons() -> Result<(),
     app.wait_for("Overlay: false")?;
     Ok(())
 }
+
+#[test]
+fn toolbar_spacing_and_hit_rect_match_rendered_groups() -> Result<(), String> {
+    let mut app = start_toolbar();
+    app.wait_for("Overlay: true")?;
+
+    let box_of = |selector: &str| -> Result<(f32, f32), String> {
+        let l = app
+            .screen()
+            .layout(selector)?
+            .ok_or_else(|| format!("missing layout for {selector}"))?;
+        Ok((l.bounds.origin.x.0, l.bounds.size.width.0))
+    };
+    let gap = |a: (f32, f32), b: (f32, f32)| b.0 - (a.0 + a.1);
+
+    let left_labels = [
+        "role:button[形状工具]",
+        "role:button[画笔工具]",
+        "role:button[箭头]",
+        "role:button[文字]",
+        "role:button[步骤 1]",
+        "role:button[打码工具]",
+        "role:button[橡皮擦]",
+    ];
+    let mut left_boxes = Vec::new();
+    for l in left_labels {
+        left_boxes.push(box_of(l)?);
+    }
+    for pair in left_boxes.windows(2) {
+        assert!((gap(pair[0], pair[1]) - 4.0).abs() < 0.3, "left gap: {pair:?}");
+    }
+
+    let right_labels = [
+        "role:button[卡尺]",
+        "role:button[圆角]",
+        "role:button[水印]",
+        "role:button[衬底]",
+    ];
+    let mut right_boxes = Vec::new();
+    for l in right_labels {
+        right_boxes.push(box_of(l)?);
+    }
+    for pair in right_boxes.windows(2) {
+        assert!((gap(pair[0], pair[1]) - 2.0).abs() < 0.3, "right gap: {pair:?}");
+        assert!(pair[0].1 < 56.0, "label pill too wide: {}", pair[0].1);
+    }
+
+    // Verify card outer horizontal insets (8pt pad + 1pt border on each side).
+    let first_x = box_of(left_labels[0])?.0;
+    let copy_box = box_of("role:button[复制]")?;
+    let mut card_bounds: Option<(f32, f32)> = None;
+    for n in app.screen().layout_nodes() {
+        if (n.bounds.size.height.0 - 36.0).abs() < 0.5
+            && n.bounds.origin.x.0 <= first_x
+            && n.bounds.origin.x.0 + n.bounds.size.width.0 >= copy_box.0 + copy_box.1
+        {
+            if card_bounds.is_none_or(|(_, w)| n.bounds.size.width.0 < w) {
+                card_bounds = Some((n.bounds.origin.x.0, n.bounds.size.width.0));
+            }
+        }
+    }
+    let (card_x, card_w) = card_bounds.ok_or_else(|| "main bar card not found".to_owned())?;
+    assert!((first_x - (card_x + 9.0)).abs() < 0.5, "left card inset");
+    assert!(
+        (card_x + card_w - (copy_box.0 + copy_box.1 + 9.0)).abs() < 0.5,
+        "right card inset"
+    );
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Props)]
+struct SettingsProbeProps {}
+
+#[component]
+fn SettingsProbe(_props: SettingsProbeProps) -> impl IntoElement {
+    let cfg = signal(AppConfig {
+        appearance_mode: msnip_core::AppearanceMode::Light,
+        ..AppConfig::default()
+    });
+    let theme = ThemeSignals::new(cfg);
+    msnip_ui::settings::settings_center_view(
+        theme,
+        cfg,
+        signal(msnip_ui::SettingsTab::General),
+        signal(String::new()),
+        msnip_platform::DesktopEnvironmentInfo::detect(),
+        msnip_ui::RuntimeCapabilities::default(),
+        signal(SharedString::from("")),
+        signal(Option::<SharedString>::None),
+        signal(0u64),
+        signal(false),
+        signal(false),
+        signal(1u64),
+        |_| {},
+    )
+}
+
+#[test]
+fn settings_groups_share_equal_height_and_horizontal_alignment() -> Result<(), String> {
+    let config = EngineConfig::new(nsh_testing::windowed_root::<SettingsProbe>());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("界面外观")?;
+
+    let groups = [
+        ["暗黑", "明亮", "跟随系统"],
+        ["经典", "磨砂", "液态玻璃"],
+        ["简体", "繁體", "EN"],
+        ["PNG", "JPG", "WebP"],
+        ["悬停展开", "快捷键切换", "常驻显示"],
+    ];
+    let mut group_center_y = Vec::new();
+    for labels in groups {
+        let mut row_y: Option<f32> = None;
+        for label in labels {
+            let l = app
+                .screen()
+                .layout(&format!("role:button[{label}]"))?
+                .ok_or_else(|| format!("missing button {label}"))?;
+            assert!(
+                (l.bounds.size.height.0 - 26.0).abs() < 0.5,
+                "segmented option {label} must stay one 26pt line, got {}",
+                l.bounds.size.height.0
+            );
+            if let Some(y) = row_y {
+                assert!((y - l.bounds.origin.y.0).abs() < 0.3, "option {label} y mismatch");
+            } else {
+                row_y = Some(l.bounds.origin.y.0);
+            }
+        }
+        group_center_y.push(row_y.unwrap());
+    }
+    for w in group_center_y.windows(2) {
+        assert!(w[1] - w[0] > 25.0, "segmented rows must not overlap: {group_center_y:?}");
+    }
+    Ok(())
+}

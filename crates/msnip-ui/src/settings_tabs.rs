@@ -15,7 +15,7 @@ use nsh_core::prelude::*;
 use crate::settings::SettingsTab;
 use crate::theme_bridge::{RuntimeCapabilities, ThemeSignals, geek_card, to_hsla};
 use crate::ui::{
-    ButtonSize, ButtonVariant, pill_button, segmented, text_button, toggle_text_button,
+    ButtonSize, ButtonVariant, pill_button, segmented, segmented_track, text_button,
 };
 
 type OcrProbeResult = (Option<TesseractStatus>, Option<OcrInstallGuidance>);
@@ -105,7 +105,7 @@ pub fn ai_tab(
         }
     });
 
-    let mut ocr_engine_row = view().flex_row().flex_wrap().gap_1();
+    let mut ocr_engine_row = segmented_track(theme).flex_wrap();
     for engine in OCREngineKind::ALL {
         ocr_engine_row = ocr_engine_row.child(segmented(
             theme,
@@ -117,7 +117,7 @@ pub fn ai_tab(
         ));
     }
 
-    let mut ocr_pres_row = view().flex_row().gap_1();
+    let mut ocr_pres_row = segmented_track(theme);
     for pres in OCRDefaultPresentation::ALL {
         ocr_pres_row = ocr_pres_row.child(segmented(
             theme,
@@ -129,7 +129,7 @@ pub fn ai_tab(
         ));
     }
 
-    let mut line_preset_row = view().flex_row().gap_1();
+    let mut line_preset_row = segmented_track(theme);
     for preset in OCRAutoOpenPolicy::LINE_QUICK_PRESETS {
         line_preset_row = line_preset_row.child(segmented(
             theme,
@@ -150,7 +150,7 @@ pub fn ai_tab(
         ));
     }
 
-    let mut latex_engine_row = view().flex_row().flex_wrap().gap_1();
+    let mut latex_engine_row = segmented_track(theme).flex_wrap();
     for engine in LatexEngineKind::ALL {
         latex_engine_row = latex_engine_row.child(segmented(
             theme,
@@ -162,7 +162,7 @@ pub fn ai_tab(
         ));
     }
 
-    let mut latex_wrap_row = view().flex_row().gap_1();
+    let mut latex_wrap_row = segmented_track(theme);
     for wrap in LatexWrapFormat::ALL {
         latex_wrap_row = latex_wrap_row.child(segmented(
             theme,
@@ -174,7 +174,7 @@ pub fn ai_tab(
         ));
     }
 
-    let mut redact_style_row = view().flex_row().gap_1();
+    let mut redact_style_row = segmented_track(theme);
     for style in RedactionStylePreference::ALL {
         redact_style_row = redact_style_row.child(segmented(
             theme,
@@ -234,9 +234,7 @@ pub fn ai_tab(
                         .gap_3()
                         .child(row_label(theme, move || MSnipL10n::tr(lang(), "双栏面板")))
                         .child(
-                            view()
-                                .flex_row()
-                                .gap_2()
+                            segmented_track(theme)
                                 .child(segmented(
                                     theme,
                                     move || MSnipL10n::tr(lang(), "识别出表格"),
@@ -570,13 +568,7 @@ pub fn about_tab(
 }
 
 pub fn segmented_row(theme: ThemeSignals, content: impl IntoElement) -> impl IntoElement {
-    view()
-        .flex_row()
-        .p_1()
-        .gap_1()
-        .rounded(px(8.0))
-        .bg(move || to_hsla(theme.geek().seg_track_bg))
-        .child(content)
+    segmented_track(theme).child(content)
 }
 
 pub fn tab_pill(
@@ -600,7 +592,7 @@ pub fn lang_btn(
     label: &'static str,
     target: InterfaceLanguage,
 ) -> impl IntoElement {
-    toggle_text_button(
+    segmented(
         theme,
         move || label.to_owned(),
         move || {
@@ -629,7 +621,7 @@ pub fn fmt_btn(
     label: &'static str,
     target: CaptureExportFormat,
 ) -> impl IntoElement {
-    toggle_text_button(
+    segmented(
         theme,
         move || label.to_owned(),
         move || cfg.get().export_image_format == target,
@@ -646,7 +638,7 @@ pub fn shelf_mode_btn(
     key: &'static str,
     target: TopShelfTriggerMode,
 ) -> impl IntoElement {
-    toggle_text_button(
+    segmented(
         theme,
         move || MSnipL10n::tr(lang(), key),
         move || cfg.get().top_shelf_trigger_mode == target,
@@ -666,6 +658,8 @@ pub fn section_title(theme: ThemeSignals, label: impl Fn() -> String + 'static) 
 pub fn row_label(theme: ThemeSignals, label: impl Fn() -> String + 'static) -> impl IntoElement {
     text(label)
         .text_size(px(12.0))
+        .flex_none()
+        .whitespace_nowrap()
         .text_color(move || to_hsla(theme.geek().ink_secondary))
 }
 
