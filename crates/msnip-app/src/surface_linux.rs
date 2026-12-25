@@ -405,11 +405,25 @@ impl LinuxCaptureSurface {
                         st.spring_gliding = true;
                         area.queue_draw();
                     }
-                } else if active_tool.is_some() {
-                    let delta = if dy < 0.0 { 1.0 } else { -1.0 };
-                    CaptureSessionStore::global().set_stroke(cur_w + delta);
-                    ctx_scroll.emit("sync", serde_json::json!({}));
-                    area.queue_draw();
+                } else {
+                    let store = CaptureSessionStore::global();
+                    let is_text_mode = active_tool == Some(ToolKind::Text)
+                        || store.read(|s| s.selected_text_index().is_some());
+                    if active_tool.is_some() || is_text_mode {
+                        let delta = if dy < 0.0 { 1.0 } else { -1.0 };
+                        if is_text_mode {
+                            let cur_fs = store.read(|s| {
+                                s.selected_text_index()
+                                    .and_then(|i| s.doc.objects().get(i).map(|a| a.style.font_size))
+                                    .unwrap_or(s.style.font_size)
+                            });
+                            store.set_font_size(cur_fs + delta);
+                        } else {
+                            store.set_stroke(cur_w + delta);
+                        }
+                        ctx_scroll.emit("sync", serde_json::json!({}));
+                        area.queue_draw();
+                    }
                 }
                 glib::Propagation::Stop
             });
@@ -481,12 +495,38 @@ impl LinuxCaptureSurface {
                     return;
                 };
 
+                let now = Instant::now();
+                let is_double = st
+                    .last_click_time
+                    .is_some_and(|prev| now.duration_since(prev).as_millis() < 400);
+                st.last_click_time = Some(now);
+
+                let hit_text_idx = store.read(|s| {
+                    (0..s.doc.len()).rev().find(|&i| {
+                        s.doc.objects().get(i).is_some_and(|a| {
+                            matches!(a.payload, AnnotationPayload::Text { .. })
+                                && a.hit_test(pt, 4.0)
+                        })
+                    })
+                });
+
+                // Double-click an existing Text annotation -> re-edit its content
+                // (checked before double-click copy so text never closes capture).
+                if let Some(tidx) = hit_text_idx
+                    && is_double
+                    && (active_tool.is_none() || active_tool == Some(ToolKind::Text))
+                {
+                    st.last_click_time = None;
+                    store.edit_text_annotation(tidx, true);
+                    st.drag_mode = DragMode::None;
+                    ctx_begin.emit("sync", serde_json::json!({}));
+                    area.queue_draw();
+                    return;
+                }
+
                 // Check double-click inside selection with no active tool -> Copy & close
                 if active_tool.is_none() && sel.contains_point(pt) {
-                    let now = Instant::now();
-                    if let Some(prev) = st.last_click_time
-                        && now.duration_since(prev).as_millis() < 350
-                    {
+                    if is_double {
                         st.last_click_time = None;
                         st.drag_mode = DragMode::None;
                         match store.bake_and_copy(shift) {
@@ -495,7 +535,6 @@ impl LinuxCaptureSurface {
                         }
                         return;
                     }
-                    st.last_click_time = Some(now);
                 }
 
                 // Check 8 selection resize handles first (when no tool active)
@@ -562,28 +601,7 @@ impl LinuxCaptureSurface {
                         st.draft_seq = st.draft_seq.wrapping_add(1);
                         st.drag_mode = DragMode::Erase { last: pt, changed };
                     } else if tool == ToolKind::Text {
-                        store.write(|s| {
-                            let content = if s.pending_text.trim().is_empty() {
-                                "标注文字".to_owned()
-                            } else {
-                                s.pending_text.clone()
-                            };
-                            let sz = msnip_render::measure_text(
-                                &content,
-                                s.style.font_size,
-                                s.style.text_capsule,
-                            );
-                            let ann = Annotation::new(
-                                AnnotationPayload::Text {
-                                    origin: pt,
-                                    content,
-                                    measured_size: sz,
-                                },
-                                s.style,
-                            );
-                            s.doc.append(ann);
-                            s.selected_annotation = Some(s.doc.len().saturating_sub(1));
-                        });
+                        store.place_text_at(pt);
                         st.drag_mode = DragMode::None;
                         ctx_begin.emit("sync", serde_json::json!({}));
                     } else {
@@ -955,6 +973,16 @@ fn hover_cursor_name(
     cr_pt: f64,
     selected_ann: Option<usize>,
 ) -> &'static str {
+    if !eyedropper && (active_tool.is_none() || active_tool == Some(ToolKind::Text)) {
+        let over_text = CaptureSessionStore::global().read(|s| {
+            s.doc.objects().iter().any(|a| {
+                matches!(a.payload, AnnotationPayload::Text { .. }) && a.hit_test(pt, 4.0)
+            })
+        });
+        if over_text {
+            return "text";
+        }
+    }
     if eyedropper || active_tool.is_some() {
         return "crosshair";
     }

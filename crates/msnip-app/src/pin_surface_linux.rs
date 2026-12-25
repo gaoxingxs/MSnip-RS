@@ -63,6 +63,8 @@ struct PinSurfaceState {
     focus_watch_bound: bool,
     opacity: f64,
     glow: f64,
+    zoom: f64,
+    image_scale: f64,
     ghost_mode: bool,
     hovered: bool,
     focused: bool,
@@ -130,6 +132,8 @@ impl LinuxPinSurface {
             focus_watch_bound: false,
             opacity: 1.0,
             glow: 0.45,
+            zoom: 1.0,
+            image_scale: 1.0,
             ghost_mode: false,
             hovered: false,
             focused: false,
@@ -183,14 +187,12 @@ impl LinuxPinSurface {
             area.connect_resize(move |_w, width, height| {
                 {
                     let mut st = state.borrow_mut();
-                    match st.pending_target_size {
-                        Some((tw, th)) => {
-                            if (width - tw).abs() > 2 || (height - th).abs() > 2 {
-                                // Ignore the transient placeholder size before the real bounds arrive.
-                                return;
-                            }
-                            st.pending_target_size = None;
+                    match st.pending_target_size.take() {
+                        Some(_) => {
+                            // Programmatic (or compositor-clamped programmatic) resize:
+                            // never feed it back into user zoom.
                             st.size_ready = true;
+                            return;
                         }
                         None if !st.size_ready => return,
                         None => {}
@@ -282,8 +284,8 @@ impl LinuxPinSurface {
                     let delta = if dy < 0.0 { 0.08 } else { -0.08 };
                     PinPoolStore::global().adjust_opacity(slot, delta);
                 } else {
-                    let delta = if dy < 0.0 { 0.12 } else { -0.12 };
-                    PinPoolStore::global().adjust_zoom(slot, delta);
+                    let factor = if dy < 0.0 { 1.12 } else { 1.0 / 1.12 };
+                    PinPoolStore::global().adjust_zoom_factor(slot, factor);
                     if let Some(area) = area_weak.upgrade() {
                         let summary = PinPoolStore::global().slot_summary(slot);
                         if summary.open {
@@ -514,26 +516,36 @@ impl LinuxPinSurface {
                     return;
                 };
                 let pad = msnip_ui::pin_pool::PIN_GLOW_PADDING as f64;
-                let avail_w = (w - pad * 2.0).max(1.0);
-                let avail_h = (h - pad * 2.0).max(1.0);
                 let sw = surf.width().max(1) as f64;
                 let sh = surf.height().max(1) as f64;
-                let scale = (avail_w / sw).min(avail_h / sh);
-                let dw = sw * scale;
-                let dh = sh * scale;
+                // Render the image at its true logical size × zoom instead of fitting
+                // it into the window, so zooming keeps enlarging details even after
+                // the window reaches screen or max-box bounds.
+                let (dw, dh) = msnip_ui::pin_pool::pin_rendered_image_size(
+                    sw as usize,
+                    sh as usize,
+                    st.image_scale,
+                    st.zoom,
+                );
                 let dx = (w - dw) * 0.5;
                 let dy = (h - dh) * 0.5;
-                let radius = 6.0_f64.min(dw.min(dh) * 0.15);
+                // Keep the glow rim and border on the visible pin box.
+                let gx0 = dx.max(pad);
+                let gy0 = dy.max(pad);
+                let gx1 = (dx + dw).min(w - pad).max(gx0 + 1.0);
+                let gy1 = (dy + dh).min(h - pad).max(gy0 + 1.0);
+                let (gdx, gdy, gdw, gdh) = (gx0, gy0, gx1 - gx0, gy1 - gy0);
+                let radius = 6.0_f64.min(gdw.min(gdh) * 0.15);
                 let s = st.glow.clamp(0.0, 1.0);
                 let active_blue = st.hovered || st.focused;
 
                 let key = PinGlowKey {
                     w: width,
                     h: height,
-                    dx: (dx * 10.0).round() as i32,
-                    dy: (dy * 10.0).round() as i32,
-                    dw: (dw * 10.0).round() as i32,
-                    dh: (dh * 10.0).round() as i32,
+                    dx: (gdx * 10.0).round() as i32,
+                    dy: (gdy * 10.0).round() as i32,
+                    dw: (gdw * 10.0).round() as i32,
+                    dh: (gdh * 10.0).round() as i32,
                     radius: (radius * 10.0).round() as i32,
                     glow: (s * 1000.0).round() as i32,
                 };
@@ -546,10 +558,10 @@ impl LinuxPinSurface {
                         1.0
                     };
                     let rest = build_pin_glow_surface(
-                        width, height, dx, dy, dw, dh, radius, s, false, false, scale,
+                        width, height, gdx, gdy, gdw, gdh, radius, s, false, false, scale,
                     );
                     let hover = build_pin_glow_surface(
-                        width, height, dx, dy, dw, dh, radius, s, false, true, scale,
+                        width, height, gdx, gdy, gdw, gdh, radius, s, false, true, scale,
                     );
                     st.glow_cache = Some(PinGlowCache {
                         key,
@@ -569,10 +581,10 @@ impl LinuxPinSurface {
                     cache.ghost = build_pin_glow_surface(
                         width,
                         height,
-                        dx,
-                        dy,
-                        dw,
-                        dh,
+                        gdx,
+                        gdy,
+                        gdw,
+                        gdh,
                         radius,
                         s,
                         true,
@@ -599,10 +611,10 @@ impl LinuxPinSurface {
                 }
 
                 let _ = cr.save();
-                pin_rounded_rect(cr, dx, dy, dw, dh, radius);
+                pin_rounded_rect(cr, gdx, gdy, gdw, gdh, radius);
                 cr.clip();
                 cr.translate(dx, dy);
-                cr.scale(scale, scale);
+                cr.scale(dw / sw, dh / sh);
                 let _ = cr.set_source_surface(&surf, 0.0, 0.0);
                 cr.source().set_filter(cairo::Filter::Good);
                 let _ = cr.paint_with_alpha(st.opacity);
@@ -613,11 +625,11 @@ impl LinuxPinSurface {
                 let outset = 0.5;
                 pin_rounded_rect(
                     cr,
-                    dx - outset,
-                    dy - outset,
-                    dw + outset * 2.0,
-                    dh + outset * 2.0,
-                    (radius + outset).min(dw.min(dh) * 0.5 + outset),
+                    gdx - outset,
+                    gdy - outset,
+                    gdw + outset * 2.0,
+                    gdh + outset * 2.0,
+                    (radius + outset).min(gdw.min(gdh) * 0.5 + outset),
                 );
                 if st.ghost_mode {
                     set_source_token(cr, pal.pin_glow_inner);
@@ -645,6 +657,8 @@ impl LinuxPinSurface {
         if let Some(item) = PinPoolStore::global().slot_item(st.slot) {
             st.opacity = item.opacity;
             st.glow = item.glow_strength;
+            st.zoom = item.zoom;
+            st.image_scale = item.image.scale_factor.max(1.0);
             st.ghost_mode = item.ghost_mode;
             if item.revision != st.cached_rev || st.cached_surface.is_none() {
                 st.cached_rev = item.revision;

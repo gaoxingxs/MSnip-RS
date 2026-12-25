@@ -347,3 +347,82 @@ fn settings_groups_share_equal_height_and_horizontal_alignment() -> Result<(), S
     }
     Ok(())
 }
+
+#[derive(Debug, Clone, PartialEq, Props)]
+struct AiTabProbeProps {}
+
+#[component]
+fn AiTabProbe(_props: AiTabProbeProps) -> impl IntoElement {
+    let cfg = signal(AppConfig {
+        appearance_mode: msnip_core::AppearanceMode::Light,
+        language: msnip_core::InterfaceLanguage::ZhHans,
+        ocr_engine_kind: msnip_core::ocr::OCREngineKind::AppleVision,
+        latex_engine_kind: msnip_core::ocr::LatexEngineKind::AutoVisionLlm,
+        latex_wrap_format: msnip_core::ocr::LatexWrapFormat::BlockDollar,
+        redaction_style: msnip_core::config::RedactionStylePreference::Mosaic,
+        ..AppConfig::default()
+    });
+    let theme = ThemeSignals::new(cfg);
+    scroll().flex_1().child(msnip_ui::settings_tabs::ai_tab(
+        theme,
+        cfg,
+        move || cfg.get().language.resolve(None),
+        signal(Option::<SharedString>::None),
+    ))
+}
+
+#[test]
+fn ai_tab_engine_tiles_checkboxes_wraps_and_redaction_interact() -> Result<(), String> {
+    let config = EngineConfig::new(nsh_testing::windowed_root::<AiTabProbe>());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("文字识别 (OCR)")?;
+
+    // 6 OCR engine tiles share a uniform 3-column grid size.
+    let ocr_labels = ["Apple 离线", "AI 视觉", "百度 OCR", "腾讯 OCR", "有道 OCR", "自定义 OCR"];
+    let mut sizes = Vec::new();
+    for label in ocr_labels {
+        let l = app
+            .screen()
+            .layout(&format!("role:button[{label}]"))?
+            .ok_or_else(|| format!("missing OCR tile {label}"))?;
+        assert!((l.bounds.size.height.0 - 52.0).abs() < 0.5);
+        sizes.push((l.bounds.size.width.0, l.bounds.origin.x.0, l.bounds.origin.y.0));
+    }
+    for &(w, _, _) in &sizes[1..] {
+        assert!((w - sizes[0].0).abs() < 1.1, "OCR tile widths differ: {sizes:?}");
+    }
+    assert!((sizes[3].2 - sizes[0].2) > 50.0 && (sizes[3].2 - sizes[4].2).abs() < 1.1);
+
+    // LaTeX 4+3 grid aligns columns on the same grid: equal widths and same x per column.
+    let mut row1_x = Vec::new();
+    for lbl in ["视觉大模型", "SimpleTex", "Mathpix", "离线基础"] {
+        let b = app.screen().layout(&format!("role:button[{lbl}]"))?.unwrap();
+        row1_x.push(b.bounds.origin.x.0);
+    }
+    for (idx, lbl) in ["Pix2Tex", "RapidLaTeX", "自定义"].into_iter().enumerate() {
+        let b = app.screen().layout(&format!("role:button[{lbl}]"))?.unwrap();
+        assert!((b.bounds.origin.x.0 - row1_x[idx]).abs() < 1.1, "{lbl} column x misaligned");
+        assert!(b.bounds.origin.y.0 > row1_x[0]); // second row sits below first row's y
+    }
+
+    // Click interactions update cfg and expose selected state.
+    app.press("role:button[百度 OCR]")?;
+    assert!(app.screen().selected("role:button[百度 OCR]")?);
+    assert!(!app.screen().selected("role:button[Apple 离线]")?);
+
+    let table_before = app.screen().selected("role:button[识别出表格]")?;
+    app.press("role:button[识别出表格]")?;
+    assert_eq!(app.screen().selected("role:button[识别出表格]")?, !table_before);
+
+    app.press("role:button[Mathpix]")?;
+    assert!(app.screen().selected("role:button[Mathpix]")?);
+
+    app.press("role:button[$行内$]")?;
+    app.wait_for("$E = mc^2$")?;
+
+    app.press("role:button[毛玻璃]")?;
+    assert!(app.screen().selected("role:button[毛玻璃]")?);
+    assert!(!app.screen().selected("role:button[马赛克]")?);
+    Ok(())
+}
+

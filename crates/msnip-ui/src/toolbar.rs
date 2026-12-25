@@ -175,7 +175,7 @@ pub fn compute_toolbar_placement(state: &ToolbarUiState) -> ToolbarPlacement {
 
     let main_w = main_bar_width(state);
     let main_h: f64 = 36.0;
-    let has_sub = state.active_tool.is_some();
+    let has_sub = state.has_subbar();
     let sub_h: f64 = if has_sub { 34.0 + 6.0 } else { 0.0 };
     let total_h = main_h + sub_h;
     let gap = 10.0;
@@ -225,7 +225,7 @@ pub fn compute_toolbar_placement_for_screen(
         return p;
     };
     let main_w = main_bar_width(state);
-    let has_sub = state.active_tool.is_some();
+    let has_sub = state.has_subbar();
     let total_h: f64 = 36.0 + if has_sub { 34.0 + 6.0 } else { 0.0 };
     let center = msnip_core::Point::new(p.left as f64 + main_w * 0.5, p.top as f64 + total_h * 0.5);
     if !sr.contains_point(center) {
@@ -248,7 +248,7 @@ pub fn toolbar_hit_rects(
     }
     let main_w = main_bar_width(state);
     let main_h: f64 = 36.0;
-    let has_sub = state.active_tool.is_some();
+    let has_sub = state.has_subbar();
     let sub_h: f64 = 34.0;
     let gap: f64 = 6.0;
     let pad: f64 = 4.0;
@@ -327,7 +327,7 @@ pub fn floating_dual_toolbar(
                 .child(when(
                     move || {
                         let s = ui_state.get();
-                        s.active_tool.is_some() && compute_toolbar_placement(&s).subbar_above
+                        s.has_subbar() && compute_toolbar_placement(&s).subbar_above
                     },
                     move || style_subbar(theme, ui_state),
                 ))
@@ -946,7 +946,7 @@ pub fn floating_dual_toolbar(
         .child(when(
             move || {
                 let s = ui_state.get();
-                s.active_tool.is_some() && !compute_toolbar_placement(&s).subbar_above
+                s.has_subbar() && !compute_toolbar_placement(&s).subbar_above
             },
             move || style_subbar(theme, ui_state),
         ))
@@ -956,6 +956,17 @@ pub fn floating_dual_toolbar(
 
 fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl IntoElement {
     let sync = move |next: ToolbarUiState| ui_state.set(next);
+    let text_input_ref = element_ref();
+    let last_focus_seq = stored(ui_state.get_untracked().text_focus_seq);
+    effect(move || {
+        let seq = ui_state.get().text_focus_seq;
+        if seq != last_focus_seq.get() {
+            last_focus_seq.replace(seq);
+            nsh_core::element::desktop::current_window().focus();
+            text_input_ref.focus();
+            text_input_ref.select_all();
+        }
+    });
 
     geek_card(theme, 8.0)
         .h(px(34.0))
@@ -1105,7 +1116,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
             },
         ))
         .child(when(
-            move || ui_state.get().active_tool == Some(ToolKind::Text),
+            move || ui_state.get().is_text_subbar(),
             move || {
                 view()
                     .flex_row()
@@ -1113,7 +1124,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                     .gap_1()
                     .child(toggle_label_button(
                         theme,
-                        None,
+                        Some(Icon::Type),
                         ButtonSize::Toolbar,
                         || "胶囊底".into(),
                         move || ui_state.get().text_capsule,
@@ -1121,90 +1132,150 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                     ))
                     .child(
                         input()
-                            .w(px(120.0))
+                            .element_ref(&text_input_ref)
+                            .test_id("annot-text-input")
+                            .w(px(176.0))
                             .h(px(24.0))
                             .px_2()
                             .rounded(px(5.0))
+                            .border_1()
+                            .border_color(move || {
+                                if ui_state.get().editing_text.is_some() {
+                                    to_hsla(theme.geek().accent)
+                                } else {
+                                    to_hsla(theme.geek().border)
+                                }
+                            })
                             .bg(move || to_hsla(theme.geek().input_bg))
                             .text_color(move || to_hsla(theme.geek().ink_primary))
                             .text_size(px(11.5))
-                            .placeholder("输入标注文字后点击画布")
-                            .value(move || ui_state.get().pending_text)
+                            .placeholder(move || {
+                                if ui_state.get().editing_text.is_some() {
+                                    "编辑选中文字…".to_owned()
+                                } else {
+                                    "输入文字后点击画布".to_owned()
+                                }
+                            })
+                            .select_text_on_focus(true)
+                            .value(move || {
+                                let s = ui_state.get();
+                                s.editing_text.unwrap_or(s.pending_text)
+                            })
                             .on_change(move |val: &str| {
-                                let next = CaptureSessionStore::global().write(|s| {
-                                    s.pending_text = val.to_owned();
-                                    s.ui_snapshot()
-                                });
+                                let next = CaptureSessionStore::global().update_text_content(val);
                                 sync(next);
                             }),
                     )
                     .child(bar_divider(theme))
+                    // Font size stepper for Text (replaces stroke-width dots)
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(icon_button(
+                                theme,
+                                ButtonVariant::Ghost,
+                                ButtonSize::IconToolbar,
+                                Icon::Minus,
+                                || "减小字号".into(),
+                                move || {
+                                    let fs = ui_state.get().text_font_size - 2.0;
+                                    sync(CaptureSessionStore::global().set_font_size(fs));
+                                },
+                            ))
+                            .child(
+                                text(move || {
+                                    format!("{}pt", ui_state.get().text_font_size.round() as i32)
+                                })
+                                .w(px(34.0))
+                                .text_center()
+                                .text_size(px(11.5))
+                                .text_color(move || to_hsla(theme.geek().ink_primary)),
+                            )
+                            .child(icon_button(
+                                theme,
+                                ButtonVariant::Ghost,
+                                ButtonSize::IconToolbar,
+                                Icon::Plus,
+                                || "增大字号".into(),
+                                move || {
+                                    let fs = ui_state.get().text_font_size + 2.0;
+                                    sync(CaptureSessionStore::global().set_font_size(fs));
+                                },
+                            ))
+                            .child(bar_divider(theme)),
+                    )
             },
         ))
-        // Stroke / Strength presets + `-`/`+`
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .child(icon_button(
-                    theme,
-                    ButtonVariant::Ghost,
-                    ButtonSize::IconToolbar,
-                    Icon::Minus,
-                    || "减小线宽".into(),
-                    move || {
-                        let w = ui_state.get().line_width - 1.0;
-                        sync(CaptureSessionStore::global().set_stroke(w));
-                    },
-                ))
-                .child(stroke_dot(
-                    theme,
-                    ui_state,
-                    AnnotationStyle::STROKE_PRESETS[0],
-                    5.0,
-                ))
-                .child(stroke_dot(
-                    theme,
-                    ui_state,
-                    AnnotationStyle::STROKE_PRESETS[1],
-                    8.0,
-                ))
-                .child(stroke_dot(
-                    theme,
-                    ui_state,
-                    AnnotationStyle::STROKE_PRESETS[2],
-                    11.0,
-                ))
-                .child(icon_button(
-                    theme,
-                    ButtonVariant::Ghost,
-                    ButtonSize::IconToolbar,
-                    Icon::Plus,
-                    || "增大线宽".into(),
-                    move || {
-                        let w = ui_state.get().line_width + 1.0;
-                        sync(CaptureSessionStore::global().set_stroke(w));
-                    },
-                ))
-                .child(
-                    text(move || format!("{}px", ui_state.get().line_width.round() as i32))
-                        .text_size(px(11.0))
-                        .text_color(move || to_hsla(theme.geek().ink_muted)),
-                ),
-        )
+        // Stroke / Strength presets + `-`/`+` (non-text tools)
+        .child(when(
+            move || !ui_state.get().is_text_subbar(),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(icon_button(
+                        theme,
+                        ButtonVariant::Ghost,
+                        ButtonSize::IconToolbar,
+                        Icon::Minus,
+                        || "减小线宽".into(),
+                        move || {
+                            let w = ui_state.get().line_width - 1.0;
+                            sync(CaptureSessionStore::global().set_stroke(w));
+                        },
+                    ))
+                    .child(stroke_dot(
+                        theme,
+                        ui_state,
+                        AnnotationStyle::STROKE_PRESETS[0],
+                        5.0,
+                    ))
+                    .child(stroke_dot(
+                        theme,
+                        ui_state,
+                        AnnotationStyle::STROKE_PRESETS[1],
+                        8.0,
+                    ))
+                    .child(stroke_dot(
+                        theme,
+                        ui_state,
+                        AnnotationStyle::STROKE_PRESETS[2],
+                        11.0,
+                    ))
+                    .child(icon_button(
+                        theme,
+                        ButtonVariant::Ghost,
+                        ButtonSize::IconToolbar,
+                        Icon::Plus,
+                        || "增大线宽".into(),
+                        move || {
+                            let w = ui_state.get().line_width + 1.0;
+                            sync(CaptureSessionStore::global().set_stroke(w));
+                        },
+                    ))
+                    .child(
+                        text(move || format!("{}px", ui_state.get().line_width.round() as i32))
+                            .text_size(px(11.0))
+                            .text_color(move || to_hsla(theme.geek().ink_muted)),
+                    )
+            },
+        ))
         // 6 MSnip Preset Colors + Eyedropper (`I`) when tool uses color
         .child(when(
             move || {
-                !matches!(
-                    ui_state.get().active_tool,
-                    Some(
-                        ToolKind::Mosaic
-                            | ToolKind::GaussianBlur
-                            | ToolKind::Eraser
-                            | ToolKind::Spotlight
+                ui_state.get().is_text_subbar()
+                    || !matches!(
+                        ui_state.get().active_tool,
+                        Some(
+                            ToolKind::Mosaic
+                                | ToolKind::GaussianBlur
+                                | ToolKind::Eraser
+                                | ToolKind::Spotlight
+                        )
                     )
-                )
             },
             move || {
                 view()

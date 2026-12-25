@@ -139,6 +139,13 @@ pub struct ToolbarUiState {
     pub line_width: f64,
     pub text_capsule: bool,
     pub pending_text: String,
+    /// Content of the currently selected Text annotation (`Some` only when the
+    /// selected annotation is a Text object); input binds to this for re-editing.
+    pub editing_text: Option<String>,
+    pub text_font_size: f64,
+    /// Incremented when canvas places or double-clicks a Text annotation and wants
+    /// the subbar input to grab focus and select its content.
+    pub text_focus_seq: u64,
     pub caliper_enabled: bool,
     pub auto_snap_enabled: bool,
     pub magnifier_enabled: bool,
@@ -179,6 +186,9 @@ impl Default for ToolbarUiState {
             line_width: 3.0,
             text_capsule: false,
             pending_text: String::from("标注文字"),
+            editing_text: None,
+            text_font_size: 18.0,
+            text_focus_seq: 0,
             caliper_enabled: false,
             auto_snap_enabled: true,
             magnifier_enabled: true,
@@ -189,6 +199,19 @@ impl Default for ToolbarUiState {
             cursor_hex: String::from("#000000"),
             fps: 60.0,
         }
+    }
+}
+
+impl ToolbarUiState {
+    /// Whether the subbar is currently in text editing mode (Text tool active, or
+    /// a Text annotation selected with no tool active).
+    pub fn is_text_subbar(&self) -> bool {
+        self.active_tool == Some(ToolKind::Text)
+            || (self.active_tool.is_none() && self.editing_text.is_some())
+    }
+
+    pub fn has_subbar(&self) -> bool {
+        self.active_tool.is_some() || self.editing_text.is_some()
     }
 }
 
@@ -219,6 +242,7 @@ pub struct CaptureSession {
     pub custom_color: Option<Rgba>,
     pub eyedropper_active: bool,
     pub pending_text: String,
+    pub text_focus_seq: u64,
     pub caliper_enabled: bool,
     pub auto_snap_enabled: bool,
     pub magnifier_enabled: bool,
@@ -264,6 +288,7 @@ impl CaptureSession {
             custom_color: None,
             eyedropper_active: false,
             pending_text: String::from("标注文字"),
+            text_focus_seq: 0,
             caliper_enabled: false,
             auto_snap_enabled: true,
             magnifier_enabled: true,
@@ -303,8 +328,30 @@ impl CaptureSession {
             .unwrap_or_else(|| ANNOTATION_PRESET_COLORS[self.color_index.min(5)])
     }
 
+    pub fn selected_text_index(&self) -> Option<usize> {
+        self.selected_annotation.filter(|&i| {
+            self.doc
+                .objects()
+                .get(i)
+                .is_some_and(|a| matches!(a.payload, AnnotationPayload::Text { .. }))
+        })
+    }
+
     pub fn ui_snapshot(&self) -> ToolbarUiState {
         let sel = self.selection.unwrap_or(Rect::ZERO);
+        let selected_text = self
+            .selected_text_index()
+            .and_then(|i| self.doc.objects().get(i));
+        let editing_text = selected_text.map(|a| match &a.payload {
+            AnnotationPayload::Text { content, .. } => content.clone(),
+            _ => unreachable!(),
+        });
+        let text_font_size = selected_text
+            .map(|a| a.style.font_size)
+            .unwrap_or(self.style.font_size);
+        let text_capsule = selected_text
+            .map(|a| a.style.text_capsule)
+            .unwrap_or(self.style.text_capsule);
         ToolbarUiState {
             revision: self.revision,
             frame_gen: self.frame_gen,
@@ -330,8 +377,11 @@ impl CaptureSession {
             custom_color: self.custom_color,
             eyedropper_active: self.eyedropper_active,
             line_width: self.style.line_width,
-            text_capsule: self.style.text_capsule,
+            text_capsule,
             pending_text: self.pending_text.clone(),
+            editing_text,
+            text_font_size,
+            text_focus_seq: self.text_focus_seq,
             caliper_enabled: self.caliper_enabled,
             auto_snap_enabled: self.auto_snap_enabled,
             magnifier_enabled: self.magnifier_enabled,
@@ -456,6 +506,7 @@ impl CaptureSessionStore {
             s.doc = AnnotationDocument::new();
             s.draft = None;
             s.selected_annotation = None;
+            s.text_focus_seq = 0;
             s.active_tool = None;
             s.eyedropper_active = false;
             s.frontmost_app_id = frontmost_app;
@@ -563,11 +614,131 @@ impl CaptureSessionStore {
 
     pub fn toggle_text_capsule(&self) -> ToolbarUiState {
         self.write(|s| {
-            s.style.text_capsule = !s.style.text_capsule;
-            let cap = s.style.text_capsule;
-            if let Some(sel) = s.selected_annotation {
-                s.doc
-                    .modify_with_history(sel, |ann| ann.style.text_capsule = cap);
+            if let Some(idx) = s.selected_text_index() {
+                let cap = !s
+                    .doc
+                    .objects()
+                    .get(idx)
+                    .map(|a| a.style.text_capsule)
+                    .unwrap_or(s.style.text_capsule);
+                s.style.text_capsule = cap;
+                s.doc.modify_with_history(idx, |ann| {
+                    ann.style.text_capsule = cap;
+                    if let AnnotationPayload::Text {
+                        content,
+                        measured_size,
+                        ..
+                    } = &mut ann.payload
+                    {
+                        *measured_size =
+                            msnip_render::measure_text(content, ann.style.font_size, cap);
+                    }
+                });
+            } else {
+                s.style.text_capsule = !s.style.text_capsule;
+            }
+            s.ui_snapshot()
+        })
+    }
+
+    pub fn set_font_size(&self, size: f64) -> ToolbarUiState {
+        self.write(|s| {
+            let fs = size.clamp(10.0, 96.0);
+            s.style.font_size = fs;
+            if let Some(idx) = s.selected_text_index() {
+                let (content, cap) = s
+                    .doc
+                    .objects()
+                    .get(idx)
+                    .and_then(|a| match &a.payload {
+                        AnnotationPayload::Text { content, .. } => {
+                            Some((content.clone(), a.style.text_capsule))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let sz = msnip_render::measure_text(&content, fs, cap);
+                s.doc.modify_with_history(idx, |ann| {
+                    ann.style.font_size = fs;
+                    if let AnnotationPayload::Text { measured_size, .. } = &mut ann.payload {
+                        *measured_size = sz;
+                    }
+                });
+            }
+            s.ui_snapshot()
+        })
+    }
+
+    /// Places a new Text annotation at `origin`, selects it and requests input focus
+    /// so the user can type immediately without touching toolbar buttons first.
+    pub fn place_text_at(&self, origin: Point) -> ToolbarUiState {
+        self.write(|s| {
+            let content = if s.pending_text.trim().is_empty() {
+                "标注文字".to_owned()
+            } else {
+                s.pending_text.clone()
+            };
+            let style = s.style;
+            let measured_size =
+                msnip_render::measure_text(&content, style.font_size, style.text_capsule);
+            let ann = Annotation::new(
+                AnnotationPayload::Text {
+                    origin,
+                    content,
+                    measured_size,
+                },
+                style,
+            );
+            s.doc.append(ann);
+            s.selected_annotation = Some(s.doc.len().saturating_sub(1));
+            s.text_focus_seq = s.text_focus_seq.wrapping_add(1);
+            s.ui_snapshot()
+        })
+    }
+
+    /// Selects an existing Text annotation to edit; `focus_input` also focuses and
+    /// selects the subbar input (double-click / explicit edit action).
+    pub fn edit_text_annotation(&self, index: usize, focus_input: bool) -> ToolbarUiState {
+        self.write(|s| {
+            if index < s.doc.len()
+                && let Some(ann) = s.doc.objects().get(index)
+                && matches!(ann.payload, AnnotationPayload::Text { .. })
+            {
+                s.style.font_size = ann.style.font_size;
+                s.style.text_capsule = ann.style.text_capsule;
+                s.selected_annotation = Some(index);
+                if focus_input {
+                    s.text_focus_seq = s.text_focus_seq.wrapping_add(1);
+                }
+            }
+            s.ui_snapshot()
+        })
+    }
+
+    /// Live-updates either the selected Text annotation's content (and its measured
+    /// bounds on the canvas) or the template text for the next placement.
+    pub fn update_text_content(&self, value: &str) -> ToolbarUiState {
+        self.write(|s| {
+            s.pending_text = value.to_owned();
+            if let Some(idx) = s.selected_text_index() {
+                let (font_size, capsule) = s
+                    .doc
+                    .objects()
+                    .get(idx)
+                    .map(|a| (a.style.font_size, a.style.text_capsule))
+                    .unwrap_or((s.style.font_size, s.style.text_capsule));
+                let sz = msnip_render::measure_text(value, font_size, capsule);
+                s.doc.modify_with_history(idx, |ann| {
+                    if let AnnotationPayload::Text {
+                        content,
+                        measured_size,
+                        ..
+                    } = &mut ann.payload
+                    {
+                        *content = value.to_owned();
+                        *measured_size = sz;
+                    }
+                });
             }
             s.ui_snapshot()
         })
@@ -717,9 +888,18 @@ impl CaptureSessionStore {
 
     /// Bakes current selection into a floating Desktop Pin window and records into history.
     pub fn bake_and_pin(&self) -> Result<(usize, u64, String), String> {
-        let selection_origin = self.read(|s| {
+        let (selection_origin, monitor_wh) = self.read(|s| {
             let sel = s.selection.unwrap_or_else(|| s.desktop.bounds_logical());
-            (sel.x, sel.y)
+            let (cx, cy) = (sel.mid_x(), sel.mid_y());
+            let mon = s
+                .desktop
+                .screens
+                .iter()
+                .map(|sc| &sc.geometry)
+                .find(|g| g.logical_rect().contains_point(Point::new(cx, cy)))
+                .map(|g| (g.logical_width, g.logical_height))
+                .unwrap_or((s.desktop.logical_width, s.desktop.logical_height));
+            ((sel.x, sel.y), mon)
         });
         let baked = self.read(|s| {
             let sel = s.selection.unwrap_or_else(|| s.desktop.bounds_logical());
@@ -756,11 +936,19 @@ impl CaptureSessionStore {
             .snapshot()
             .pin_glow_strength;
         let pad = crate::pin_pool::PIN_GLOW_PADDING as f64;
+        let initial_zoom = crate::pin_pool::pin_initial_fit_zoom(
+            baked.width,
+            baked.height,
+            baked.scale_factor,
+            monitor_wh.0,
+            monitor_wh.1,
+        );
         let (slot, rev) = crate::pin_pool::PinPoolStore::global().add_pin_at(
             baked,
             format!("贴图 {w}×{h}"),
             glow,
             Some((selection_origin.0 - pad, selection_origin.1 - pad)),
+            initial_zoom,
         );
         msnip_render::purge_text_caches();
         Ok((slot, rev, format!("已贴图 {w}×{h} px")))
@@ -1081,5 +1269,70 @@ mod tests {
         let image = store.bake_selection_image().expect("1x export");
         assert_eq!((image.width, image.height), (200, 100));
         assert_eq!(image.scale_factor, 1.0);
+    }
+
+    #[test]
+    fn placed_text_annotation_can_be_reselected_and_edited_live() {
+        let store = CaptureSessionStore {
+            inner: RwLock::new(CaptureSession::new()),
+            toolbar_hovered: AtomicBool::new(false),
+        };
+        store.write(|s| {
+            s.selection = Some(Rect::new(40.0, 40.0, 600.0, 400.0));
+        });
+        store.select_tool(Some(ToolKind::Text));
+
+        // Template input before placement does not target an annotation.
+        let pre = store.update_text_content("首段文字");
+        assert_eq!(pre.pending_text, "首段文字");
+        assert!(pre.editing_text.is_none());
+
+        // Placing text selects it and requests input focus/selection.
+        let placed = store.place_text_at(Point::new(120.0, 130.0));
+        assert_eq!(placed.editing_text.as_deref(), Some("首段文字"));
+        assert!(placed.has_subbar() && placed.is_text_subbar());
+        assert_eq!(placed.text_focus_seq, 1);
+        let idx = store.read(|s| s.selected_text_index().unwrap());
+        let w0 = store.read(|s| match s.doc.objects()[idx].payload {
+            AnnotationPayload::Text { measured_size, .. } => measured_size.width,
+            _ => 0.0,
+        });
+
+        // Typing in the input edits the existing annotation in place and re-measures.
+        let edited = store.update_text_content("修改后的文字内容明显更长");
+        assert_eq!(edited.editing_text.as_deref(), Some("修改后的文字内容明显更长"));
+        let w1 = store.read(|s| match &s.doc.objects()[idx].payload {
+            AnnotationPayload::Text { content, measured_size, .. } => {
+                assert_eq!(content, "修改后的文字内容明显更长");
+                measured_size.width
+            }
+            _ => 0.0,
+        });
+        assert!(w1 > w0 + 20.0);
+
+        // Font size and capsule updates also recompute measured bounds.
+        let fs_snap = store.set_font_size(32.0);
+        assert!((fs_snap.text_font_size - 32.0).abs() < 1e-6);
+        let expected_capsule_size = msnip_render::measure_text("修改后的文字内容明显更长", 32.0, true);
+        let cap_snap = store.toggle_text_capsule();
+        assert!(cap_snap.text_capsule);
+        store.read(|s| match &s.doc.objects()[idx].payload {
+            AnnotationPayload::Text { measured_size, .. } => {
+                assert!((measured_size.width - expected_capsule_size.width).abs() < 0.5);
+                assert!((measured_size.height - expected_capsule_size.height).abs() < 0.5);
+            }
+            _ => panic!("expected text payload"),
+        });
+
+        // Deselecting with no tool active hides the text subbar; undo reverts capsule toggle.
+        store.write(|s| {
+            s.selected_annotation = None;
+            s.active_tool = None;
+        });
+        let deselected = store.ui_snapshot();
+        assert!(deselected.editing_text.is_none());
+        assert!(!deselected.has_subbar());
+        store.undo();
+        assert!(!store.read(|s| s.doc.objects()[idx].style.text_capsule));
     }
 }
