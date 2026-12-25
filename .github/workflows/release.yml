@@ -88,3 +88,20 @@ jobs:
             fi
             gh release create "$tag" "${files[@]}" "${args[@]}"
           fi
+
+  dispatch-aur:
+    name: Dispatch AUR sync
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Trigger Sync AUR workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          gh workflow run aur.yml --repo "${{ github.repository }}" -f tag="v${version}"

@@ -1,0 +1,56 @@
+name: Sync AUR
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "GitHub Release tag to sync (e.g. v0.1.0); empty uses Cargo.toml version"
+        required: false
+        type: string
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aur-sync
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish msnip-rs-bin to AUR
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Publish package to AUR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${AUR_SSH_PRIVATE_KEY}" ]]; then
+            echo "::error::Secret AUR_SSH_PRIVATE_KEY is not configured. Add the private key matching the SSH public key on your AUR account."
+            exit 1
+          fi
+
+          tag="${INPUT_TAG:-${EVENT_TAG:-}}"
+          if [[ -z "$tag" ]]; then
+            version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            tag="v${version}"
+          fi
+          version="${tag#v}"
+
+          mkdir -p dist
+          gh release download "$tag" --repo "${{ github.repository }}" --pattern SHA256SUMS --dir dist --clobber
+          asset="msnip-rs-${version}-1-x86_64.pkg.tar.zst"
+          sha256="$(awk -v f="$asset" '$2 == f || $2 == "*"f {print $1}' dist/SHA256SUMS | head -n 1)"
+          if [[ ! "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::SHA-256 for ${asset} not found in SHA256SUMS of ${tag}"
+            exit 1
+          fi
+
+          VERSION="$version" SHA256="$sha256" ./scripts/publish-aur.sh

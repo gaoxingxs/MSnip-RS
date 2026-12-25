@@ -1,0 +1,27 @@
+# Maintainer: gaoxingxs <37356225+gaoxingxs@users.noreply.github.com>
+# Template rendered by scripts/publish-aur.sh (@VERSION@ and @SHA256@ are substituted).
+pkgname=msnip-rs-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc="Native screenshot, annotation, pinning, OCR and screen recording tool (prebuilt)"
+arch=('x86_64')
+url="https://github.com/gaoxingxs/MSnip-RS"
+license=('custom:PolyForm-Noncommercial-1.0.0')
+depends=('gtk4' 'glibc' 'gcc-libs')
+optdepends=(
+  'gtk4-layer-shell: Wayland layer-shell overlay support'
+  'grim: wlroots screenshot backend'
+  'wl-clipboard: Wayland clipboard integration'
+  'tesseract: OCR backend'
+  'zbar: barcode recognition backend'
+)
+provides=('msnip-rs')
+conflicts=('msnip-rs')
+options=('!strip')
+source=("https://github.com/gaoxingxs/MSnip-RS/releases/download/v${pkgver}/msnip-rs-${pkgver}-1-x86_64.pkg.tar.zst")
+sha256sums=('@SHA256@')
+
+package() {
+  tar --zstd -xf "${srcdir}/msnip-rs-${pkgver}-1-x86_64.pkg.tar.zst" -C "${pkgdir}" --no-same-owner
+  rm -f "${pkgdir}/.PKGINFO" "${pkgdir}/.MTREE"
+}
