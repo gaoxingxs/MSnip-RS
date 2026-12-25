@@ -130,9 +130,9 @@ pub fn settings_center_view(
                                 .flex_row()
                                 .items_center()
                                 .gap_1()
-                                .child(win_ctrl_btn(theme, Icon::Minus, "最小化", WindowControl::Minimize, false))
-                                .child(win_ctrl_btn(theme, Icon::Square, "最大化", WindowControl::Maximize, false))
-                                .child(win_ctrl_btn(theme, Icon::X, "关闭", WindowControl::Close, true)),
+                                .child(win_ctrl_btn(theme, Icon::Minus, "最小化", WindowControl::Minimize))
+                                .child(win_ctrl_btn(theme, Icon::Square, "最大化", WindowControl::Maximize))
+                                .child(win_ctrl_btn(theme, Icon::X, "关闭", WindowControl::Close)),
                         ),
                 ),
         )
@@ -218,16 +218,12 @@ fn win_ctrl_btn(
     glyph: Icon,
     label: &'static str,
     control: WindowControl,
-    danger: bool,
 ) -> impl IntoElement {
-    let variant = if danger {
-        ButtonVariant::Danger
-    } else {
-        ButtonVariant::Ghost
-    };
+    // Use Ghost like the other window controls: Danger's resting icon color is
+    // `on_accent` (white) on a clear background, which is invisible on light themes.
     icon_button(
         theme,
-        variant,
+        ButtonVariant::Ghost,
         ButtonSize::IconSmall,
         glyph,
         move || label.to_owned(),

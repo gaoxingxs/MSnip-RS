@@ -80,19 +80,56 @@ pub fn App() -> impl IntoElement {
 
     // When triggered from Settings or Top Shelf, hide MSnip's own UI first so it is
     // not captured in the frozen screenshot; Tray & Alt+A stay 0ms instant.
+    // Restore whichever window we hid once the capture overlay closes.
+    let restore_settings_after_capture = signal(false);
+    let restore_shelf_after_capture = signal(false);
     let trigger_capture_from_ui = move |use_live: bool| {
         let had_ui = use_live && (settings_open.get() || shelf_open.get());
         if had_ui {
-            settings_open.set(false);
-            shelf_open.set(false);
-            spawn(async move {
-                timer(Duration::from_millis(110)).await;
-                trigger_capture_instant(true);
+            if settings_open.get() {
+                restore_settings_after_capture.set(true);
+                settings_open.set(false);
+            }
+            if shelf_open.get() {
+                restore_shelf_after_capture.set(true);
+                shelf_open.set(false);
+            }
+            // `spawn` ties task cancellation to `Owner::current()`, which inside
+            // a button press is the view node that is about to be unmounted when
+            // Settings/Shelf closes. Spawn detached so hiding our UI never cancels
+            // the delayed capture itself.
+            Owner::detached().run(|| {
+                spawn(async move {
+                    timer(Duration::from_millis(110)).await;
+                    trigger_capture_instant(true);
+                });
             });
         } else {
             trigger_capture_instant(use_live);
         }
     };
+
+    let overlay_was_open = stored(false);
+    effect(move || {
+        let open = overlay_open.get();
+        if open != overlay_was_open.get() {
+            overlay_was_open.replace(open);
+            if !open {
+                // `untracked` clears the active effect listener so restoring the
+                // hidden windows does not write signals inside an effect's run.
+                untracked(|| {
+                    if restore_settings_after_capture.get() {
+                        restore_settings_after_capture.set(false);
+                        settings_open.set(true);
+                    }
+                    if restore_shelf_after_capture.get() {
+                        restore_shelf_after_capture.set(false);
+                        shelf_open.set(true);
+                    }
+                });
+            }
+        }
+    });
 
     // Auto-dismiss floating Toast HUD after the configured duration (default 2.0s).
     let toast_seq = stored(0u64);
