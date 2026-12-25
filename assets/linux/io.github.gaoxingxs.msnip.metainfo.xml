@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.gaoxingxs.msnip</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>PolyForm-Noncommercial-1.0.0</project_license>
+  <name>MSnip-RS</name>
+  <summary>Screenshot, annotation, pinning, OCR and screen recording tool</summary>
+  <description>
+    <p>MSnip-RS is a compact native desktop capture utility built with Pure Rust and Native Shell.</p>
+    <ul>
+      <li>Fullscreen and region capture with a pixel magnifier</li>
+      <li>Annotation, OCR, redaction and OCR-assisted pinning</li>
+      <li>Floating toolbar and system tray integration</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.gaoxingxs.msnip.desktop</launchable>
+  <url type="homepage">https://github.com/gaoxingxs/MSnip-RS</url>
+  <url type="bugtracker">https://github.com/gaoxingxs/MSnip-RS/issues</url>
+  <developer id="io.github.gaoxingxs">
+    <name>gaoxingxs</name>
+  </developer>
+  <provides>
+    <binary>msnip-app</binary>
+  </provides>
+  <categories>
+    <category>Graphics</category>
+    <category>Utility</category>
+  </categories>
+  <releases>
+    <release version="0.1.0" date="2026-12-25"/>
+  </releases>
+</component>

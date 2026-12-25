@@ -25,7 +25,7 @@ pub fn default_cache_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
         if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join("Library/Caches/top.xy.msnip");
+            return PathBuf::from(home).join("Library/Caches/io.github.gaoxingxs.msnip");
         }
     }
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")

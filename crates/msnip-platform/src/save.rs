@@ -84,22 +84,22 @@ pub fn quick_save_image(
 
 #[cfg(target_os = "linux")]
 const LINUX_DESKTOP_ICON_SVG: &str =
-    include_str!("../../../assets/icons/hicolor/scalable/apps/top.xy.msnip.svg");
+    include_str!("../../../assets/icons/hicolor/scalable/apps/io.github.gaoxingxs.msnip.svg");
 #[cfg(target_os = "linux")]
 const LINUX_SYMBOLIC_APP_ICON_SVG: &str =
-    include_str!("../../../assets/icons/hicolor/scalable/apps/top.xy.msnip-symbolic.svg");
+    include_str!("../../../assets/icons/hicolor/scalable/apps/io.github.gaoxingxs.msnip-symbolic.svg");
 #[cfg(target_os = "linux")]
 const LINUX_TRAY_IDLE_SVG: &str =
-    include_str!("../../../assets/icons/hicolor/scalable/status/top.xy.msnip-symbolic.svg");
+    include_str!("../../../assets/icons/hicolor/scalable/status/io.github.gaoxingxs.msnip-symbolic.svg");
 #[cfg(target_os = "linux")]
 const LINUX_TRAY_ACTIVE_SVG: &str =
-    include_str!("../../../assets/icons/hicolor/scalable/status/top.xy.msnip-tray-active.svg");
+    include_str!("../../../assets/icons/hicolor/scalable/status/io.github.gaoxingxs.msnip-tray-active.svg");
 #[cfg(target_os = "linux")]
 const LINUX_TRAY_RECORDING_SVG: &str =
-    include_str!("../../../assets/icons/hicolor/scalable/status/top.xy.msnip-tray-recording.svg");
+    include_str!("../../../assets/icons/hicolor/scalable/status/io.github.gaoxingxs.msnip-tray-recording.svg");
 #[cfg(target_os = "linux")]
 const LINUX_TRAY_MUTED_SVG: &str =
-    include_str!("../../../assets/icons/hicolor/scalable/status/top.xy.msnip-tray-muted.svg");
+    include_str!("../../../assets/icons/hicolor/scalable/status/io.github.gaoxingxs.msnip-tray-muted.svg");
 
 #[cfg(target_os = "linux")]
 fn write_if_changed(path: &std::path::Path, content: &str) -> Result<(), String> {
@@ -115,7 +115,7 @@ fn write_if_changed(path: &std::path::Path, content: &str) -> Result<(), String>
     Ok(())
 }
 
-/// Ensures `~/.local/share/applications/top.xy.msnip.desktop` and hicolor SVG icons
+/// Ensures `~/.local/share/applications/io.github.gaoxingxs.msnip.desktop` and hicolor SVG icons
 /// exist on Linux so desktop launchers, GNOME/KDE/Waybar trays, and
 /// `org.freedesktop.portal.GlobalShortcuts` activate cleanly.
 #[cfg(target_os = "linux")]

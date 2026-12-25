@@ -21,6 +21,41 @@ cargo test --workspace
 cargo run -p msnip-app
 ```
 
+## Packaging & Releases
+
+Linux packages are produced from the release binary by `scripts/package-linux.sh`:
+
+- `.deb` — Debian / Ubuntu
+- `.rpm` — Fedora / RHEL / openSUSE
+- `.pkg.tar.zst` — Arch Linux
+- `.AppImage` — distro-independent single file
+
+```bash
+# Build all Linux packages into dist/
+./scripts/package-linux.sh --formats deb,rpm,arch,appimage
+```
+
+The script needs `cargo`; RPM packaging needs `rpmbuild`, AppImage needs `appimagetool`
+(on `PATH` or via `APPIMAGETOOL=...`) plus `rsvg-convert` (or ImageMagick). Use
+`--no-build --binary target/debug/msnip-app` to package an already-built binary.
+Packages install `/usr/bin/msnip-app`, the `.desktop` entry, icons and AppStream
+metainfo. GTK 4.14+ is required at runtime.
+
+### CI & release workflow
+
+- `.github/workflows/ci.yml` runs `cargo test --workspace --locked` on pushes and
+  pull requests, plus a packaging smoke test for all four formats.
+- `.github/workflows/release.yml` runs on tags `v*` (or manually via
+  `workflow_dispatch`): it verifies the tag matches `Cargo.toml`'s version, tests,
+  builds all four packages, writes `SHA256SUMS` and publishes a GitHub Release.
+
+To cut a release, bump `version` in `Cargo.toml` (and `nsh.json`), commit, then:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
 ## License
 
 Non-commercial open source, aligned with [MSnip's PolyForm Noncommercial 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0/) boundaries.

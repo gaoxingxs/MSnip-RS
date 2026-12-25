@@ -1,6 +1,6 @@
 {
   "name": "MSnip",
-  "id": "top.xy.msnip",
+  "id": "io.github.gaoxingxs.msnip",
   "version": "0.1.0",
   "build": 1,
   "rust": "crates/msnip-app",

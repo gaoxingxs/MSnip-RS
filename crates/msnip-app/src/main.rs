@@ -128,8 +128,8 @@ fn main() -> impl std::process::Termination {
 
     #[cfg(target_os = "linux")]
     {
-        if let Err(err) = msnip_platform::ensure_linux_desktop_entry("top.xy.msnip") {
-            log::warn!("Could not write top.xy.msnip.desktop entry: {err}");
+        if let Err(err) = msnip_platform::ensure_linux_desktop_entry("io.github.gaoxingxs.msnip") {
+            log::warn!("Could not write io.github.gaoxingxs.msnip.desktop entry: {err}");
         }
         capture_linux::register_linux_capture();
         clipboard_linux::register_linux_clipboard();
@@ -168,7 +168,7 @@ fn main() -> impl std::process::Termination {
     app_opts.quit_mode = nsh_core::desktop::QuitMode::Explicit;
 
     let root = platform::Root::of::<msnip_ui::App>()
-        .app_id("top.xy.msnip")
+        .app_id("io.github.gaoxingxs.msnip")
         .capabilities(capabilities)
         .application(app_opts);
 
@@ -177,7 +177,7 @@ fn main() -> impl std::process::Termination {
         platform::AppOptions {
             title: "MSnip-RS".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
-            app_id: "top.xy.msnip".to_owned(),
+            app_id: "io.github.gaoxingxs.msnip".to_owned(),
             size: (860, 620),
             ..Default::default()
         },

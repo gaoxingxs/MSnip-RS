@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev pkg-config
+
+      - name: Run tests
+        run: cargo test --workspace --locked
+
+  package:
+    name: Package smoke test (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-4-dev pkg-config librsvg2-bin zstd rpm libarchive-tools binutils
+
+      - name: Install appimagetool
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL --retry 3 -o "$HOME/.local/bin/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x "$HOME/.local/bin/appimagetool"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build binary
+        run: cargo build -p msnip-app --locked
+
+      - name: Package all formats
+        run: |
+          ./scripts/package-linux.sh \
+            --no-build \
+            --binary target/debug/msnip-app \
+            --formats deb,rpm,arch,appimage
+
+      - name: Validate package metadata
+        run: |
+          echo "--- deb ---"
+          ar -t dist/*.deb
+          echo "--- rpm ---"
+          rpm -qip dist/*.rpm
+          rpm -qlp dist/*.rpm > rpm-files.txt
+          grep -qx /usr/bin/msnip-app rpm-files.txt
+          echo "--- arch ---"
+          bsdtar -tf dist/*.pkg.tar.zst > arch-files.txt
+          grep -qx usr/bin/msnip-app arch-files.txt
+          echo "--- appimage ---"
+          file dist/*.AppImage
+          ls -lh dist
