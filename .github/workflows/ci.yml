@@ -28,7 +28,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev pkg-config
+            libgtk-4-dev pkg-config tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim
 
       - name: Run tests
         run: cargo test --workspace --locked
@@ -47,7 +47,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libgtk-4-dev pkg-config librsvg2-bin zstd rpm libarchive-tools binutils
+            libgtk-4-dev pkg-config tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim librsvg2-bin zstd rpm libarchive-tools binutils
 
       - name: Install appimagetool
         run: |
