@@ -7,7 +7,7 @@ Native Rust rewrite of [MSnip](https://github.com/xy-tuoren/MSnip) built with **
 ## Architecture (M0 Prototype)
 
 - `crates/msnip-core`: 100% pure Rust, zero-OS-dependency algorithms (`Geometry`, `ResizeHandle`, `PixelCaliper`, `PixelSampler`, `VisualDetector`, `SnapSpring` critically damped 2nd-order spring, `AutoSnapPolicy` / `AutoSnapStickyTrail` / `AutoSnapHoverDwell`, exact `GeekPalette` & `UiPalette` design tokens).
-- `crates/msnip-platform`: Cross-platform display/session probe and screen capture abstraction (KDE `spectacle` / wlroots `grim` / deterministic synthetic high-DPI test scene).
+- `crates/msnip-platform`: Cross-platform display/session probe and screen capture abstraction (KDE KWin ScreenShot2 / `spectacle` / wlroots `grim` / `gnome-screenshot`; failures return explicit diagnostics with environment install guidance — never a fake scene. Synthetic high-DPI test scene is only reachable behind `MSNIP_DEV_TOOLS=1` developer menu / `--dev` flag).
 - `crates/msnip-ui`: Shared Pure-Rust NSH UI (`--template rust`, zero QuickJS): Carbon Dark / Daylight Porcelain × Classic / Frosted Acrylic (WGSL 1px Retina noise shader) / Liquid Glass (macOS 26+ native `GlassEffect` + WGSL refraction rim shader), M0 Workbench, Fullscreen Capture Overlay, Floating Toolbar, System Tray, and `Alt+A` Global Shortcut.
 - `crates/msnip-app`: Native desktop runner registering the `msnip.surface` `NativeComponent` (GTK 4 frame-clock VSync 60–120Hz frozen pixel canvas + `SnapSpring` + 4-way `PixelCaliper` + 15×7 pixel Magnifier Loupe) and runtime-optional `libgtk4-layer-shell.so.0` FFI probe.
 
@@ -39,7 +39,10 @@ The script needs `cargo`; RPM packaging needs `rpmbuild`, AppImage needs `appima
 (on `PATH` or via `APPIMAGETOOL=...`) plus `rsvg-convert` (or ImageMagick). Use
 `--no-build --binary target/debug/msnip-app` to package an already-built binary.
 Packages install `/usr/bin/msnip-app`, the `.desktop` entry, icons and AppStream
-metainfo. GTK 4.14+ is required at runtime.
+metainfo. GTK 4.14+ is required at runtime. Packages declare OCR and capture
+recommends/optdepends (`tesseract` + `chi_sim` Chinese pack + `zbar`/`zbar-tools`
+for QR/barcodes, `spectacle`/`grim`/`gnome-screenshot` for capture), and in-app
+「识别与隐私」/抓屏失败排障卡提供一键安装（pkexec 或终端）与复制命令引导。
 
 ### CI & release workflow
 

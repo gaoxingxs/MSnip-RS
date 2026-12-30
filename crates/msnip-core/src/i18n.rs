@@ -152,6 +152,10 @@ impl MSnipL10n {
             "常规" => "General",
             "快捷键" => "Shortcuts",
             "AI 与翻译" => "AI & Translate",
+            "识别与隐私" => "Recognition & Privacy",
+            "即将推出" => "Coming Soon",
+            "画布快捷键" => "Canvas Shortcuts",
+            "打码并复制图片" => "Redact & Copy Image",
             "关于" => "About",
             "外观与质感" => "Appearance & Surface",
             "界面外观" => "Appearance",
@@ -362,6 +366,8 @@ impl MSnipL10n {
             ("邮件", "郵件"),
             ("打开", "開啟"),
             ("应用", "套用"),
+            ("隐私", "隱私"),
+            ("即将", "即將"),
         ];
         let mut out = key.to_owned();
         for &(from, to) in PHRASES {

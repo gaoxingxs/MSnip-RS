@@ -2,43 +2,173 @@
 //! - 4-Tab Geek Settings Center (`WindowKind::Normal`)
 //! - Fullscreen Frozen Capture Overlay (`WindowKind::Overlay`, `WindowLevel::ScreenSaver`)
 //! - 98pt Compact Floating Top Shelf (`WindowKind::Panel`)
-//! - 8 On-Demand Floating Desktop Pin Windows (`WindowKind::Panel`)
-//! - System Tray + Global Shortcuts (`Alt+A` capture, `Alt+Q` top shelf, `Alt+T` toggle pins)
+//! - Dynamic on-demand Floating Desktop Pin Windows (`WindowKind::Panel`, keyed by pin id)
+//! - System Tray + Global Shortcuts (`Alt+A` capture, `Alt+Q` top shelf, `Alt+T` toggle pins,
+//!   `Alt+P` toggle pass-through of pin under pointer, `Alt+Shift+P` release all pass-through)
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use msnip_core::{AppConfig, TopShelfTriggerMode};
-use msnip_platform::{ConfigStore, DesktopEnvironmentInfo};
+use msnip_platform::{CaptureError, DesktopCapture, ConfigStore, DesktopEnvironmentInfo};
 use nsh_core::desktop::{
     DisplayId, QuitMode, TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes,
     WindowFrameStyle, WindowKind, WindowLevel, WindowMode, WindowPointerEvents,
 };
 use nsh_core::element::desktop::{
-    MenuItem, quit, register_global_shortcut, set_quit_mode, set_tray, tray, window as app_window,
+    MenuItem, WindowRef, current_window, quit, register_global_shortcut, set_quit_mode, set_tray,
+    tray, window as app_window,
 };
 use nsh_core::prelude::*;
-
-use std::time::Duration;
 
 /// Inline monochrome 22x22 M-viewfinder SVG template icon for the system tray.
 /// Automatically rasterized at 16/24/32px ARGB32 `IconPixmap` on Linux StatusNotifierItem
 /// (GNOME AppIndicator, KDE Plasma, Waybar, XFCE) and tinted white/black to match the panel.
 const MSNIP_TRAY_ICON_URI: &str = "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyMiIgaGVpZ2h0PSIyMiIgdmlld0JveD0iMCAwIDIyIDIyIiBmaWxsPSJub25lIj48cGF0aCBkPSJNMyA3VjVhMiAyIDAgMCAxIDItMmgyTTE1IDNoMmEyIDIgMCAwIDEgMiAydjJNMTkgMTV2MmEyIDIgMCAwIDEtMiAyaC0yTTcgMTlINWEyIDIgMCAwIDEtMi0ydi0yIiBzdHJva2U9IiMwMDAiIHN0cm9rZS13aWR0aD0iMiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+PHBhdGggZD0iTTcgMTVWNy41TDExIDEyTDE1IDcuNVYxNSIgc3Ryb2tlPSIjMDAwIiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPjwvc3ZnPg==";
 
-use crate::capture_session::{CaptureSessionStore, ToolbarUiState};
+static CAPTURE_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+use crate::capture_session::{
+    CaptureSessionStore, ToolbarUiState, developer_mode_enabled,
+};
 use crate::latex_panel::{LatexPanelState, latex_panel_window};
 use crate::ocr_panel::{
     OcrPanelState, SilentOcrToastState, ocr_dual_pane_window, silent_ocr_toast_window,
 };
-use crate::pin_pool::{PIN_POOL_SLOTS, PinPoolStore, pin_window_slot};
+use crate::pin_pool::{PinPoolStore, pin_window_slot};
 use crate::settings::{SettingsTab, settings_center_view};
 use crate::shelf::top_shelf_window;
 use crate::theme_bridge::{ThemeSignals, runtime_capabilities, to_hsla};
-use crate::toolbar::floating_dual_toolbar;
+use crate::toolbar::{floating_dual_toolbar, run_latex_flow, run_ocr_flow};
+
+#[derive(Clone, Copy)]
+struct CaptureResultSignals {
+    ui_state: Signal<ToolbarUiState>,
+    overlay_open: Signal<bool>,
+    toast_msg: Signal<Option<SharedString>>,
+    capture_error: Signal<Option<CaptureError>>,
+    settings_open: Signal<bool>,
+    shelf_open: Signal<bool>,
+    active_tab: Signal<SettingsTab>,
+    restore_settings_flag: Stored<bool>,
+    restore_shelf_flag: Stored<bool>,
+}
+
+fn window_is_hidden(slot: Stored<Option<WindowRef>>) -> bool {
+    slot.get()
+        .and_then(|w| untracked(|| w.state()))
+        .map(|s| !s.visible || s.minimized)
+        .unwrap_or(true)
+}
+
+fn apply_live_capture_result(res: Result<DesktopCapture, CaptureError>, sig: CaptureResultSignals) {
+    match res {
+        Ok(desktop) => {
+            let next = CaptureSessionStore::global().reset_with_desktop(desktop, None);
+            sig.capture_error.set(None);
+            sig.ui_state.set(next);
+            sig.overlay_open.set(true);
+        }
+        Err(err) => {
+            log::warn!("screen capture failed:\n{}", err.guidance_text());
+            let restore_shelf = sig.restore_shelf_flag.get();
+            sig.restore_settings_flag.replace(false);
+            sig.restore_shelf_flag.replace(false);
+            sig.toast_msg.set(Some(SharedString::from(err.short_message())));
+            sig.capture_error.set(Some(err));
+            // Open Settings on 常规 to show the full environment guidance card.
+            sig.settings_open.set(true);
+            sig.active_tab.set(SettingsTab::General);
+            if restore_shelf {
+                sig.shelf_open.set(true);
+            }
+        }
+    }
+}
+
+fn launch_background_capture(monitors: Vec<msnip_platform::ScreenGeometry>, sig: CaptureResultSignals) {
+    let req_id = CAPTURE_REQ_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    Owner::detached().run(|| {
+        spawn(async move {
+            let res = blocking(move || {
+                msnip_platform::capture_desktop_with_monitors(Some(monitors))
+            })
+            .await
+            .unwrap_or_else(|e| {
+                Err(CaptureError::new(format!("抓屏后台任务异常退出: {e}")))
+            });
+            if req_id != CAPTURE_REQ_SEQ.load(Ordering::Relaxed) {
+                return;
+            }
+            apply_live_capture_result(res, sig);
+        });
+    });
+}
+
+fn toggle_passthrough_under_cursor(
+    pin_rev: Signal<u64>,
+    pins_hidden: Signal<bool>,
+    toast_msg: Signal<Option<SharedString>>,
+) {
+    let pool = PinPoolStore::global();
+    // Prefer exact GDK surface under the mouse pointer; if pointer sits over a
+    // pass-through pin whose input region is empty (Wayland may not report it),
+    // fall back to the most recent pass-through pin so Alt+P always toggles back.
+    let target = msnip_platform::pin_slot_under_pointer()
+        .filter(|&s| pool.slot_item(s).is_some())
+        .or_else(|| pool.most_recent_passthrough_slot());
+    let Some(slot) = target else {
+        toast_msg.set(Some(SharedString::from(
+            "鼠标下方没有可切换穿透的贴图（将鼠标移到贴图上按 Alt+P）",
+        )));
+        return;
+    };
+    let (title, was_on) = pool
+        .slot_item(slot)
+        .map(|p| (p.title, p.ghost_mode))
+        .unwrap_or_else(|| ("贴图".to_owned(), false));
+    pool.toggle_ghost(slot);
+    pins_hidden.set(false);
+    pin_rev.set(pool.revision());
+    toast_msg.set(Some(SharedString::from(if was_on {
+        format!("已恢复「{title}」的鼠标交互")
+    } else {
+        format!("已对「{title}」开启鼠标穿透 · Alt+P 切回 / Alt+Shift+P 恢复全部")
+    })));
+}
+
+fn clear_all_passthrough(pin_rev: Signal<u64>, toast_msg: Signal<Option<SharedString>>) {
+    let (count, rev) = PinPoolStore::global().restore_all_passthrough();
+    pin_rev.set(rev);
+    toast_msg.set(Some(SharedString::from(if count > 0 {
+        format!("已解除 {count} 张贴图的鼠标穿透状态")
+    } else {
+        "当前没有处于鼠标穿透状态的贴图".to_owned()
+    })));
+}
+
+fn restore_recent_closed_pin(
+    pin_rev: Signal<u64>,
+    pins_hidden: Signal<bool>,
+    toast_msg: Signal<Option<SharedString>>,
+) {
+    let pool = PinPoolStore::global();
+    match pool.restore_last_closed() {
+        Some((_, rev, msg)) => {
+            pins_hidden.set(false);
+            pin_rev.set(rev);
+            toast_msg.set(Some(SharedString::from(msg)));
+        }
+        None => toast_msg.set(Some(SharedString::from("没有可恢复的已关闭贴图"))),
+    }
+}
 
 #[component]
 pub fn App() -> impl IntoElement {
     let initial_cfg = ConfigStore::global().snapshot();
     let cfg = signal(initial_cfg.clone());
     let theme = ThemeSignals::new(cfg);
+    let dev_mode = developer_mode_enabled();
 
     let settings_open = signal(true);
     let active_tab = signal(SettingsTab::General);
@@ -50,6 +180,7 @@ pub fn App() -> impl IntoElement {
     let history_rev = signal(1u64);
     let ui_state = signal(CaptureSessionStore::global().ui_snapshot());
     let toast_msg = signal(Option::<SharedString>::None);
+    let capture_error = signal(Option::<CaptureError>::None);
     let ocr_state = signal(OcrPanelState::default());
     let silent_ocr_toast = signal(SilentOcrToastState::default());
     let latex_state = signal(LatexPanelState::default());
@@ -65,47 +196,119 @@ pub fn App() -> impl IntoElement {
         cfg.get().language.resolve(sys.as_deref())
     };
 
-    let trigger_capture_instant = move |use_live: bool| {
-        let desktop = if use_live {
-            msnip_platform::capture_desktop()
-        } else {
-            msnip_platform::DesktopCapture::from_frame(msnip_platform::synthetic_demo_frame(
-                1440, 900,
-            ))
-        };
+    let restore_settings_after_capture = stored(false);
+    let restore_shelf_after_capture = stored(false);
+    let main_win_ref = stored(None::<WindowRef>);
+    let shelf_win_ref = stored(None::<WindowRef>);
+    let result_sig = CaptureResultSignals {
+        ui_state,
+        overlay_open,
+        toast_msg,
+        capture_error,
+        settings_open,
+        shelf_open,
+        active_tab,
+        restore_settings_flag: restore_settings_after_capture,
+        restore_shelf_flag: restore_shelf_after_capture,
+    };
+
+    // Live capture straight from tray / global hotkey: captures on a background
+    // worker thread (UI never blocks on D-Bus / spectacle / grim).
+    let trigger_capture_live = move || {
+        let monitors = msnip_platform::snapshot_monitors();
+        launch_background_capture(monitors, result_sig);
+    };
+
+    // Synthetic demo scene: ONLY reachable behind developer flag / developer menu.
+    let trigger_demo_capture = move || {
+        if !dev_mode {
+            toast_msg.set(Some(SharedString::from(
+                "合成测试场景仅在开发者模式（MSNIP_DEV_TOOLS=1）下开放",
+            )));
+            return;
+        }
+        let desktop = DesktopCapture::from_frame(msnip_platform::synthetic_demo_frame(1440, 900));
         let next = CaptureSessionStore::global().reset_with_desktop(desktop, None);
         ui_state.set(next);
         overlay_open.set(true);
     };
 
-    // When triggered from Settings or Top Shelf, hide MSnip's own UI first so it is
-    // not captured in the frozen screenshot; Tray & Alt+A stay 0ms instant.
-    // Restore whichever window we hid once the capture overlay closes.
-    let restore_settings_after_capture = signal(false);
-    let restore_shelf_after_capture = signal(false);
-    let trigger_capture_from_ui = move |use_live: bool| {
-        let had_ui = use_live && (settings_open.get() || shelf_open.get());
-        if had_ui {
-            if settings_open.get() {
-                restore_settings_after_capture.set(true);
-                settings_open.set(false);
+    // From Settings or Top Shelf: hide own UI, WAIT until GTK reports the windows
+    // actually invisible/unmounted, give compositor a settle frame, then capture
+    // in a background thread. Never captures our own still-visible settings window.
+    let trigger_capture_from_ui = move || {
+        let had_settings = settings_open.get_untracked();
+        let had_shelf = shelf_open.get_untracked();
+        if had_settings {
+            restore_settings_after_capture.replace(true);
+            settings_open.set(false);
+        }
+        if had_shelf {
+            restore_shelf_after_capture.replace(true);
+            shelf_open.set(false);
+        }
+        for slot in [main_win_ref, shelf_win_ref] {
+            if let Some(w) = slot.get() {
+                w.hide();
             }
-            if shelf_open.get() {
-                restore_shelf_after_capture.set(true);
-                shelf_open.set(false);
-            }
-            // `spawn` ties task cancellation to `Owner::current()`, which inside
-            // a button press is the view node that is about to be unmounted when
-            // Settings/Shelf closes. Spawn detached so hiding our UI never cancels
-            // the delayed capture itself.
-            Owner::detached().run(|| {
-                spawn(async move {
-                    timer(Duration::from_millis(110)).await;
-                    trigger_capture_instant(true);
+        }
+
+        let req_id = CAPTURE_REQ_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        Owner::detached().run(|| {
+            spawn(async move {
+                let mut hidden_ok = false;
+                for _ in 0..64 {
+                    if window_is_hidden(main_win_ref) && window_is_hidden(shelf_win_ref) {
+                        hidden_ok = true;
+                        break;
+                    }
+                    timer(Duration::from_millis(16)).await;
+                }
+                if !hidden_ok || !(window_is_hidden(main_win_ref) && window_is_hidden(shelf_win_ref)) {
+                    if req_id == CAPTURE_REQ_SEQ.load(Ordering::Relaxed) {
+                        let restore_shelf = restore_shelf_after_capture.get();
+                        restore_settings_after_capture.replace(false);
+                        restore_shelf_after_capture.replace(false);
+                        if had_settings {
+                            settings_open.set(true);
+                        }
+                        if restore_shelf {
+                            shelf_open.set(true);
+                        }
+                        toast_msg.set(Some(SharedString::from(
+                            "设置窗口未能及时隐藏，已取消本次抓屏以免截入界面",
+                        )));
+                    }
+                    return;
+                }
+                // Compositor settle: ensure the unmap has been presented in pixels.
+                timer(Duration::from_millis(50)).await;
+                if req_id != CAPTURE_REQ_SEQ.load(Ordering::Relaxed) {
+                    return;
+                }
+                // Main thread resumes after timer: snapshot GDK monitors safely here.
+                let monitors = msnip_platform::snapshot_monitors();
+                let res = blocking(move || {
+                    msnip_platform::capture_desktop_with_monitors(Some(monitors))
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    Err(CaptureError::new(format!("抓屏后台任务异常退出: {e}")))
                 });
+                if req_id != CAPTURE_REQ_SEQ.load(Ordering::Relaxed) {
+                    return;
+                }
+                apply_live_capture_result(res, result_sig);
             });
+        });
+    };
+
+    // Dispatcher passed to Settings Center (`true` = live capture, `false` = dev demo).
+    let trigger_capture = move |use_live: bool| {
+        if use_live {
+            trigger_capture_from_ui();
         } else {
-            trigger_capture_instant(use_live);
+            trigger_demo_capture();
         }
     };
 
@@ -119,11 +322,11 @@ pub fn App() -> impl IntoElement {
                 // hidden windows does not write signals inside an effect's run.
                 untracked(|| {
                     if restore_settings_after_capture.get() {
-                        restore_settings_after_capture.set(false);
+                        restore_settings_after_capture.replace(false);
                         settings_open.set(true);
                     }
                     if restore_shelf_after_capture.get() {
-                        restore_shelf_after_capture.set(false);
+                        restore_shelf_after_capture.replace(false);
                         shelf_open.set(true);
                     }
                 });
@@ -131,13 +334,19 @@ pub fn App() -> impl IntoElement {
         }
     });
 
-    // Auto-dismiss floating Toast HUD after the configured duration (default 2.0s).
+    // Auto-dismiss floating Toast HUD after the configured duration (default 2.0s;
+    // capture failure guidance stays longer so the user can read it).
     let toast_seq = stored(0u64);
     effect(move || {
         if toast_msg.get().is_some() {
             let seq = toast_seq.get().wrapping_add(1);
             toast_seq.replace(seq);
-            let ms = (cfg.get().toast_duration_seconds.clamp(0.8, 8.0) * 1000.0).round() as u64;
+            let base_ms = (cfg.get().toast_duration_seconds.clamp(0.8, 8.0) * 1000.0).round() as u64;
+            let is_error = toast_msg.get().is_some_and(|t| {
+                let s = t.as_str();
+                s.contains("失败") || s.contains("尚未") || s.contains("未安装") || s.contains("未打开")
+            });
+            let ms = if is_error { base_ms.max(4500) } else { base_ms };
             spawn(async move {
                 timer(Duration::from_millis(ms)).await;
                 if toast_seq.get() == seq {
@@ -168,33 +377,62 @@ pub fn App() -> impl IntoElement {
     set_quit_mode(QuitMode::Explicit);
 
     // System Tray with inline viewfinder template icon (left-click captures immediately; right-click opens menu)
+    let mut tray_items = vec![
+        MenuItem::new("区域截图 (Alt+A)").on_select(move || trigger_capture_live()),
+        MenuItem::separator(),
+        MenuItem::new("顶部暂存架 (Alt+Q)")
+            .on_select(move || shelf_open.update(|v| *v = !*v)),
+        MenuItem::new("显隐全部贴图 (Alt+T)")
+            .on_select(move || pins_hidden.update(|v| *v = !*v)),
+        MenuItem::new("切换鼠标下贴图穿透 (Alt+P)")
+            .on_select(move || toggle_passthrough_under_cursor(pin_rev, pins_hidden, toast_msg)),
+        MenuItem::new("解除全部贴图穿透 (Alt+Shift+P)")
+            .on_select(move || clear_all_passthrough(pin_rev, toast_msg)),
+        MenuItem::new("恢复最近关闭的贴图")
+            .on_select(move || restore_recent_closed_pin(pin_rev, pins_hidden, toast_msg)),
+        MenuItem::new("关闭全部贴图（可恢复）").on_select(move || {
+            let pool = PinPoolStore::global();
+            let n = pool.active_count();
+            pin_rev.set(pool.close_all());
+            if n > 0 {
+                toast_msg.set(Some(SharedString::from(
+                    "已关闭全部贴图 · 可用「恢复最近关闭的贴图」逐个找回",
+                )));
+            }
+        }),
+    ];
+    if dev_mode {
+        tray_items.insert(
+            1,
+            MenuItem::submenu(
+                "开发者",
+                [MenuItem::new("打开合成测试场景")
+                    .on_select(move || trigger_demo_capture())],
+            ),
+        );
+    }
+    tray_items.push(MenuItem::separator());
+    tray_items.push(MenuItem::new("偏好设置").on_select(move || settings_open.set(true)));
+    tray_items.push(MenuItem::new("退出 MSnip-RS").on_select(quit));
+
     set_tray(
         tray()
             .icon(MSNIP_TRAY_ICON_URI)
             .tooltip("MSnip-RS · 左键区域截图 / 右键菜单")
-            .on_click(move |_| trigger_capture_instant(true))
-            .menu([
-                MenuItem::new("区域截图 (Alt+A)").on_select(move || trigger_capture_instant(true)),
-                MenuItem::new("打开高分测试场景").on_select(move || trigger_capture_instant(false)),
-                MenuItem::separator(),
-                MenuItem::new("顶部暂存架 (Alt+Q)")
-                    .on_select(move || shelf_open.update(|v| *v = !*v)),
-                MenuItem::new("显隐全部贴图 (Alt+T)")
-                    .on_select(move || pins_hidden.update(|v| *v = !*v)),
-                MenuItem::new("关闭全部贴图").on_select(move || {
-                    pin_rev.set(PinPoolStore::global().close_all());
-                }),
-                MenuItem::separator(),
-                MenuItem::new("偏好设置").on_select(move || settings_open.set(true)),
-                MenuItem::new("退出 MSnip-RS").on_select(quit),
-            ]),
+            .on_click(move |_| trigger_capture_live())
+            .menu(tray_items),
     );
 
-    // Global Shortcuts (`Alt+A` capture, `Alt+Q` shelf, `Alt+T` toggle pins)
+    // Global Shortcuts
     if initial_cfg.hotkeys_enabled {
-        let cap_ans = register_global_shortcut("alt+a", move || trigger_capture_instant(true));
+        let cap_ans = register_global_shortcut("alt+a", move || trigger_capture_live());
         let _shelf_ans = register_global_shortcut("alt+q", move || shelf_open.update(|v| *v = !*v));
         let _pins_ans = register_global_shortcut("alt+t", move || pins_hidden.update(|v| *v = !*v));
+        let _pt_ans = register_global_shortcut("alt+p", move || {
+            toggle_passthrough_under_cursor(pin_rev, pins_hidden, toast_msg)
+        });
+        let _clear_pt_ans =
+            register_global_shortcut("alt+shift+p", move || clear_all_passthrough(pin_rev, toast_msg));
         spawn(async move {
             let ok = cap_ans.await;
             shortcut_status.set(if ok {
@@ -222,6 +460,7 @@ pub fn App() -> impl IntoElement {
         .open(settings_open)
         .on_open_change(move |e| settings_open.set(e.open))
         .content(move || {
+            let _ = main_win_ref.replace(Some(current_window()));
             settings_center_view(
                 theme,
                 cfg,
@@ -235,7 +474,9 @@ pub fn App() -> impl IntoElement {
                 pins_hidden,
                 shelf_open,
                 history_rev,
-                trigger_capture_from_ui,
+                trigger_capture,
+                dev_mode,
+                capture_error,
             )
         });
 
@@ -246,23 +487,17 @@ pub fn App() -> impl IntoElement {
         history_rev,
         pin_rev,
         toast_msg,
-        move || trigger_capture_from_ui(true),
+        move || trigger_capture_from_ui(),
         move || settings_open.set(true),
+        shelf_win_ref,
     );
 
     // 4) Non-focusing Floating Toast HUD (gives instant feedback even when Settings is closed)
     let toast_win = floating_toast_window(theme, toast_msg);
 
     // 4.5) M4 OCR Dual-Pane, Silent-Copy Progress Toast, and LaTeX Formula Panel
-    let ocr_win = ocr_dual_pane_window(theme, lang, ocr_state, toast_msg, move |matches| {
-        let style_pref = cfg.get().redaction_style;
-        let next = CaptureSessionStore::global().apply_sensitive_redactions(&matches, style_pref);
-        ui_state.set(next);
-        toast_msg.set(Some(SharedString::from(format!(
-            "已应用 {} 处敏感打码",
-            matches.len()
-        ))));
-    });
+    // OCR panel redaction is self-contained on its source crop and copies the redacted image.
+    let ocr_win = ocr_dual_pane_window(theme, lang, ocr_state, toast_msg);
     let silent_ocr_win = silent_ocr_toast_window(theme, lang, silent_ocr_toast, move || {
         ocr_state.update(|s| s.open = true);
     });
@@ -310,7 +545,7 @@ pub fn App() -> impl IntoElement {
             ));
         }
     }
-    // 5) 8 On-Demand Floating Desktop Pin Window Slots
+    // 5) Dynamic on-demand Floating Desktop Pin Windows keyed by pin id (no fixed cap of 8).
     root = root
         .child(shelf_win)
         .child(toast_win)
@@ -318,17 +553,17 @@ pub fn App() -> impl IntoElement {
         .child(silent_ocr_win)
         .child(latex_win);
     let edit_ui = signal(ToolbarUiState::default());
-    for slot in 0..PIN_POOL_SLOTS {
-        root = root.child(pin_window_slot(
-            slot,
-            theme,
-            cfg,
-            pin_rev,
-            pins_hidden,
-            edit_ui,
-            toast_msg,
-        ));
-    }
+    root = root.child(each(
+        move || {
+            pin_rev.get();
+            PinPoolStore::global().active_pin_entries()
+        },
+        |entry| entry.id,
+        move |entry, _| {
+            let slot = entry.get_untracked().slot;
+            pin_window_slot(slot, theme, cfg, pin_rev, pins_hidden, edit_ui, toast_msg)
+        },
+    ));
     root
 }
 
@@ -356,7 +591,7 @@ fn floating_toast_window(
         .id("toast-hud")
         .kind(WindowKind::Panel)
         .title("MSnip Toast")
-        .default_size(size(px(340.0), px(44.0)))
+        .default_size(size(px(560.0), px(64.0)))
         .attributes(attrs)
         .open(move || toast_msg.get().is_some())
         .content(move || {
@@ -368,13 +603,15 @@ fn floating_toast_window(
                 .bg(to_hsla(theme.geek().clear))
                 .child(
                     crate::theme_bridge::geek_card(theme, 10.0)
-                        .h(px(34.0))
+                        .min_h(px(36.0))
                         .px_4()
+                        .py_2()
                         .flex_row()
                         .items_center()
                         .justify_center()
                         .child(
                             text(move || toast_msg.get().unwrap_or_default())
+                                .w_full()
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(move || to_hsla(theme.geek().ink_primary)),
@@ -488,6 +725,19 @@ fn capture_overlay_view(
                 .on_native_event(move |ev: &NativeEvent| match ev.name.as_ref() {
                     "sync" => {
                         ui_state.set(CaptureSessionStore::global().ui_snapshot());
+                    }
+                    "ocr" => {
+                        // Canvas shortcut `T` (OCR) / `Shift+T` (LaTeX formula) arrives here.
+                        let shift = ev
+                            .data
+                            .get("shift")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if shift {
+                            run_latex_flow(overlay_open, latex_state, toast_msg);
+                        } else {
+                            run_ocr_flow(overlay_open, ocr_state, silent_ocr_toast, toast_msg);
+                        }
                     }
                     "close" => {
                         if let Some(msg) = ev.data.get("toast").and_then(|v| v.as_str()) {

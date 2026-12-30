@@ -7,7 +7,11 @@
 //! - Multi-barcode / QR semantic action cards (`ParsedBarcodePayload::suggested_actions`)
 //! - Silent-copy progress toast adding elapsed seconds after 2s + `"改看双栏"` button
 
-use msnip_core::config::AppConfig;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+
+use msnip_core::config::{AppConfig, RedactionStylePreference};
 use msnip_core::i18n::{MSnipL10n, ResolvedLanguage};
 use msnip_core::ocr::{
     BarcodeActionKind, DetectedBarcode, OCRAutoOpenPolicy, OCRAutoPresentation, OCRLayoutMode,
@@ -16,6 +20,9 @@ use msnip_core::ocr::{
 };
 use msnip_core::Size;
 use msnip_platform::OcrInstallGuidance;
+use msnip_render::{
+    NormalizedOrigin, RedactionMask, RedactionOptions, RgbaImage, redact_image,
+};
 use nsh_core::desktop::{
     TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrameStyle,
     WindowKind, WindowLevel, WindowPointerEvents,
@@ -38,6 +45,15 @@ pub enum OcrViewTab {
     Table,
 }
 
+static NEXT_OCR_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
+/// Keeps the last few OCR source crops keyed by id (out of `OcrPanelState`'s
+/// reactive `PartialEq` so equality checks never scan megabytes of pixels).
+static OCR_SOURCE_CROPS: OnceLock<RwLock<HashMap<u64, Arc<RgbaImage>>>> = OnceLock::new();
+
+fn ocr_source_crops() -> &'static RwLock<HashMap<u64, Arc<RgbaImage>>> {
+    OCR_SOURCE_CROPS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
 /// Complete reactive state for the Dual-Pane OCR Result Panel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OcrPanelState {
@@ -55,6 +71,10 @@ pub struct OcrPanelState {
     pub barcodes: Vec<DetectedBarcode>,
     pub parsed_barcodes: Vec<ParsedBarcodePayload>,
     pub install_guidance: Option<OcrInstallGuidance>,
+    /// Key into the side table holding the exact source crop pixels used for
+    /// OCR (lets redaction run directly on the OCR image without depending on
+    /// an open capture overlay or a possibly-replaced session).
+    pub source_crop_id: u64,
 }
 
 impl Default for OcrPanelState {
@@ -74,6 +94,7 @@ impl Default for OcrPanelState {
             barcodes: Vec::new(),
             parsed_barcodes: Vec::new(),
             install_guidance: None,
+            source_crop_id: 0,
         }
     }
 }
@@ -113,7 +134,84 @@ impl OcrPanelState {
             barcodes,
             parsed_barcodes,
             install_guidance: None,
+            source_crop_id: 0,
         }
+    }
+
+    /// Attaches the exact source crop pixels for self-contained one-click redaction.
+    pub fn with_source_crop(mut self, image: RgbaImage) -> Self {
+        let id = NEXT_OCR_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut map) = ocr_source_crops().write() {
+            map.insert(id, Arc::new(image));
+            // Bound side table to 8 recent crops.
+            while map.len() > 8 {
+                if let Some(min_key) = map.keys().copied().min() {
+                    map.remove(&min_key);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.source_crop_id = id;
+        self
+    }
+
+    pub fn source_image(&self) -> Option<Arc<RgbaImage>> {
+        if self.source_crop_id == 0 {
+            return None;
+        }
+        ocr_source_crops()
+            .read()
+            .ok()
+            .and_then(|map| map.get(&self.source_crop_id).cloned())
+    }
+
+    /// Bakes a freshly redacted image directly from this OCR result's source
+    /// pixels. Idempotent: repeated clicks never stack duplicate redactions.
+    pub fn redacted_image(&self, style_pref: RedactionStylePreference) -> Result<RgbaImage, String> {
+        if self.sensitive_matches.is_empty() {
+            return Err("没有检测到敏感字段".to_owned());
+        }
+        let src = self
+            .source_image()
+            .ok_or_else(|| "缺少本次识别的原图像素，请重新框选识别".to_owned())?;
+        let scale = src.scale_factor.max(1.0);
+        let mosaic_block_size = crate::capture_session::default_mosaic_block_size_pt(
+            msnip_platform::ConfigStore::global().snapshot().default_line_width,
+        );
+        let style = crate::capture_session::redaction_style_for(
+            style_pref,
+            mosaic_block_size,
+            scale,
+        );
+        let masks: Vec<RedactionMask> = self
+            .sensitive_matches
+            .iter()
+            .filter(|m| m.rect.width > 0.001 && m.rect.height > 0.001)
+            .map(|m| RedactionMask::normalized(m.rect, NormalizedOrigin::BottomLeft))
+            .collect();
+        let out = redact_image(
+            src.as_ref(),
+            &masks,
+            RedactionOptions {
+                style,
+                padding_px: (2.0 * scale).max(1.0),
+                corner_radius_px: (3.0 * scale).max(1.0),
+            },
+        );
+        Ok(out)
+    }
+
+    /// Applies redaction to the OCR source image and copies the finished image to
+    /// the system clipboard so the OCR panel's 打码 button has a concrete output.
+    pub fn redact_and_copy_image(&self, style_pref: RedactionStylePreference) -> Result<String, String> {
+        let img = self.redacted_image(style_pref)?;
+        let png = msnip_render::encode_png_bytes(&img).ok_or_else(|| "打码图片编码失败".to_owned())?;
+        msnip_platform::write_image_smart(png, None, true, false)?;
+        Ok(format!(
+            "已打码 {} 处敏感字段并复制图片到剪贴板（可直接粘贴）",
+            self.sensitive_matches.len()
+        ))
     }
 
     pub fn image_summary(&self) -> String {
@@ -241,12 +339,38 @@ fn sensitive_kind_badge(kind: SensitiveMatchKind) -> &'static str {
 }
 
 /// Dual-pane OCR comparison window (`WindowKind::Panel`).
+/// Spawns one-click redaction on the panel's own source crop off the UI thread
+/// and copies the resulting image to the clipboard.
+fn run_panel_redact_and_copy(
+    ocr_state: Signal<OcrPanelState>,
+    toast_msg: Signal<Option<SharedString>>,
+) {
+    let snapshot = ocr_state.get_untracked();
+    if snapshot.sensitive_matches.is_empty() {
+        toast_msg.set(Some(SharedString::from("未检测到敏感字段")));
+        return;
+    }
+    let style_pref = msnip_platform::ConfigStore::global().snapshot().redaction_style;
+    Owner::detached().run(|| {
+        spawn(async move {
+            let res = blocking(move || snapshot.redact_and_copy_image(style_pref)).await;
+            match res {
+                Ok(Ok(msg)) => {
+                    ocr_state.update(|s| s.redaction_overlay_enabled = true);
+                    toast_msg.set(Some(SharedString::from(msg)));
+                }
+                Ok(Err(err)) => toast_msg.set(Some(SharedString::from(format!("打码失败：{err}")))),
+                Err(err) => toast_msg.set(Some(SharedString::from(format!("打码任务失败：{err}")))),
+            }
+        });
+    });
+}
+
 pub fn ocr_dual_pane_window(
     theme: ThemeSignals,
     lang: impl Fn() -> ResolvedLanguage + Copy + 'static,
     ocr_state: Signal<OcrPanelState>,
     toast_msg: Signal<Option<SharedString>>,
-    on_apply_redaction: impl Fn(Vec<SensitiveBoxMatch>) + Copy + 'static,
 ) -> impl IntoElement {
     let mut tb = TitleBarOptions::default();
     tb.style = TitleBarStyle::Hidden;
@@ -392,25 +516,20 @@ pub fn ocr_dual_pane_window(
                                                     },
                                                 )),
                                         )
-                                        .child(pill_button(
-                                            theme,
-                                            move || {
-                                                let cnt = ocr_state.get().sensitive_matches.len();
-                                                let lbl = MSnipL10n::tr(lang(), "一键打码");
-                                                if cnt > 0 {
-                                                    format!("{lbl} ({cnt})")
-                                                } else {
-                                                    lbl
-                                                }
-                                            },
-                                            false,
-                                            move || {
-                                                let matches = ocr_state.get().sensitive_matches;
-                                                ocr_state.update(|s| s.toggle_redaction_overlay());
-                                                if !matches.is_empty() {
-                                                    on_apply_redaction(matches);
-                                                }
-                                            },
+                                        .child(when(
+                                            move || !ocr_state.get().sensitive_matches.is_empty(),
+                                            move || pill_button(
+                                                theme,
+                                                move || {
+                                                    let cnt = ocr_state.get().sensitive_matches.len();
+                                                    format!(
+                                                        "{} ({cnt})",
+                                                        MSnipL10n::tr(lang(), "打码并复制图片")
+                                                    )
+                                                },
+                                                false,
+                                                move || run_panel_redact_and_copy(ocr_state, toast_msg),
+                                            ),
                                         ))
                                         .child(primary_button(
                                             theme,
@@ -461,7 +580,6 @@ pub fn ocr_dual_pane_window(
                                                     lang,
                                                     ocr_state,
                                                     toast_msg,
-                                                    on_apply_redaction,
                                                 )),
                                         ),
                                 )
@@ -564,26 +682,52 @@ fn ocr_install_guidance_banner(
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(move || to_hsla(theme.geek().ink_primary)),
                 )
-                .child(primary_button(
-                    theme,
-                    move || {
-                        ocr_state
-                            .get()
-                            .install_guidance
-                            .map(|g| format!("复制 {} 安装命令", g.detected_platform))
-                            .unwrap_or_default()
-                    },
-                    move || {
-                        if let Some(cmd) = ocr_state
-                            .get_untracked()
-                            .install_guidance
-                            .map(|g| g.primary_command)
-                        {
-                            let _ = msnip_platform::write_text_clipboard(&cmd);
-                            toast_msg.set(Some(SharedString::from("已复制当前系统安装命令")));
-                        }
-                    },
-                )),
+                .child(
+                    view()
+                        .flex_row()
+                        .gap_2()
+                        .child(primary_button(
+                            theme,
+                            || "一键安装".to_owned(),
+                            move || {
+                                if let Some(cmd) = ocr_state
+                                    .get_untracked()
+                                    .install_guidance
+                                    .map(|g| g.primary_command)
+                                {
+                                    toast_msg.set(Some(SharedString::from(
+                                        "正在安装依赖，请在系统授权窗口确认（若用终端安装请稍候）…",
+                                    )));
+                                    spawn(async move {
+                                        let msg = match blocking(move || {
+                                            msnip_platform::install_packages_one_click(&cmd)
+                                        })
+                                        .await
+                                        {
+                                            Ok(res) => res.unwrap_or_else(|e| e),
+                                            Err(e) => format!("安装任务失败: {e}"),
+                                        };
+                                        toast_msg.set(Some(SharedString::from(msg)));
+                                    });
+                                }
+                            },
+                        ))
+                        .child(pill_button(
+                            theme,
+                            || "复制安装命令".to_owned(),
+                            false,
+                            move || {
+                                if let Some(cmd) = ocr_state
+                                    .get_untracked()
+                                    .install_guidance
+                                    .map(|g| g.primary_command)
+                                {
+                                    let _ = msnip_platform::write_text_clipboard(&cmd);
+                                    toast_msg.set(Some(SharedString::from("已复制当前系统安装命令")));
+                                }
+                            },
+                        )),
+                ),
         )
         .child(
             view()
@@ -661,7 +805,6 @@ fn ocr_left_sidebar(
     lang: impl Fn() -> ResolvedLanguage + Copy + 'static,
     ocr_state: Signal<OcrPanelState>,
     toast_msg: Signal<Option<SharedString>>,
-    on_apply_redaction: impl Fn(Vec<SensitiveBoxMatch>) + Copy + 'static,
 ) -> impl IntoElement {
     let sensitive_items = move || {
         ocr_state
@@ -734,13 +877,9 @@ fn ocr_left_sidebar(
                             )
                             .child(pill_button(
                                 theme,
-                                move || MSnipL10n::tr(lang(), "应用打码"),
+                                move || MSnipL10n::tr(lang(), "打码并复制图片"),
                                 true,
-                                move || {
-                                    let matches =
-                                        ocr_state.get_untracked().sensitive_matches;
-                                    on_apply_redaction(matches);
-                                },
+                                move || run_panel_redact_and_copy(ocr_state, toast_msg),
                             )),
                     )
                     .child(each(
@@ -1091,6 +1230,51 @@ mod tests {
 
         state.active_tab = OcrViewTab::Table;
         assert!(state.primary_clipboard_text().contains("| Name | Email |"));
+    }
+
+    #[test]
+    fn ocr_panel_redacted_image_autofill_uses_source_pixels_and_is_idempotent() {
+        // 200x100 white page with a dark "secret" stripe inside a box at top-left region.
+        let (w, h) = (200usize, 100usize);
+        let mut rgba = vec![245u8; w * h * 4];
+        for y in 30..48 {
+            for x in 40..120 {
+                let o = (y * w + x) * 4;
+                rgba[o] = 20;
+                rgba[o + 1] = 20;
+                rgba[o + 2] = 20;
+                rgba[o + 3] = 255;
+            }
+        }
+        for p in rgba.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+        let img = RgbaImage { width: w, height: h, scale_factor: 1.0, rgba };
+        // Vision bottom-left normalized box covering y=30..48 -> y_bottom = 1 - 48/100 = 0.52, h = 0.18
+        let m = SensitiveBoxMatch::new(
+            SensitiveMatchKind::ApiKey,
+            Rect::new(0.2, 0.52, 0.4, 0.18),
+            "secret",
+        );
+        let state = OcrPanelState::from_result(w as u32, h as u32, "test", Vec::new(), Vec::new(), vec![m])
+            .with_source_crop(img);
+        let a = state.redacted_image(RedactionStylePreference::AutoFill).unwrap();
+        let b = state.redacted_image(RedactionStylePreference::AutoFill).unwrap();
+        assert_eq!(a.rgba, b.rgba, "repeated redact is idempotent");
+        // Secret center (80, 39) must now be filled with surrounding white ~245, not dark secret or fallback.
+        let off = (39 * w + 80) * 4;
+        assert!(a.rgba[off] >= 235 && a.rgba[off + 1] >= 235, "got {}", a.rgba[off]);
+
+        // Without attached source image, redaction returns explicit error instead of a dead-end.
+        let bare = OcrPanelState::from_result(
+            w as u32,
+            h as u32,
+            "test",
+            Vec::new(),
+            Vec::new(),
+            state.sensitive_matches.clone(),
+        );
+        assert!(bare.redacted_image(RedactionStylePreference::AutoFill).is_err());
     }
 
     #[test]

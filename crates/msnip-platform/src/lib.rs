@@ -9,12 +9,24 @@ pub mod save;
 pub mod vision_worker;
 
 use msnip_core::{PixelSampler, Rect, RgbSampler};
-use std::sync::{Arc, OnceLock};
+use std::io::Read as _;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 type NativeCaptureHook = Box<dyn Fn() -> Option<CapturedFrame> + Send + Sync>;
-type NativeDesktopCaptureHook = Box<dyn Fn() -> Option<DesktopCapture> + Send + Sync>;
+type NativeDesktopCaptureHook = Box<
+    dyn Fn(Option<Vec<ScreenGeometry>>) -> Result<DesktopCapture, CaptureError> + Send + Sync,
+>;
+type MonitorSnapshotHook = Box<dyn Fn() -> Vec<ScreenGeometry> + Send + Sync>;
 static NATIVE_CAPTURE_HOOK: OnceLock<NativeCaptureHook> = OnceLock::new();
 static NATIVE_DESKTOP_CAPTURE_HOOK: OnceLock<NativeDesktopCaptureHook> = OnceLock::new();
+static MONITOR_SNAPSHOT_HOOK: OnceLock<MonitorSnapshotHook> = OnceLock::new();
+
+/// Serializes physical screen captures so overlapping hotkey/trigger calls never
+/// fight over temporary files or competing external capture processes.
+static CAPTURE_SERIAL_LOCK: Mutex<()> = Mutex::new(());
 
 /// Registers a fast OS-native single-frame screen capture backend.
 pub fn register_native_capture_hook(
@@ -24,11 +36,175 @@ pub fn register_native_capture_hook(
 }
 
 /// Registers a per-screen native capture backend (e.g. KWin ScreenShot2
-/// `CaptureScreen(name)` for every QScreen/GDK monitor).
+/// `CaptureScreen(name)` for every monitor). Receives an optional monitor
+/// geometry snapshot taken on the UI thread so GDK monitor enumeration never
+/// runs on a background worker thread.
 pub fn register_native_desktop_capture_hook(
-    hook: impl Fn() -> Option<DesktopCapture> + Send + Sync + 'static,
+    hook: impl Fn(Option<Vec<ScreenGeometry>>) -> Result<DesktopCapture, CaptureError>
+    + Send
+    + Sync
+    + 'static,
 ) {
     let _ = NATIVE_DESKTOP_CAPTURE_HOOK.set(Box::new(hook));
+}
+
+/// Registers a main-thread monitor geometry provider (GDK monitors are not
+/// thread-safe to enumerate off the UI thread).
+pub fn register_monitor_snapshot_hook(
+    hook: impl Fn() -> Vec<ScreenGeometry> + Send + Sync + 'static,
+) {
+    let _ = MONITOR_SNAPSHOT_HOOK.set(Box::new(hook));
+}
+
+/// Returns current monitor geometries. Must be called on the UI/main thread on
+/// platforms whose display APIs are main-thread-only (GDK).
+pub fn snapshot_monitors() -> Vec<ScreenGeometry> {
+    MONITOR_SNAPSHOT_HOOK
+        .get()
+        .map(|h| h())
+        .unwrap_or_default()
+}
+
+/// Explicit screen capture failure with environment guidance. Never carries a
+/// synthetic/demo frame in place of real pixels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureError {
+    pub reason: String,
+    pub details: Vec<String>,
+    pub hints: Vec<String>,
+    pub install_command: String,
+}
+
+impl CaptureError {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            details: Vec::new(),
+            hints: default_capture_hints(),
+            install_command: default_capture_install_command(),
+        }
+    }
+
+    pub fn with_details(mut self, details: Vec<String>) -> Self {
+        self.details = details;
+        self
+    }
+
+    /// Concise single-line summary for toast HUDs.
+    pub fn short_message(&self) -> String {
+        format!("抓屏失败：{}（已打开环境排障引导）", self.reason)
+    }
+
+    /// Full multi-line diagnostic + environment guidance text.
+    pub fn guidance_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("抓屏失败原因：{}\n", self.reason));
+        out.push_str(&format!(
+            "运行环境：OS={} · Session={} · Desktop={}\n",
+            std::env::consts::OS,
+            std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into()),
+            std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".into()),
+        ));
+        if !self.details.is_empty() {
+            out.push_str("\n各抓屏通道返回的错误：\n");
+            for d in &self.details {
+                out.push_str(&format!("  • {d}\n"));
+            }
+        }
+        out.push_str("\n环境排查与解决建议：\n");
+        for h in &self.hints {
+            out.push_str(&format!("  • {h}\n"));
+        }
+        if !self.install_command.is_empty() {
+            out.push_str(&format!("\n推荐安装抓屏工具命令：\n{}\n", self.install_command));
+        }
+        out
+    }
+}
+
+impl std::fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.guidance_text())
+    }
+}
+
+impl std::error::Error for CaptureError {}
+
+fn default_capture_hints() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+        let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+        let mut hints = Vec::new();
+        if session.eq_ignore_ascii_case("wayland") || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            hints.push(
+                "当前为 Wayland 会话：Wayland 默认禁止应用直接读取屏幕像素，需通过合成器截图接口（KDE KWin / wlroots grim）或系统截图工具完成。".to_owned(),
+            );
+        }
+        let d = desktop.to_ascii_uppercase();
+        if d.contains("KDE") {
+            hints.push(
+                "检测到 KDE Plasma：KWin ScreenShot2 接口若被禁用或超时，可安装 kde-spectacle / spectacle 后重试，或确认 KWin 未被第三方组件卡死。"
+                    .to_owned(),
+            );
+        } else if d.contains("GNOME") {
+            hints.push(
+                "检测到 GNOME：GNOME Wayland 不支持 grim；请安装 gnome-screenshot，或在系统设置中授予屏幕录制权限后重试。"
+                    .to_owned(),
+            );
+        } else if session.eq_ignore_ascii_case("wayland") {
+            hints.push(
+                "若为 Sway/Hyprland/wlroots 系合成器，请安装 grim；其他合成器可尝试 spectacle。"
+                    .to_owned(),
+            );
+        }
+        hints.push(
+            "若系统弹出「截图 / 屏幕录制」权限授权框，请点击允许；授权后若仍失败可注销重新登录。"
+                .to_owned(),
+        );
+        hints.push(
+            "也可用方式：切换到 X11 会话登录，或运行 `MSNIP_DEV_TOOLS=1` 后在开发者菜单打开合成测试场景做界面调试。"
+                .to_owned(),
+        );
+        hints
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        vec![
+            "当前平台的原生抓屏后端尚未接入（目前仅 Linux 实现了原生抓屏与剪贴板）。".to_owned(),
+            "macOS 可在「系统设置 → 隐私与安全性 → 屏幕录制」授权；Windows 需等待原生抓屏模块接入。"
+                .to_owned(),
+        ]
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn default_capture_install_command() -> String {
+    let os_rel = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let (family, _) = ocr_backends::detect_linux_distro_family_from_os_release(&os_rel);
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_uppercase();
+    let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+    let pkg = if desktop.contains("KDE") {
+        "spectacle"
+    } else if desktop.contains("GNOME") {
+        "gnome-screenshot"
+    } else if session.eq_ignore_ascii_case("wayland") || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        "grim"
+    } else {
+        "spectacle"
+    };
+    match family {
+        "arch" => format!("sudo pacman -S {pkg}"),
+        "debian" => format!("sudo apt update && sudo apt install -y {pkg}"),
+        "fedora" => format!("sudo dnf install -y {pkg}"),
+        "suse" => format!("sudo zypper install -y {pkg}"),
+        _ => format!("# 请使用发行版包管理器安装 {pkg}"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_capture_install_command() -> String {
+    String::new()
 }
 
 pub use clipboard::{
@@ -42,7 +218,8 @@ pub use ocr_backends::{
     LatexBackend, LatexBackendConfig, LatexEngineMode, LatexResult, MultiBarcodeEngine,
     OcrDependencyIssue, OcrEngineOutput, OcrInstallGuidance, OcrLineGroup, OcrPlatformInstallItem,
     OcrWordObservation, OpenAiVisionConfig, TesseractConfig, TesseractPipeEngine, TesseractStatus,
-    detect_ocr_install_guidance, probe_ocr_dependency_guidance,
+    binary_in_path, detect_ocr_install_guidance, install_packages_one_click,
+    probe_ocr_dependency_guidance,
 };
 pub use save::{
     default_save_directory, ensure_linux_desktop_entry, local_timestamp_parts, quick_save_image,
@@ -140,7 +317,12 @@ impl DesktopCapture {
             .map(|s| s.geometry.logical_y + s.geometry.logical_height)
             .fold(f64::NEG_INFINITY, f64::max);
         if screens.is_empty() {
-            return Self::from_frame(synthetic_demo_frame(1440, 900));
+            return Self {
+                screens: Vec::new(),
+                logical_width: 1.0,
+                logical_height: 1.0,
+                source_label: "Empty Capture".into(),
+            };
         }
         for s in &mut screens {
             s.geometry.logical_x -= min_x;
@@ -366,97 +548,370 @@ impl DesktopEnvironmentInfo {
     }
 }
 
-/// Captures the current screen into an RGBA buffer.
-///
-/// Order of preference on Linux:
-/// 1. Registered native hook (e.g. `org.kde.KWin.ScreenShot2` D-Bus pipe, ~25–40ms)
-/// 2. `spectacle -b -n -m -o <tmp.ppm>` / PNG fallback
-/// 3. `grim` on wlroots compositors
-/// 4. Deterministic synthetic scene fallback
-pub fn capture_primary_screen() -> CapturedFrame {
-    if let Some(hook) = NATIVE_CAPTURE_HOOK.get()
-        && let Some(frame) = hook()
-    {
-        return frame;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(frame) = try_linux_cli_capture() {
-            return frame;
-        }
-    }
-    synthetic_demo_frame(1440, 900)
+fn frame_is_valid(frame: &CapturedFrame) -> bool {
+    frame.width > 0
+        && frame.height > 0
+        && frame
+            .width
+            .checked_mul(frame.height)
+            .and_then(|n| n.checked_mul(4))
+            .is_some_and(|need| frame.rgba.len() >= need)
 }
 
-/// Captures every display into a virtual desktop. Prefers the per-screen native
-/// hook; falls back to a single-frame capture wrapped as one screen.
-pub fn capture_desktop() -> DesktopCapture {
-    if let Some(hook) = NATIVE_DESKTOP_CAPTURE_HOOK.get()
-        && let Some(desktop) = hook()
-    {
-        return desktop;
-    }
+/// Captures the current screen into an RGBA buffer, returning explicit guidance
+/// on failure. Never silently substitutes a synthetic demo scene.
+pub fn capture_primary_screen() -> Result<CapturedFrame, CaptureError> {
+    let _serial = CAPTURE_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(hook) = NATIVE_CAPTURE_HOOK.get()
         && let Some(frame) = hook()
+        && frame_is_valid(&frame)
     {
-        return DesktopCapture::from_frame(frame);
+        return Ok(frame);
     }
     #[cfg(target_os = "linux")]
     {
-        if let Some(frame) = try_linux_cli_capture() {
-            return DesktopCapture::from_frame(frame);
+        return try_linux_cli_capture(None)
+            .and_then(|desktop| {
+                desktop
+                    .screens
+                    .into_iter()
+                    .next()
+                    .map(|sc| sc.frame)
+                    .ok_or_else(|| vec!["抓屏结果不含显示器帧".to_owned()])
+            })
+            .map_err(|errs| {
+                CaptureError::new("主屏原生抓屏与命令行抓屏工具均失败").with_details(errs)
+            });
+    }
+    #[allow(unreachable_code)]
+    Err(CaptureError::new("当前平台未接入原生抓屏后端"))
+}
+
+type PointerPinHook = Box<dyn Fn() -> Option<usize> + Send + Sync>;
+static POINTER_PIN_HOOK: OnceLock<PointerPinHook> = OnceLock::new();
+
+/// Registers a platform hook returning the pin slot index directly under the
+/// mouse pointer (used by the global click-through toggle shortcut).
+pub fn register_pointer_pin_hook(hook: impl Fn() -> Option<usize> + Send + Sync + 'static) {
+    let _ = POINTER_PIN_HOOK.set(Box::new(hook));
+}
+
+/// Returns the slot of the interactive pin under the pointer, if known.
+pub fn pin_slot_under_pointer() -> Option<usize> {
+    POINTER_PIN_HOOK.get().and_then(|h| h())
+}
+
+/// Captures every display into a virtual desktop on the calling thread. Callers
+/// on the UI thread must dispatch this to a worker thread (`blocking`) and pass
+/// a monitor snapshot from `snapshot_monitors()`.
+pub fn capture_desktop() -> Result<DesktopCapture, CaptureError> {
+    capture_desktop_with_monitors(None)
+}
+
+/// Captures every display into a virtual desktop with an optional UI-thread
+/// monitor geometry snapshot (used for logical coordinate mapping on background
+/// threads without touching GDK off the main thread).
+pub fn capture_desktop_with_monitors(
+    monitors: Option<Vec<ScreenGeometry>>,
+) -> Result<DesktopCapture, CaptureError> {
+    let _serial = CAPTURE_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut failures = Vec::new();
+
+    if let Some(hook) = NATIVE_DESKTOP_CAPTURE_HOOK.get() {
+        match hook(monitors.clone()) {
+            Ok(desktop)
+                if !desktop.screens.is_empty()
+                    && desktop.screens.iter().all(|s| frame_is_valid(&s.frame)) =>
+            {
+                return Ok(desktop);
+            }
+            Ok(_) => failures.push("原生多屏抓屏钩子返回了空屏幕或无效像素缓冲".to_owned()),
+            Err(err) => failures.push(format!("原生抓屏钩子：{}", err.reason)),
         }
     }
-    DesktopCapture::from_frame(synthetic_demo_frame(1440, 900))
+    if let Some(hook) = NATIVE_CAPTURE_HOOK.get()
+        && let Some(frame) = hook()
+        && frame_is_valid(&frame)
+    {
+        return Ok(DesktopCapture::from_frame(frame));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match try_linux_cli_capture(monitors.as_deref()) {
+            Ok(desktop) => return Ok(desktop),
+            Err(errs) => failures.extend(errs),
+        }
+        return Err(
+            CaptureError::new("所有系统抓屏方式均失败，未生成任何画面").with_details(failures),
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err(CaptureError::new("当前平台尚未接入原生抓屏后端（仅 Linux 已接通）"))
+}
+
+/// Runs an external command with a hard timeout, draining stderr on a helper
+/// thread (so a chatty process never deadlocks on a full pipe buffer) and killing
+/// the child on timeout. Returns `(exit_code, trimmed_stderr)`.
+fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(Option<i32>, String), String> {
+    #[cfg(unix)]
+    use std::os::unix::process::CommandExt as _;
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    // Isolate in a process group so timeout termination also reaches forked
+    // grandchildren instead of leaving them behind.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动 {program}: {e}"))?;
+
+    let kill_tree = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        unsafe {
+            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let stderr_reader = child.stderr.take().map(|mut stderr_pipe| {
+        let sink = Arc::clone(&stderr_buf);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 2048];
+            loop {
+                match stderr_pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = sink.lock() {
+                            let remain = 8192usize.saturating_sub(guard.len());
+                            if remain > 0 {
+                                guard.extend_from_slice(&chunk[..n.min(remain)]);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = done_tx.send(());
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status.code()),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    kill_tree(&mut child);
+                    break Err(format!(
+                        "{program} 执行超时（超过 {}ms），已终止进程",
+                        timeout.as_millis()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(15).min(deadline.saturating_duration_since(now)));
+            }
+            Err(e) => {
+                kill_tree(&mut child);
+                break Err(format!("等待 {program} 退出失败: {e}"));
+            }
+        }
+    };
+
+    // Never block indefinitely on `join()`: a surviving descendant may still hold
+    // the stderr write end open even after the direct child exits. Give the reader
+    // a brief grace period to drain and finish, otherwise detach it.
+    if let Some(handle) = stderr_reader {
+        if done_rx.recv_timeout(Duration::from_millis(200)).is_ok() {
+            let _ = handle.join();
+        }
+    }
+    let stderr = stderr_buf
+        .lock()
+        .map(|g| String::from_utf8_lossy(&g).trim().to_string())
+        .unwrap_or_default();
+    exit_code.map(|code| (code, stderr))
 }
 
 #[cfg(target_os = "linux")]
-fn try_linux_cli_capture() -> Option<CapturedFrame> {
-    use std::process::Command;
-    let pid = std::process::id();
-    let tmp_ppm = std::env::temp_dir().join(format!("msnip-cap-{pid}.ppm"));
-    let tmp_png = std::env::temp_dir().join(format!("msnip-cap-{pid}.png"));
-    let ppm_str = tmp_ppm.to_string_lossy().to_string();
-    let png_str = tmp_png.to_string_lossy().to_string();
+struct TempCapturePath(std::path::PathBuf);
 
-    // 1) Fast path on KDE Plasma Wayland: active monitor (`-m`) as uncompressed PPM (zero PNG encode/decode overhead)
-    let _ = std::fs::remove_file(&tmp_ppm);
-    if Command::new("spectacle")
-        .args(["-b", "-n", "-m", "-o", &ppm_str])
-        .output()
-        .is_ok_and(|o| o.status.success() && tmp_ppm.exists())
-    {
-        let decoded = decode_ppm_rgba(&tmp_ppm, "spectacle");
-        let _ = std::fs::remove_file(&tmp_ppm);
-        if decoded.is_some() {
-            return decoded;
-        }
+#[cfg(target_os = "linux")]
+impl Drop for TempCapturePath {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
-    let _ = std::fs::remove_file(&tmp_ppm);
+}
 
-    // 2) Fallback PNG paths: KDE Spectacle (active monitor, then full), then grim (wlroots)
-    let candidates: &[(&str, &[&str])] = &[
-        ("spectacle", &["-b", "-n", "-m", "-o", &png_str]),
-        ("spectacle", &["-b", "-n", "-f", "-o", &png_str]),
-        ("grim", &[&png_str]),
+#[cfg(target_os = "linux")]
+fn try_linux_cli_capture(
+    monitors: Option<&[ScreenGeometry]>,
+) -> Result<DesktopCapture, Vec<String>> {
+    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp_ppm = TempCapturePath(
+        std::env::temp_dir().join(format!("msnip-cap-{}-{id}.ppm", std::process::id())),
+    );
+    let tmp_png = TempCapturePath(
+        std::env::temp_dir().join(format!("msnip-cap-{}-{id}.png", std::process::id())),
+    );
+    let ppm_str = tmp_ppm.0.to_string_lossy().to_string();
+    let png_str = tmp_png.0.to_string_lossy().to_string();
+
+    let overall_deadline = Instant::now() + Duration::from_secs(5);
+    let mut errors: Vec<String> = Vec::new();
+
+    // (binary, args, is_ppm, timeout_ms)
+    let candidates: Vec<(&str, Vec<&str>, bool, u64)> = vec![
+        ("spectacle", vec!["-b", "-n", "-m", "-o", &ppm_str], true, 2500),
+        ("spectacle", vec!["-b", "-n", "-m", "-o", &png_str], false, 2500),
+        ("spectacle", vec!["-b", "-n", "-f", "-o", &png_str], false, 2500),
+        ("grim", vec![&png_str], false, 2000),
+        ("gnome-screenshot", vec!["-f", &png_str], false, 2500),
     ];
 
-    for (bin, args) in candidates {
-        let _ = std::fs::remove_file(&tmp_png);
-        let ok = Command::new(bin)
-            .args(*args)
-            .output()
-            .is_ok_and(|o| o.status.success() && tmp_png.exists());
-        if ok {
-            let decoded = decode_png_rgba(&tmp_png, bin);
-            let _ = std::fs::remove_file(&tmp_png);
-            if decoded.is_some() {
-                return decoded;
+    let mut timed_out_bins: Vec<&str> = Vec::new();
+    for (bin, args, is_ppm, budget_ms) in candidates {
+        if timed_out_bins.contains(&bin) {
+            continue;
+        }
+        let now = Instant::now();
+        if now >= overall_deadline {
+            errors.push("CLI 抓屏总预算超时（5s），已停止继续尝试外部命令".to_owned());
+            break;
+        }
+        let budget = Duration::from_millis(budget_ms)
+            .min(overall_deadline.saturating_duration_since(now));
+        let path = if is_ppm { &tmp_ppm.0 } else { &tmp_png.0 };
+        let _ = std::fs::remove_file(path);
+
+        match run_command_with_timeout(bin, &args, budget) {
+            Ok((Some(0), stderr)) => {
+                let decoded = if is_ppm {
+                    decode_ppm_rgba(path, bin)
+                } else {
+                    decode_png_rgba(path, bin)
+                };
+                if let Some(mut frame) = decoded.filter(frame_is_valid) {
+                    // Map CLI pixels onto the UI-thread snapshot's logical geometry
+                    // when there is a single display so HiDPI logical coords match overlays.
+                    let desktop = if let Some(m) =
+                        monitors.and_then(|ms| (ms.len() == 1).then(|| &ms[0]))
+                            .filter(|m| m.logical_width > 1.0)
+                    {
+                        let scale = (frame.width as f64 / m.logical_width).max(1.0);
+                        frame.scale_factor = scale;
+                        DesktopCapture::from_screen_captures(vec![ScreenCapture {
+                            geometry: m.clone(),
+                            frame,
+                        }])
+                    } else {
+                        DesktopCapture::from_frame(frame)
+                    };
+                    return Ok(desktop);
+                }
+                errors.push(format!(
+                    "{bin} 退出码为 0，但输出文件缺失或解码失败{}",
+                    if stderr.is_empty() {
+                        String::new()
+                    } else {
+                        format!("（stderr: {stderr}）")
+                    }
+                ));
+            }
+            Ok((code, stderr)) => {
+                errors.push(format!(
+                    "{bin} 退出码 {:?}{}",
+                    code,
+                    if stderr.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {stderr}")
+                    }
+                ));
+            }
+            Err(err) => {
+                if err.contains("超时") {
+                    timed_out_bins.push(bin);
+                }
+                errors.push(err);
             }
         }
     }
-    let _ = std::fs::remove_file(&tmp_png);
-    None
+    Err(errors)
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn cli_timeout_kills_sleeping_process_and_reports_exit_codes() {
+        let t0 = Instant::now();
+        let err = run_command_with_timeout("/bin/sh", &["-c", "sleep 5"], Duration::from_millis(200))
+            .expect_err("sleeping process must time out");
+        assert!(t0.elapsed() < Duration::from_secs(2), "timeout took too long: {:?}", t0.elapsed());
+        assert!(err.contains("超时"), "unexpected timeout message: {err}");
+
+        let (code, stderr) = run_command_with_timeout(
+            "/bin/sh",
+            &["-c", "echo boom-err >&2; exit 7"],
+            Duration::from_secs(2),
+        )
+        .expect("sh should spawn");
+        assert_eq!(code, Some(7));
+        assert!(stderr.contains("boom-err"));
+
+        let missing = run_command_with_timeout(
+            "/nonexistent/msnip-capture-binary",
+            &[],
+            Duration::from_millis(200),
+        );
+        assert!(missing.is_err());
+    }
+
+    #[test]
+    fn cli_timeout_is_not_extended_by_grandchild_holding_stderr() {
+        // Compound shell command forks rather than exec'ing `sleep`; a background
+        // child also survives normal parent exit while inheriting stderr.
+        let t0 = Instant::now();
+        let err = run_command_with_timeout(
+            "/bin/sh",
+            &["-c", "sleep 5; echo done"],
+            Duration::from_millis(200),
+        )
+        .expect_err("compound sleep must time out");
+        assert!(t0.elapsed() < Duration::from_secs(2), "timeout blocked on reader: {:?}", t0.elapsed());
+        assert!(err.contains("超时"));
+
+        let t1 = Instant::now();
+        let (code, _) = run_command_with_timeout(
+            "/bin/sh",
+            &["-c", "sleep 3 & exit 0"],
+            Duration::from_secs(2),
+        )
+        .expect("shell spawns");
+        assert_eq!(code, Some(0));
+        assert!(t1.elapsed() < Duration::from_secs(2), "normal exit blocked on stderr EOF: {:?}", t1.elapsed());
+    }
+
+    #[test]
+    fn capture_error_never_contains_synthetic_scene_and_has_guidance() {
+        let err = CaptureError::new("测试抓屏失败").with_details(vec!["detail-a".into()]);
+        let text = err.guidance_text();
+        assert!(text.contains("detail-a"));
+        assert!(err.short_message().contains("测试抓屏失败"));
+        assert!(!text.contains("Synthetic High-DPI Scene"));
+    }
 }
 
 /// Fast zero-dependency binary PPM (`P6`) decoder (avoids PNG zlib overhead on live screen capture).

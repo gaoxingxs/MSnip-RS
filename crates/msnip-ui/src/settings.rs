@@ -1,14 +1,14 @@
-//! 4-Tab Geek Settings Center (`常规` / `快捷键` / `AI 与翻译` / `关于`)
+//! 4-Tab Geek Settings Center (`常规` / `快捷键` / `识别与隐私` / `关于`)
 //! with live Carbon Dark / Daylight Porcelain × Classic / Frosted / Liquid Glass
 //! switching, instant 3-language (`简体中文` / `繁體中文` / `English`) i18n, and
 //! atomic persistence via `ConfigStore::global()`.
 
 use msnip_core::{
-    AppConfig, AppearanceMode, CaptureExportFormat, CaptureHistoryLimitPolicy, InterfaceLanguage,
-    MSnipL10n, ResolvedLanguage, SurfaceStyle, ToastDurationPolicy,
+    AppConfig, AppearanceMode, CaptureExportFormat, CaptureHistoryLimitPolicy, ColorCopyFormat,
+    InterfaceLanguage, MSnipL10n, ResolvedLanguage, SurfaceStyle, ToastDurationPolicy,
     TopShelfTriggerMode,
 };
-use msnip_platform::{CaptureHistoryRing, ConfigStore, DesktopEnvironmentInfo};
+use msnip_platform::{CaptureError, CaptureHistoryRing, ConfigStore, DesktopEnvironmentInfo};
 use nsh_core::desktop::{WindowControl, WindowMode};
 use nsh_core::element::desktop::current_window;
 use nsh_core::element::{ImageSrc, input, scroll};
@@ -51,6 +51,8 @@ pub fn settings_center_view(
     shelf_open: Signal<bool>,
     history_rev: Signal<u64>,
     trigger_capture: impl Fn(bool) + Copy + 'static,
+    dev_mode: bool,
+    capture_error: Signal<Option<CaptureError>>,
 ) -> impl IntoElement {
     let lang = move || {
         let sys = std::env::var("LANG").ok();
@@ -104,7 +106,7 @@ pub fn settings_center_view(
                         .window_drag(false)
                         .child(tab_pill(theme, lang, "常规", SettingsTab::General, tab))
                         .child(tab_pill(theme, lang, "快捷键", SettingsTab::Shortcuts, tab))
-                        .child(tab_pill(theme, lang, "AI 与翻译", SettingsTab::AiTranslate, tab))
+                        .child(tab_pill(theme, lang, "识别与隐私", SettingsTab::AiTranslate, tab))
                         .child(tab_pill(theme, lang, "关于", SettingsTab::About, tab)),
                 )
                 .child(
@@ -159,12 +161,14 @@ pub fn settings_center_view(
                                     history_rev,
                                     toast_msg,
                                     trigger_capture,
+                                    dev_mode,
+                                    capture_error,
                                 )
                             },
                         ))
                         .child(when(
                             move || tab.get() == SettingsTab::Shortcuts,
-                            move || shortcuts_tab(theme, lang, shortcut_status),
+                            move || shortcuts_tab(theme, lang, shortcut_status, cfg),
                         ))
                         .child(when(
                             move || tab.get() == SettingsTab::AiTranslate,
@@ -249,6 +253,114 @@ fn win_ctrl_btn(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn color_fmt_btn(
+    theme: ThemeSignals,
+    cfg: Signal<AppConfig>,
+    label: &'static str,
+    target: ColorCopyFormat,
+) -> impl IntoElement {
+    segmented(
+        theme,
+        move || label.to_owned(),
+        move || cfg.get().color_copy_format == target,
+        move || {
+            cfg.set(ConfigStore::global().update(|c| c.color_copy_format = target));
+        },
+    )
+}
+
+fn capture_error_card(
+    theme: ThemeSignals,
+    capture_error: Signal<Option<CaptureError>>,
+    toast_msg: Signal<Option<SharedString>>,
+    trigger_capture: impl Fn(bool) + Copy + 'static,
+) -> impl IntoElement {
+    geek_card(theme, 11.5)
+        .p_4()
+        .gap_3()
+        .flex_col()
+        .border_color(move || to_hsla(theme.geek().danger))
+        .child(section_title(theme, move || "抓屏失败 · 环境排障引导".to_owned()))
+        .child(
+            text(move || {
+                capture_error
+                    .get()
+                    .map(|e| e.guidance_text())
+                    .unwrap_or_default()
+            })
+            .w_full()
+            .text_size(px(12.0))
+            .text_color(move || to_hsla(theme.geek().ink_primary)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .gap_2()
+                .child(when(
+                    move || {
+                        capture_error
+                            .get()
+                            .is_some_and(|e| !e.install_command.trim().is_empty())
+                    },
+                    move || {
+                        pill_button(
+                            theme,
+                            || "一键安装抓屏工具".into(),
+                            true,
+                            move || {
+                                if let Some(cmd) =
+                                    capture_error.get_untracked().map(|e| e.install_command)
+                                {
+                                    toast_msg.set(Some(SharedString::from(
+                                        "正在安装抓屏工具，请在系统授权窗口确认…",
+                                    )));
+                                    spawn(async move {
+                                        let msg = match blocking(move || {
+                                            msnip_platform::install_packages_one_click(&cmd)
+                                        })
+                                        .await
+                                        {
+                                            Ok(res) => res.unwrap_or_else(|e| e),
+                                            Err(e) => format!("安装任务失败: {e}"),
+                                        };
+                                        toast_msg.set(Some(SharedString::from(msg)));
+                                    });
+                                }
+                            },
+                        )
+                    },
+                ))
+                .child(pill_button(
+                    theme,
+                    || "复制排障信息".into(),
+                    false,
+                    move || {
+                        if let Some(err) = capture_error.get_untracked() {
+                            let text = err.guidance_text();
+                            let ok = msnip_platform::write_text_clipboard(&text).is_ok();
+                            toast_msg.set(Some(SharedString::from(if ok {
+                                "已复制完整抓屏排障信息"
+                            } else {
+                                "复制失败，请直接选中上方文本复制"
+                            })));
+                        }
+                    },
+                ))
+                .child(primary_button(
+                    theme,
+                    || "重试区域截图".into(),
+                    move || trigger_capture(true),
+                ))
+                .child(pill_button(
+                    theme,
+                    || "关闭提示".into(),
+                    false,
+                    move || capture_error.set(None),
+                )),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn general_tab(
     theme: ThemeSignals,
     cfg: Signal<AppConfig>,
@@ -260,10 +372,16 @@ fn general_tab(
     history_rev: Signal<u64>,
     toast_msg: Signal<Option<SharedString>>,
     trigger_capture: impl Fn(bool) + Copy + 'static,
+    dev_mode: bool,
+    capture_error: Signal<Option<CaptureError>>,
 ) -> impl IntoElement {
     view()
         .flex_col()
         .gap_3()
+        .child(when(
+            move || capture_error.get().is_some(),
+            move || capture_error_card(theme, capture_error, toast_msg, trigger_capture),
+        ))
         // Card 1: Appearance, Surface & 3-Language i18n
         .child(
             geek_card(theme, 11.5)
@@ -371,6 +489,17 @@ fn general_tab(
                                 .child(fmt_btn(theme, cfg, "PNG", CaptureExportFormat::Png))
                                 .child(fmt_btn(theme, cfg, "JPG", CaptureExportFormat::Jpeg))
                                 .child(fmt_btn(theme, cfg, "WebP", CaptureExportFormat::Webp)),
+                        ),
+                )
+                .child(
+                    settings_row()
+                        .child(row_label(theme, move || "取色色值格式".to_owned()))
+                        .child(
+                            segmented_track(theme)
+                                .child(color_fmt_btn(theme, cfg, "HEX", ColorCopyFormat::Hex))
+                                .child(color_fmt_btn(theme, cfg, "RGB", ColorCopyFormat::Rgb))
+                                .child(color_fmt_btn(theme, cfg, "HSL", ColorCopyFormat::Hsl))
+                                .child(color_fmt_btn(theme, cfg, "HSV", ColorCopyFormat::Hsv)),
                         ),
                 )
                 .child(
@@ -505,7 +634,7 @@ fn general_tab(
                         ),
                 ),
         )
-        // Card 3: Quick Actions (Capture / Demo / Shelf / Pin Note or Color / Toggle Pins)
+        // Card 3: Quick Actions (Shelf / Pins / Recover Closed / Clear Pass-through; Demo dev-only)
         .child(
             geek_card(theme, 11.5)
                 .p_4()
@@ -516,12 +645,6 @@ fn general_tab(
                     view()
                         .flex_row()
                         .gap_2()
-                        .child(pill_button(
-                            theme,
-                            || "合成测试场景".into(),
-                            false,
-                            move || trigger_capture(false),
-                        ))
                         .child(pill_button(
                             theme,
                             move || MSnipL10n::tr(lang(), "顶部暂存架开关"),
@@ -537,6 +660,59 @@ fn general_tab(
                             },
                             false,
                             move || pins_hidden.update(|v| *v = !*v),
+                        ))
+                        .child(when(
+                            move || dev_mode,
+                            move || pill_button(
+                                theme,
+                                || "开发者：合成测试场景".into(),
+                                false,
+                                move || trigger_capture(false),
+                            ),
+                        )),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .gap_2()
+                        .child(pill_button(
+                            theme,
+                            move || {
+                                let _ = pin_rev.get();
+                                let n = PinPoolStore::global().closed_count();
+                                format!("恢复最近关闭贴图 ({n})")
+                            },
+                            false,
+                            move || {
+                                match PinPoolStore::global().restore_last_closed() {
+                                    Some((_, rev, msg)) => {
+                                        pins_hidden.set(false);
+                                        pin_rev.set(rev);
+                                        toast_msg.set(Some(SharedString::from(msg)));
+                                    }
+                                    None => toast_msg.set(Some(SharedString::from(
+                                        "没有可恢复的已关闭贴图",
+                                    ))),
+                                }
+                            },
+                        ))
+                        .child(pill_button(
+                            theme,
+                            move || {
+                                let _ = pin_rev.get();
+                                let n = PinPoolStore::global().passthrough_count();
+                                format!("解除全部穿透 ({n})")
+                            },
+                            false,
+                            move || {
+                                let (n, rev) = PinPoolStore::global().restore_all_passthrough();
+                                pin_rev.set(rev);
+                                toast_msg.set(Some(SharedString::from(if n > 0 {
+                                    format!("已解除 {n} 张贴图的鼠标穿透")
+                                } else {
+                                    "当前没有处于穿透状态的贴图".to_owned()
+                                })));
+                            },
                         )),
                 )
                 .child(

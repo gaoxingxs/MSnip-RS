@@ -11,7 +11,76 @@ use msnip_core::{
     ColorCopyFormat, Point, Rect, Rgba, Size, ToolKind, WatermarkStyle,
 };
 use msnip_platform::{CapturedFrame, DesktopCapture, DesktopSampler};
-use msnip_render::{ExportRequest, RgbaImage, bake_and_encode, bake_export_image};
+use msnip_render::{
+    ExportRequest, NormalizedOrigin, RedactionMask, RedactionOptions, RedactionStyle, RgbaImage,
+    apply_redaction_annotations, bake_and_encode, bake_export_image, build_redaction_annotations,
+};
+
+/// Developer-only flag (`MSNIP_DEV_TOOLS=1`, `MSNIP_DEV=1`, or `--dev`/`--dev-tools`
+/// CLI argument). Gates synthetic demo scenes so normal users never see them.
+pub fn developer_mode_enabled() -> bool {
+    let truthy = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    };
+    if truthy("MSNIP_DEV_TOOLS") || truthy("MSNIP_DEV") {
+        return true;
+    }
+    std::env::args().any(|a| matches!(a.as_str(), "--dev" | "--dev-tools"))
+}
+
+fn required_selection(s: &CaptureSession) -> Result<Rect, String> {
+    match s.selection {
+        Some(sel) if sel.width >= 2.0 && sel.height >= 2.0 => Ok(sel),
+        _ => Err("请先框选截图区域（至少 2×2 pt）后再执行此操作".to_owned()),
+    }
+}
+
+fn render_clean_selection(s: &CaptureSession) -> Result<RgbaImage, String> {
+    let sel = required_selection(s)?;
+    let scale = s.desktop.export_scale_for(sel);
+    let sampler = s.desktop.sampler(scale);
+    let req = ExportRequest {
+        sampler: &sampler,
+        selection: sel,
+        image_scale: scale,
+        annotations: &[],
+        corner_radius_pt: 0.0,
+        backdrop_style: BackdropStyle::None,
+        backdrop_aspect_ratio: BackdropAspectRatio::Auto,
+        watermark_style: WatermarkStyle::None,
+        watermark_text: "",
+        watermark_opacity: 0.0,
+        watermark_size_scale: 1.0,
+    };
+    bake_export_image(&req).ok_or_else(|| "选区裁切失败".to_owned())
+}
+
+/// Shared block size derived from the configured line width (also used by the
+/// OCR result panel so both redaction entry points look identical).
+pub(crate) fn default_mosaic_block_size_pt(line_width_pt: f64) -> f64 {
+    (6.0 + line_width_pt.clamp(1.0, 18.0) * 1.4).clamp(6.0, 28.0)
+}
+
+pub(crate) fn redaction_style_for(
+    style_pref: RedactionStylePreference,
+    mosaic_block_size_pt: f64,
+    scale: f64,
+) -> RedactionStyle {
+    match style_pref {
+        RedactionStylePreference::Mosaic => RedactionStyle::Mosaic {
+            block_size: (mosaic_block_size_pt.max(4.0) * scale).round().max(4.0) as usize,
+        },
+        RedactionStylePreference::Blur => RedactionStyle::Blur {
+            radius: (mosaic_block_size_pt.max(4.0) * 1.45 * scale).round().max(2.0) as usize,
+        },
+        RedactionStylePreference::Solid => RedactionStyle::Solid {
+            color: Rgba(0x181B22FF),
+        },
+        RedactionStylePreference::AutoFill => RedactionStyle::AutoFill,
+    }
+}
 
 // ============================================================================
 // Decoupled Backend Hooks (wired by `msnip-app` without circular crate deps)
@@ -257,9 +326,7 @@ pub struct CaptureSession {
 
 impl CaptureSession {
     fn new() -> Self {
-        Self::with_desktop(DesktopCapture::from_frame(
-            msnip_platform::synthetic_demo_frame(1440, 900),
-        ))
+        Self::with_desktop(Self::idle_desktop())
     }
 
     fn idle_desktop() -> DesktopCapture {
@@ -325,7 +392,7 @@ impl CaptureSession {
         self.style.color = ANNOTATION_PRESET_COLORS[self.color_index];
         let width = cfg.default_line_width.clamp(1.0, 18.0);
         self.style.line_width = width;
-        self.style.mosaic_block_size = (6.0 + width * 1.4).clamp(6.0, 28.0);
+        self.style.mosaic_block_size = default_mosaic_block_size_pt(cfg.default_line_width);
         self.style.font_size = (12.0 + width * 2.0).clamp(12.0, 48.0);
         self.style.text_capsule = cfg.default_text_capsule;
         self.auto_snap_enabled = cfg.auto_snap_enabled;
@@ -889,7 +956,7 @@ impl CaptureSessionStore {
     /// and writes to the smart system clipboard (auto-projecting path in terminals).
     pub fn bake_and_copy(&self, force_include_path: bool) -> Result<String, String> {
         let (png_bytes, thumb_bytes, w, h, scale, frontmost) = self.read(|s| {
-            let sel = s.selection.unwrap_or_else(|| s.desktop.bounds_logical());
+            let sel = required_selection(s)?;
             let export_scale = s.desktop.export_scale_for(sel);
             let sampler = s.desktop.sampler(export_scale);
             let ts = msnip_platform::local_timestamp_parts();
@@ -952,8 +1019,8 @@ impl CaptureSessionStore {
 
     /// Bakes current selection into a floating Desktop Pin window and records into history.
     pub fn bake_and_pin(&self) -> Result<(usize, u64, String), String> {
-        let (selection_origin, monitor_wh) = self.read(|s| {
-            let sel = s.selection.unwrap_or_else(|| s.desktop.bounds_logical());
+        let (selection_origin, monitor_wh) = self.read(|s| -> Result<_, String> {
+            let sel = required_selection(s)?;
             let (cx, cy) = (sel.mid_x(), sel.mid_y());
             let mon = s
                 .desktop
@@ -963,10 +1030,10 @@ impl CaptureSessionStore {
                 .find(|g| g.logical_rect().contains_point(Point::new(cx, cy)))
                 .map(|g| (g.logical_width, g.logical_height))
                 .unwrap_or((s.desktop.logical_width, s.desktop.logical_height));
-            ((sel.x, sel.y), mon)
-        });
+            Ok(((sel.x, sel.y), mon))
+        })?;
         let baked = self.read(|s| {
-            let sel = s.selection.unwrap_or_else(|| s.desktop.bounds_logical());
+            let sel = required_selection(s)?;
             let export_scale = s.desktop.export_scale_for(sel);
             let sampler = s.desktop.sampler(export_scale);
             let ts = msnip_platform::local_timestamp_parts();
@@ -1022,7 +1089,7 @@ impl CaptureSessionStore {
     pub fn bake_and_quick_save(&self, format: CaptureExportFormat) -> Result<String, String> {
         let cfg = msnip_platform::ConfigStore::global().snapshot();
         let (bytes, actual_fmt, w, h) = self.read(|s| {
-            let sel = s.selection.unwrap_or_else(|| s.desktop.bounds_logical());
+            let sel = required_selection(s)?;
             let export_scale = s.desktop.export_scale_for(sel);
             let sampler = s.desktop.sampler(export_scale);
             let ts = msnip_platform::local_timestamp_parts();
@@ -1058,85 +1125,88 @@ impl CaptureSessionStore {
         Ok(format!("已保存 {}", path.display()))
     }
 
-    /// Crops the active selection into tightly-packed RGBA8 bytes for OCR / LaTeX /
-    /// Redaction / Barcode recognition hooks.
-    pub fn crop_selection_rgba(&self) -> Result<CaptureCropPayload, String> {
+    /// Renders a clean (un-annotated, un-decorated) selection crop at native scale
+    /// for OCR / AutoFill sampling / OCR panel source pixels.
+    pub fn clean_selection_image(&self) -> Result<RgbaImage, String> {
+        self.read(|s| render_clean_selection(s))
+    }
+
+    /// Returns both the clean `RgbaImage` (kept for redaction / preview source
+    /// pixels) and the tightly packed `CaptureCropPayload` for vision hooks from
+    /// a single render pass.
+    pub fn selection_image_and_crop(&self) -> Result<(RgbaImage, CaptureCropPayload), String> {
+        // Single read lock so the rendered pixels and selection metadata match.
         self.read(|s| {
-            let sel = s.selection.unwrap_or_else(|| s.desktop.bounds_logical());
-            let scale = s.desktop.export_scale_for(sel);
-            let sampler = s.desktop.sampler(scale);
-            let req = ExportRequest {
-                sampler: &sampler,
-                selection: sel,
-                image_scale: scale,
-                annotations: s.doc.objects(),
-                corner_radius_pt: 0.0,
-                backdrop_style: BackdropStyle::None,
-                backdrop_aspect_ratio: BackdropAspectRatio::Auto,
-                watermark_style: WatermarkStyle::None,
-                watermark_text: "",
-                watermark_opacity: 0.0,
-                watermark_size_scale: 1.0,
-            };
-            let baked = bake_export_image(&req).ok_or_else(|| "选区裁切失败".to_owned())?;
-            let w = baked.width as u32;
-            let h = baked.height as u32;
+            let sel = required_selection(s)?;
+            let img = render_clean_selection(s)?;
+            let w = img.width as u32;
+            let h = img.height as u32;
             let is_long = h > w.saturating_mul(3) || w > h.saturating_mul(3);
-            Ok(CaptureCropPayload {
-                rgba: Arc::from(baked.rgba),
+            let crop = CaptureCropPayload {
+                rgba: Arc::from(img.rgba.as_slice()),
                 width: w,
                 height: h,
-                scale_factor: baked.scale_factor,
+                scale_factor: img.scale_factor.max(1.0),
                 selection: sel,
                 screen_size_pt: Size::new(s.viewport_w.max(1.0), s.viewport_h.max(1.0)),
                 is_long_image: is_long,
-            })
+            };
+            Ok((img, crop))
         })
+    }
+
+    /// Crops the active selection into tightly-packed RGBA8 bytes for OCR / LaTeX /
+    /// Redaction / Barcode recognition hooks. Requires an active selection.
+    pub fn crop_selection_rgba(&self) -> Result<CaptureCropPayload, String> {
+        self.selection_image_and_crop().map(|(_, crop)| crop)
     }
 
     /// Maps normalized Vision bottom-left `SensitiveBoxMatch` rectangles onto
     /// the current selection and commits undoable redaction annotations atomically.
+    /// `AutoFill` samples each box's real surrounding pixels (never a hardcoded color)
+    /// and solid masks use `make_filled_rect_annotation` so strokes never spill.
     pub fn apply_sensitive_redactions(
         &self,
         matches: &[SensitiveBoxMatch],
         style_pref: RedactionStylePreference,
     ) -> ToolbarUiState {
+        if matches.is_empty() {
+            return self.read(|s| s.ui_snapshot());
+        }
+        // Render and build masks/annotations outside the write lock; the write
+        // lock is held only for committing the resulting annotations.
+        let prepared: Result<(Rect, RgbaImage, f64), String> = self.read(|s| {
+            let sel = required_selection(s)?;
+            let clean = render_clean_selection(s)?;
+            Ok((sel, clean, s.style.mosaic_block_size))
+        });
+        let Ok((sel, clean, mosaic_block_size)) = prepared else {
+            return self.read(|s| s.ui_snapshot());
+        };
+        let scale = clean.scale_factor.max(1.0);
+        let options = RedactionOptions {
+            style: redaction_style_for(style_pref, mosaic_block_size, scale),
+            padding_px: (2.0 * scale).max(1.0),
+            corner_radius_px: (3.0 * scale).max(1.0),
+        };
+        let masks: Vec<RedactionMask> = matches
+            .iter()
+            .filter(|m| m.rect.width > 0.001 && m.rect.height > 0.001)
+            .map(|m| RedactionMask::normalized(m.rect, NormalizedOrigin::BottomLeft))
+            .collect();
+        let anns = build_redaction_annotations(
+            &masks,
+            (clean.width, clean.height),
+            Point::new(sel.x, sel.y),
+            scale,
+            options,
+            Some(&clean),
+        );
         self.write(|s| {
-            if matches.is_empty() {
-                return s.ui_snapshot();
+            // Skip stale results if the selection changed while rendering.
+            if s.selection == Some(sel) {
+                apply_redaction_annotations(&mut s.doc, anns);
             }
-            let sel = s.selection.unwrap_or_else(|| s.desktop.bounds_logical());
-            s.doc.begin_transaction();
-            let mut changed = false;
-            for m in matches {
-                if m.rect.width <= 0.001 || m.rect.height <= 0.001 {
-                    continue;
-                }
-                let nx = m.rect.min_x().clamp(0.0, 1.0);
-                let ny = m.rect.min_y().clamp(0.0, 1.0);
-                let nw = m.rect.width.clamp(0.0, 1.0 - nx);
-                let nh = m.rect.height.clamp(0.0, 1.0 - ny);
-                let canvas_rect = Rect::new(
-                    sel.min_x() + nx * sel.width,
-                    sel.min_y() + (1.0 - (ny + nh)) * sel.height,
-                    nw * sel.width,
-                    nh * sel.height,
-                );
-                let mut ann_style = s.style;
-                let payload = match style_pref {
-                    RedactionStylePreference::Mosaic => AnnotationPayload::Mosaic(canvas_rect),
-                    RedactionStylePreference::Blur => AnnotationPayload::GaussianBlur(canvas_rect),
-                    RedactionStylePreference::Solid | RedactionStylePreference::AutoFill => {
-                        ann_style.color = Rgba(0x181B22FF);
-                        ann_style.line_width = canvas_rect.height.max(6.0);
-                        AnnotationPayload::Rect(canvas_rect)
-                    }
-                };
-                s.doc
-                    .append_without_history(Annotation::new(payload, ann_style));
-                changed = true;
-            }
-            s.doc.commit_transaction(changed);
             s.ui_snapshot()
         })
     }
@@ -1233,6 +1303,10 @@ mod tests {
         let store = CaptureSessionStore {
             inner: RwLock::new(CaptureSession::new()),
         };
+        store.reset_with_desktop(
+            DesktopCapture::from_frame(solid_frame(1600, 900, 1.0, [60, 70, 80])),
+            None,
+        );
         store.write(|s| {
             s.selection = Some(Rect::new(100.0, 100.0, 400.0, 200.0));
         });
@@ -1257,6 +1331,52 @@ mod tests {
         let undone = store.undo();
         assert!(!undone.has_annotations);
         assert_eq!(store.read(|s| s.doc.objects().len()), 0);
+    }
+
+    #[test]
+    fn autofill_redaction_samples_surrounding_background_not_hardcoded_dark() {
+        let store = CaptureSessionStore {
+            inner: RwLock::new(CaptureSession::new()),
+        };
+        store.reset_with_desktop(
+            DesktopCapture::from_frame(solid_frame(400, 200, 1.0, [244, 242, 238])),
+            None,
+        );
+        store.write(|s| {
+            s.selection = Some(Rect::new(0.0, 0.0, 400.0, 200.0));
+        });
+        let m = SensitiveBoxMatch::new(
+            SensitiveMatchKind::Phone,
+            // Vision bottom-left: y=0.45, height=0.1 -> center around image midline.
+            Rect::new(0.3, 0.45, 0.4, 0.1),
+            "13800138000",
+        );
+        let _ = store.apply_sensitive_redactions(&[m], RedactionStylePreference::AutoFill);
+        let baked = store.bake_selection_image().expect("bake redacted image");
+        let cx = baked.width / 2;
+        let cy = baked.height / 2;
+        let off = (cy * baked.width + cx) * 4;
+        let (r, g, b) = (baked.rgba[off], baked.rgba[off + 1], baked.rgba[off + 2]);
+        assert!(
+            (r as i32 - 244).abs() <= 6 && (g as i32 - 242).abs() <= 6 && (b as i32 - 238).abs() <= 6,
+            "AutoFill must sample light surrounding background, got rgb({r},{g},{b})"
+        );
+        assert_eq!(store.read(|s| s.doc.objects().len()), 1);
+        assert!(!store.undo().has_annotations);
+    }
+
+    #[test]
+    fn export_and_crop_without_selection_fail_without_touching_session() {
+        let store = CaptureSessionStore {
+            inner: RwLock::new(CaptureSession::new()),
+        };
+        assert!(store.bake_and_quick_save(CaptureExportFormat::Png).is_err());
+        assert!(store.bake_and_copy(false).is_err());
+        assert!(store.bake_and_pin().is_err());
+        assert!(store.crop_selection_rgba().is_err());
+        assert!(store.clean_selection_image().is_err());
+        assert!(store.read(|s| s.selection.is_none()));
+        assert!(store.read(|s| s.doc.is_empty()));
     }
 
     fn solid_frame(width: usize, height: usize, scale: f64, rgb: [u8; 3]) -> CapturedFrame {

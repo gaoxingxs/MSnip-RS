@@ -6,6 +6,7 @@
 #![cfg(target_os = "linux")]
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use msnip_platform::CaptureHistoryRing;
@@ -14,12 +15,68 @@ use msnip_ui::PinPoolStore;
 use nsh_core::JsonValue;
 use nsh_platform_linux::{
     ComponentContext, NativeComponent,
-    gtk4::{self as gtk, cairo, gdk, glib, prelude::*},
+    gtk4::{
+        self as gtk, cairo, gdk,
+        gdk::prelude::{DeviceExt, SeatExt},
+        glib, prelude::*,
+    },
 };
 
 use crate::layer_shell_linux;
 use msnip_core::Rgba as CoreRgba;
 use msnip_core::theme::{GeekPalette, SurfaceStyle};
+
+thread_local! {
+    /// Maps pin slot -> enclosing GTK pin window so the global hotkey can find
+    /// which pin window is directly under the mouse pointer. Main-thread only.
+    static PIN_GTK_WINDOWS: RefCell<HashMap<usize, glib::WeakRef<gtk::Window>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn apply_pin_passthrough_region(win: &gtk::Window, passthrough: bool) {
+    let Some(surface) = win.surface() else {
+        return;
+    };
+    if passthrough {
+        // Empty input region: Wayland compositor / X11 delivers pointer events
+        // directly to the windows underneath this pin.
+        surface.set_input_region(Some(&cairo::Region::create()));
+    } else {
+        // Restore normal GTK input region handling (re-applied on next resize/map).
+        surface.set_input_region(None);
+        win.queue_resize();
+    }
+}
+
+/// Returns the slot index of a visible pin window directly underneath the
+/// mouse pointer (exact surface match, so overlapping pins work too).
+pub fn pin_slot_under_cursor() -> Option<usize> {
+    let display = gdk::Display::default()?;
+    let seat = display.default_seat()?;
+    let pointer = seat.pointer()?;
+    let (under, _, _) = pointer.surface_at_position();
+    let under = under?;
+
+    let candidates: Vec<(usize, glib::WeakRef<gtk::Window>)> = PIN_GTK_WINDOWS.with(|reg| {
+        let mut guard = reg.borrow_mut();
+        guard.retain(|_, w| w.upgrade().is_some());
+        guard.iter().map(|(&s, w)| (s, w.clone())).collect()
+    });
+    for (slot, weak) in candidates {
+        let Some(win) = weak.upgrade() else {
+            continue;
+        };
+        if !win.is_visible() {
+            continue;
+        }
+        if win.surface().as_ref() == Some(&under)
+            && PinPoolStore::global().slot_item(slot).is_some()
+        {
+            return Some(slot);
+        }
+    }
+    None
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PinGlowKey {
@@ -66,6 +123,7 @@ pub(crate) struct PinSurfaceState {
     zoom: f64,
     image_scale: f64,
     ghost_mode: bool,
+    applied_passthrough: bool,
     hovered: bool,
     focused: bool,
     cursor_name: &'static str,
@@ -136,6 +194,7 @@ impl LinuxPinSurface {
             zoom: 1.0,
             image_scale: 1.0,
             ghost_mode: false,
+            applied_passthrough: false,
             hovered: false,
             focused: false,
             cursor_name: "grab",
@@ -157,6 +216,11 @@ impl LinuxPinSurface {
                         let mut st = state.borrow_mut();
                         st.win_weak = Some(win.downgrade());
                         st.focused = win.is_active();
+                        if st.slot_set && win.title().as_deref() == Some("MSnip Pin") {
+                            PIN_GTK_WINDOWS.with(|reg| {
+                                reg.borrow_mut().insert(st.slot, win.downgrade());
+                            });
+                        }
                         if !st.focus_watch_bound {
                             st.focus_watch_bound = true;
                             true
@@ -179,6 +243,24 @@ impl LinuxPinSurface {
                     }
                     maybe_setup_pin_layer(w, &state);
                 }
+            });
+        }
+
+        // After GTK maps the window (and sets its default input region), re-apply
+        // empty input region for pins already in pass-through mode.
+        {
+            let state = Rc::clone(&state);
+            let area_weak = area.downgrade();
+            area.connect_map(move |_| {
+                let state = Rc::clone(&state);
+                let area_weak = area_weak.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(area) = area_weak.upgrade()
+                        && let Some(win) = resolve_pin_window(&area, &state)
+                    {
+                        apply_pin_passthrough_region(&win, state.borrow().ghost_mode);
+                    }
+                });
             });
         }
 
@@ -336,20 +418,50 @@ impl LinuxPinSurface {
                     return glib::Propagation::Stop;
                 }
                 let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+                let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+                let super_key = mods.contains(gdk::ModifierType::SUPER_MASK);
+                // Never swallow global shortcuts (Alt+P, Alt+Shift+P, etc.) or OS chords.
+                if alt || super_key {
+                    return glib::Propagation::Proceed;
+                }
                 if key == gdk::Key::Escape {
+                    if ctrl {
+                        return glib::Propagation::Proceed;
+                    }
                     ctx_k.emit("close", serde_json::json!({}));
                     return glib::Propagation::Stop;
                 }
                 if let Some(ch) = key.to_unicode().map(|c| c.to_ascii_lowercase()) {
-                    if !ctrl && ch == 'e' {
-                        ctx_k.emit("startEdit", serde_json::json!({}));
-                        return glib::Propagation::Stop;
-                    }
                     if ctrl && ch == 'c' {
                         match PinPoolStore::global().copy_slot(slot) {
                             Ok(m) => ctx_k.emit("toast", serde_json::json!({ "text": m })),
                             Err(e) => ctx_k.emit("toast", serde_json::json!({ "text": e })),
                         }
+                        return glib::Propagation::Stop;
+                    }
+                    if ctrl {
+                        return glib::Propagation::Proceed;
+                    }
+                    if ch == 'e' {
+                        ctx_k.emit("startEdit", serde_json::json!({}));
+                        return glib::Propagation::Stop;
+                    }
+                    if ch == 'p' {
+                        let now_on = PinPoolStore::global()
+                            .slot_item(slot)
+                            .is_some_and(|p| p.ghost_mode);
+                        PinPoolStore::global().toggle_ghost(slot);
+                        ctx_k.emit("sync", serde_json::json!({}));
+                        ctx_k.emit(
+                            "toast",
+                            serde_json::json!({
+                                "text": if now_on {
+                                    "已恢复贴图鼠标交互"
+                                } else {
+                                    "已开启鼠标穿透 · Alt+Shift+P 或托盘菜单一键恢复全部穿透"
+                                }
+                            }),
+                        );
                         return glib::Propagation::Stop;
                     }
                     match ch {
@@ -744,7 +856,16 @@ impl LinuxPinSurface {
                 ));
             }
         }
+        let ghost_now = st.ghost_mode;
+        let region_dirty = ghost_now != st.applied_passthrough;
+        st.applied_passthrough = ghost_now;
         drop(st);
+        if region_dirty
+            && let Some(win) = resolve_pin_window(&self.area, &self.state)
+            && win.is_realized()
+        {
+            apply_pin_passthrough_region(&win, ghost_now);
+        }
         crate::pin_edit_linux::ensure_edit_tick(&self.area, &self.state, &self.edit_tick_running);
         self.area.queue_draw();
     }
@@ -1143,6 +1264,13 @@ impl NativeComponent for LinuxPinSurface {
                         let mut st = self.state.borrow_mut();
                         st.slot = s as usize;
                         st.slot_set = true;
+                        if let Some(win) = st.win_weak.as_ref().and_then(|w| w.upgrade())
+                            && win.title().as_deref() == Some("MSnip Pin")
+                        {
+                            PIN_GTK_WINDOWS.with(|reg| {
+                                reg.borrow_mut().insert(st.slot, win.downgrade());
+                            });
+                        }
                     }
                     maybe_setup_pin_layer(&self.area, &self.state);
                     self.reload();

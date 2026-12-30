@@ -29,7 +29,8 @@ fn handle_ocr(crop: CaptureCropPayload) -> Result<OcrHookResult, String> {
     let status = TesseractPipeEngine::default()
         .probe_status()
         .map_err(|e| {
-            format!("未检测到可用的 Tesseract OCR 引擎 ({e})，请安装 tesseract 及 tesseract-data-chi_sim / tesseract-data-eng")
+            log::warn!("Tesseract probe failed: {e}");
+            "未安装 Tesseract OCR 引擎（请在 设置 → 识别与隐私 点击一键安装）".to_owned()
         })?;
     let resp = shared_vision_host()
         .recognize_ocr(&crop.rgba, crop.width, crop.height, false, false)
@@ -52,12 +53,28 @@ fn handle_ocr(crop: CaptureCropPayload) -> Result<OcrHookResult, String> {
 fn handle_barcodes(
     crop: CaptureCropPayload,
 ) -> Result<Vec<msnip_core::ocr::DetectedBarcode>, String> {
-    shared_vision_host()
+    let items = shared_vision_host()
         .detect_barcodes(&crop.rgba, crop.width, crop.height)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // The pure-Rust fallback only decodes a narrow Code 39 subset. Lead with the
+    // normal "nothing found" result and keep the missing-tool hint as context
+    // rather than making it look like the scan tool itself failed to run.
+    if items.is_empty() && !msnip_platform::binary_in_path("zbarimg") {
+        return Err(
+            "未识别到二维码或条码（未安装 zbarimg，当前仅内置有限码制解码；安装 zbar / zbar-tools 可支持完整二维码与条码）"
+                .to_owned(),
+        );
+    }
+    Ok(items)
 }
 
 fn handle_redact(crop: CaptureCropPayload) -> Result<Vec<SensitiveBoxMatch>, String> {
+    TesseractPipeEngine::default()
+        .probe_status()
+        .map_err(|e| {
+            log::warn!("Tesseract probe failed for redact: {e}");
+            "一键打码依赖本地 Tesseract OCR（请在 设置 → 识别与隐私 一键安装）".to_owned()
+        })?;
     let rects = shared_vision_host()
         .detect_sensitive_boxes(&crop.rgba, crop.width, crop.height)
         .map_err(|e| e.to_string())?;

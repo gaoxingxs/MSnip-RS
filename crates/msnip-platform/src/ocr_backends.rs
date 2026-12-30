@@ -500,7 +500,7 @@ pub struct OcrInstallGuidance {
     pub all_platforms: Vec<OcrPlatformInstallItem>,
 }
 
-fn detect_linux_distro_family_from_os_release(content: &str) -> (&'static str, &'static str) {
+pub(crate) fn detect_linux_distro_family_from_os_release(content: &str) -> (&'static str, &'static str) {
     let mut id = String::new();
     let mut id_like = String::new();
     let mut pretty = String::new();
@@ -548,21 +548,214 @@ fn detect_linux_distro_family_from_os_release(content: &str) -> (&'static str, &
     }
 }
 
+/// Returns true when an executable file named `name` exists on `PATH`.
+pub fn binary_in_path(name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if let Ok(meta) = std::fs::metadata(&candidate)
+            && meta.is_file()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 != 0 {
+                    return true;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Launches a distro package install command with GUI privilege escalation
+/// (`pkexec`) or inside a terminal emulator so the user can confirm and enter
+/// credentials. Only whitelisted package-manager invocations are executed.
+const INSTALL_MANUAL_FALLBACK_MSG: &str =
+    "该命令需手动执行：请点击「复制」按钮后在你的终端中运行";
+
+/// Validates a package-manager command for one-click execution. Allows a chain
+/// of `sudo <pm> <subcommand> ...` segments joined by `&&`, rejecting shell
+/// metacharacters/redirections/command substitution and unexpected binaries.
+/// Returns the command normalized for running as root (without `sudo`).
+fn normalize_package_install_command(command: &str) -> Result<String, String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['\n', '\r', '`', '$', '>', '<', '|', ';', '\\', '"', '\'', '(', ')'])
+    {
+        return Err(INSTALL_MANUAL_FALLBACK_MSG.to_owned());
+    }
+
+    let mut normalized_segments = Vec::new();
+    for part in trimmed.split("&&") {
+        let seg = part.trim();
+        let seg = seg.strip_prefix("sudo ").map(str::trim_start).unwrap_or(seg);
+        if seg.contains('&') {
+            return Err(INSTALL_MANUAL_FALLBACK_MSG.to_owned());
+        }
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        let valid_shape = match tokens.as_slice() {
+            [pm, sub, rest @ ..] => {
+                let sub_ok = match *pm {
+                    "pacman" => *sub == "-S",
+                    "apt" => matches!(*sub, "update" | "install"),
+                    "dnf" | "zypper" => *sub == "install",
+                    "apk" => *sub == "add",
+                    _ => false,
+                };
+                let has_targets = (*sub == "update" && rest.is_empty())
+                    || (*sub != "update" && !rest.is_empty());
+                sub_ok && has_targets
+            }
+            _ => false,
+        };
+        if !valid_shape {
+            return Err(INSTALL_MANUAL_FALLBACK_MSG.to_owned());
+        }
+        if !tokens.iter().all(|tok| {
+            tok.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '=' | '-' | '/' | ':')
+            })
+        }) {
+            return Err(INSTALL_MANUAL_FALLBACK_MSG.to_owned());
+        }
+        normalized_segments.push(tokens.join(" "));
+    }
+    Ok(normalized_segments.join(" && "))
+}
+
+pub fn install_packages_one_click(command: &str) -> Result<String, String> {
+    // Blocks until a pkexec-driven install finishes (callers must run it off the
+    // UI thread). Returns an explicit error on non-zero exit / cancelled auth.
+    let root_cmd = normalize_package_install_command(command)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::{Command, Stdio};
+        if binary_in_path("pkexec") {
+            let output = Command::new("pkexec")
+                .args(["sh", "-c", &root_cmd])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| format!("启动 pkexec 失败：{e}"))?;
+            if output.status.success() {
+                return Ok("安装完成，正在重新检测依赖…".into());
+            }
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let code = output
+                .status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "信号终止".to_owned());
+            if detail.is_empty() {
+                return Err(format!(
+                    "安装未完成或授权已取消（退出码 {code}），可重试或点击「复制」在终端手动安装"
+                ));
+            }
+            let tail: Vec<&str> = detail.lines().rev().take(4).collect();
+            let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+            return Err(format!("安装失败（退出码 {code}）：{tail}"));
+        }
+
+        // Fallback: run in a visible terminal keeping `sudo` so it can prompt for
+        // a password. `original` already passed metacharacter validation above.
+        let original = command.trim();
+        let script = format!(
+            "{original}; echo; echo '──── 安装命令已结束，按回车关闭窗口 ────'; read _"
+        );
+        let terminals: &[(&str, &[&str])] = &[
+            ("konsole", &["-e"]),
+            ("gnome-terminal", &["--"]),
+            ("xfce4-terminal", &["-e"]),
+            ("alacritty", &["-e"]),
+            ("x-terminal-emulator", &["-e"]),
+        ];
+        for (term, flag) in terminals {
+            if binary_in_path(term) {
+                let mut c = Command::new(term);
+                c.args(*flag);
+                if *term == "gnome-terminal" {
+                    c.arg("bash").args(["-lc", &script]);
+                } else {
+                    c.args(["bash", "-lc"]).arg(&script);
+                }
+                c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                if c.spawn().is_ok() {
+                    return Ok("已打开终端窗口执行安装命令，请在终端完成授权；装好后点「重新检测」".into());
+                }
+            }
+        }
+        Err("未找到 pkexec 或可用的终端模拟器，请点击「复制命令」后手动安装".to_owned())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("一键安装仅支持 Linux，请点击复制后手动运行命令".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod install_command_validation_tests {
+    use super::normalize_package_install_command;
+
+    #[test]
+    fn validates_internal_guidance_and_blocks_shell_injection() {
+        let valid = [
+            "sudo pacman -S tesseract tesseract-data-chi_sim",
+            "sudo apt update && sudo apt install -y tesseract-ocr tesseract-ocr-chi-sim",
+            "sudo dnf install -y tesseract",
+            "sudo zypper install -y tesseract-ocr",
+            "sudo apk add tesseract-ocr",
+        ];
+        for cmd in valid {
+            assert!(normalize_package_install_command(cmd).is_ok(), "should allow {cmd}");
+        }
+        assert_eq!(
+            normalize_package_install_command(
+                "sudo apt update && sudo apt install -y tesseract-ocr"
+            )
+            .unwrap(),
+            "apt update && apt install -y tesseract-ocr"
+        );
+
+        let invalid = [
+            "apt update; touch /tmp/pwn",
+            "apt update && echo bad",
+            "apt install tesseract | sh",
+            "apt install $(id)",
+            "apt install foo & bar",
+            "apt install foo > /tmp/out",
+            "sudo rm -rf /",
+            "nix-shell -p tesseract",
+        ];
+        for cmd in invalid {
+            assert!(normalize_package_install_command(cmd).is_err(), "should reject {cmd}");
+        }
+    }
+}
+
 /// Builds platform- and distro-specific installation instructions for missing OCR packages.
 pub fn detect_ocr_install_guidance(issue: OcrDependencyIssue) -> OcrInstallGuidance {
     let all_platforms = match issue {
         OcrDependencyIssue::MissingEngine => vec![
             OcrPlatformInstallItem {
                 platform: "Arch / CachyOS / Manjaro",
-                command: "sudo pacman -S tesseract tesseract-data-chi_sim tesseract-data-eng",
+                command: "sudo pacman -S tesseract tesseract-data-chi_sim tesseract-data-eng zbar",
             },
             OcrPlatformInstallItem {
                 platform: "Ubuntu / Debian / Mint",
-                command: "sudo apt update && sudo apt install -y tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-eng",
+                command: "sudo apt update && sudo apt install -y tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-eng zbar-tools",
             },
             OcrPlatformInstallItem {
                 platform: "Fedora / RHEL",
-                command: "sudo dnf install -y tesseract tesseract-langpack-chi_sim tesseract-langpack-eng",
+                command: "sudo dnf install -y tesseract tesseract-langpack-chi_sim tesseract-langpack-eng zbar",
             },
             OcrPlatformInstallItem {
                 platform: "openSUSE",

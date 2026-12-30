@@ -3,17 +3,21 @@
 pkgname=msnip-rs-bin
 pkgver=@VERSION@
 pkgrel=1
-pkgdesc="Native screenshot, annotation, pinning, OCR and screen recording tool (prebuilt)"
+pkgdesc="Native screenshot, annotation, pinning and OCR tool (prebuilt)"
 arch=('x86_64')
 url="https://github.com/gaoxingxs/MSnip-RS"
 license=('custom:PolyForm-Noncommercial-1.0.0')
 depends=('gtk4' 'glibc' 'gcc-libs')
 optdepends=(
   'gtk4-layer-shell: Wayland layer-shell overlay support'
+  'spectacle: KDE Plasma screenshot backend'
   'grim: wlroots screenshot backend'
+  'gnome-screenshot: GNOME screenshot fallback'
   'wl-clipboard: Wayland clipboard integration'
   'tesseract: OCR backend'
-  'zbar: barcode recognition backend'
+  'tesseract-data-chi_sim: simplified Chinese OCR language pack'
+  'tesseract-data-eng: English OCR language pack'
+  'zbar: barcode and QR recognition (zbarimg)'
 )
 provides=('msnip-rs')
 conflicts=('msnip-rs')

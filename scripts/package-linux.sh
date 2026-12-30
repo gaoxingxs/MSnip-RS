@@ -147,8 +147,8 @@ Architecture: ${DEB_ARCH}
 Maintainer: ${MAINTAINER}
 Installed-Size: ${installed_size}
 Depends: libgtk-4-1 (>= 4.14), libc6, libgcc-s1
-Recommends: libgtk4-layer-shell0, grim, wl-clipboard, tesseract-ocr, python3
-Description: Native screenshot, annotation, pinning, OCR and screen recording tool
+Recommends: libgtk4-layer-shell0, tesseract-ocr, tesseract-ocr-eng, tesseract-ocr-chi-sim, zbar-tools, wl-clipboard, spectacle | grim | gnome-screenshot
+Description: Native screenshot, annotation, pinning and OCR tool
  MSnip-RS is a lightweight desktop capture utility built with Pure Rust and
  Native Shell (NSH). It provides region/fullscreen capture, annotation,
  OCR, pinning and a floating toolbar.
@@ -189,13 +189,21 @@ package_rpm() {
 Name: ${PKG_NAME}
 Version: ${VERSION}
 Release: 1
-Summary: Native screenshot, annotation, pinning, OCR and screen recording tool
+Summary: Native screenshot, annotation, pinning and OCR tool
 License: ${LICENSE}
 URL: ${REPO_URL}
 AutoReqProv: no
 Requires: gtk4 >= 4.14
 Requires: glibc
 Requires: libgcc
+Recommends: tesseract
+Recommends: tesseract-langpack-chi_sim
+Recommends: tesseract-langpack-eng
+Recommends: zbar
+Recommends: gtk4-layer-shell
+Recommends: spectacle
+Recommends: grim
+Recommends: wl-clipboard
 
 %description
 MSnip-RS is a lightweight desktop capture utility built with Pure Rust and
@@ -251,7 +259,7 @@ pkgname = ${PKG_NAME}
 pkgbase = ${PKG_NAME}
 xdata = pkgtype=pkg
 pkgver = ${VERSION}-1
-pkgdesc = Native screenshot, annotation, pinning, OCR and screen recording tool
+pkgdesc = Native screenshot, annotation, pinning and OCR tool
 url = ${REPO_URL}
 builddate = $(date +%s)
 packager = ${MAINTAINER}
@@ -261,10 +269,15 @@ license = ${LICENSE}
 depend = gtk4
 depend = glibc
 depend = gcc-libs
-optdepend = libgtk4-layer-shell: Wayland layer-shell overlay support
+optdepend = gtk4-layer-shell: Wayland layer-shell overlay support
+optdepend = spectacle: KDE Plasma screenshot backend
 optdepend = grim: wlroots screenshot backend
+optdepend = gnome-screenshot: GNOME screenshot fallback
 optdepend = wl-clipboard: Wayland clipboard integration
 optdepend = tesseract: OCR backend
+optdepend = tesseract-data-chi_sim: Simplified Chinese OCR language pack
+optdepend = tesseract-data-eng: English OCR language pack
+optdepend = zbar: QR code and barcode recognition (zbarimg)
 EOF
 
   local extra=()

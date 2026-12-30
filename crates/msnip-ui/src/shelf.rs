@@ -10,7 +10,7 @@ use nsh_core::desktop::{
     TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrameStyle,
     WindowKind, WindowLevel, WindowPointerEvents,
 };
-use nsh_core::element::desktop::window as app_window;
+use nsh_core::element::desktop::{WindowRef, current_window, window as app_window};
 use nsh_core::prelude::*;
 
 use crate::pin_pool::PinPoolStore;
@@ -27,6 +27,7 @@ pub fn top_shelf_window(
     toast_msg: Signal<Option<SharedString>>,
     on_capture: impl Fn() + Copy + 'static,
     on_open_settings: impl Fn() + Copy + 'static,
+    window_ref_out: Stored<Option<WindowRef>>,
 ) -> impl IntoElement {
     let mut tb = TitleBarOptions::default();
     tb.style = TitleBarStyle::Hidden;
@@ -53,6 +54,7 @@ pub fn top_shelf_window(
         .open(shelf_open)
         .on_open_change(move |e| shelf_open.set(e.open))
         .content(move || {
+            let _ = window_ref_out.replace(Some(current_window()));
             let entries = computed(move || {
                 let _ = history_rev.get();
                 CaptureHistoryRing::global()

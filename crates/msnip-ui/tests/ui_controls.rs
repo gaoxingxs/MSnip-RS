@@ -305,6 +305,8 @@ fn SettingsProbe(_props: SettingsProbeProps) -> impl IntoElement {
         signal(false),
         signal(1u64),
         |_| {},
+        false,
+        signal(None::<msnip_platform::CaptureError>),
     )
 }
 
@@ -353,14 +355,13 @@ struct AiTabProbeProps {}
 
 #[component]
 fn AiTabProbe(_props: AiTabProbeProps) -> impl IntoElement {
+    // Base on the real ConfigStore snapshot so button clicks (which persist via
+    // ConfigStore::global()) start in sync with the rendered signal even when the
+    // test is run repeatedly on a machine with an existing config.json.
     let cfg = signal(AppConfig {
         appearance_mode: msnip_core::AppearanceMode::Light,
         language: msnip_core::InterfaceLanguage::ZhHans,
-        ocr_engine_kind: msnip_core::ocr::OCREngineKind::AppleVision,
-        latex_engine_kind: msnip_core::ocr::LatexEngineKind::AutoVisionLlm,
-        latex_wrap_format: msnip_core::ocr::LatexWrapFormat::BlockDollar,
-        redaction_style: msnip_core::config::RedactionStylePreference::Mosaic,
-        ..AppConfig::default()
+        ..msnip_platform::ConfigStore::global().snapshot()
     });
     let theme = ThemeSignals::new(cfg);
     scroll().flex_1().child(msnip_ui::settings_tabs::ai_tab(
@@ -405,17 +406,25 @@ fn ai_tab_engine_tiles_checkboxes_wraps_and_redaction_interact() -> Result<(), S
         assert!(b.bounds.origin.y.0 > row1_x[0]); // second row sits below first row's y
     }
 
-    // Click interactions update cfg and expose selected state.
-    app.press("role:button[百度 OCR]")?;
-    assert!(app.screen().selected("role:button[百度 OCR]")?);
+    // Wired engine (local Tesseract) is selected; unwired engine cards are disabled
+    // and marked 即将推出: pressing them must NOT select them or alter config.
+    assert!(app.screen().selected("role:button[Tesseract 离线]")?);
+    assert!(!app.screen().selected("role:button[百度 OCR]")?);
     assert!(!app.screen().selected("role:button[Apple 离线]")?);
+    let _ = app.press("role:button[百度 OCR]");
+    assert!(!app.screen().selected("role:button[百度 OCR]")?);
+    assert!(app.screen().selected("role:button[Tesseract 离线]")?);
+    assert!(app.screen().texts().contains(&"即将推出"));
 
     let table_before = app.screen().selected("role:button[识别出表格]")?;
     app.press("role:button[识别出表格]")?;
     assert_eq!(app.screen().selected("role:button[识别出表格]")?, !table_before);
 
-    app.press("role:button[Mathpix]")?;
-    assert!(app.screen().selected("role:button[Mathpix]")?);
+    // OfflineBasic (本地离线公式) is selected; unwired Mathpix cannot be selected.
+    app.wait_for("role:button[离线基础]")?;
+    assert!(app.screen().selected("role:button[离线基础]")?);
+    let _ = app.press("role:button[Mathpix]");
+    assert!(!app.screen().selected("role:button[Mathpix]")?);
 
     app.press("role:button[$行内$]")?;
     app.wait_for("$E = mc^2$")?;

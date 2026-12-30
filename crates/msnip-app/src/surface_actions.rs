@@ -3,6 +3,9 @@
 
 #![cfg(target_os = "linux")]
 
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
 use msnip_core::{
     Annotation, AnnotationDocument, AnnotationPayload, CanvasAction, Geometry, Point, RgbSampler,
     ToolKind,
@@ -107,6 +110,108 @@ pub fn update_draft_on(
     });
 }
 
+/// Tracks a clean press-and-release tap of a standalone Shift key (matching the
+/// macOS reference: ONLY releasing Shift with no other key pressed in between and
+/// within 600ms cycles HEX/RGB/HSL/HSV). Pressing Shift never switches format and
+/// never swallows Shift, so Shift+click / Shift+R / square-constrain all work.
+pub struct ShiftTapTracker {
+    left_down: bool,
+    right_down: bool,
+    candidate: bool,
+    pressed_at: Option<Instant>,
+}
+
+impl Default for ShiftTapTracker {
+    fn default() -> Self {
+        Self {
+            left_down: false,
+            right_down: false,
+            candidate: false,
+            pressed_at: None,
+        }
+    }
+}
+
+impl ShiftTapTracker {
+    pub fn on_shift_pressed(&mut self, right: bool, other_mods: bool, now: Instant) {
+        if !self.left_down && !self.right_down {
+            self.candidate = !other_mods;
+            self.pressed_at = Some(now);
+        } else if other_mods {
+            self.candidate = false;
+        }
+        if right {
+            self.right_down = true;
+        } else {
+            self.left_down = true;
+        }
+    }
+
+    pub fn cancel_candidate(&mut self) {
+        self.candidate = false;
+    }
+
+    pub fn on_non_shift_key(&mut self) {
+        self.cancel_candidate();
+    }
+
+    pub fn on_shift_released(&mut self, right: bool, now: Instant) -> bool {
+        if right {
+            self.right_down = false;
+        } else {
+            self.left_down = false;
+        }
+        if !self.left_down && !self.right_down {
+            let tapped = self.candidate
+                && self
+                    .pressed_at
+                    .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(600));
+            self.candidate = false;
+            self.pressed_at = None;
+            return tapped;
+        }
+        false
+    }
+}
+
+thread_local! {
+    static SHIFT_TAP: RefCell<ShiftTapTracker> = RefCell::new(ShiftTapTracker::default());
+}
+
+/// Cancels a pending Shift-tap candidate (e.g. on mouse press during Shift+drag)
+/// without touching physical Shift key state.
+pub fn cancel_shift_tap_candidate() {
+    SHIFT_TAP.with(|t| t.borrow_mut().cancel_candidate());
+}
+
+fn cycle_color_format(ctx: &ComponentContext) {
+    let next = CaptureSessionStore::global().write(|s| {
+        s.color_format = s.color_format.next();
+        s.color_format
+    });
+    let _ = msnip_platform::ConfigStore::global().update(|c| c.color_copy_format = next);
+    ctx.emit("sync", serde_json::json!({}));
+}
+
+/// Key-release handler for capture overlay window. Returns `Propagation`.
+pub fn handle_key_released(
+    key: gdk::Key,
+    _mods: gdk::ModifierType,
+    ctx: &ComponentContext,
+) -> glib::Propagation {
+    if key != gdk::Key::Shift_L && key != gdk::Key::Shift_R {
+        return glib::Propagation::Proceed;
+    }
+    let tapped = SHIFT_TAP.with(|t| {
+        t.borrow_mut()
+            .on_shift_released(key == gdk::Key::Shift_R, Instant::now())
+    });
+    if tapped {
+        cycle_color_format(ctx);
+    }
+    glib::Propagation::Proceed
+}
+
 /// Handles capture overlay keyboard events; returns `(Propagation, reset_sticky_trail)`.
 pub fn handle_key_pressed(
     key: gdk::Key,
@@ -116,8 +221,23 @@ pub fn handle_key_pressed(
 ) -> (glib::Propagation, bool) {
     let store = CaptureSessionStore::global();
     let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+    let alt = mods.contains(gdk::ModifierType::ALT_MASK);
     let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
 
+    if key == gdk::Key::Shift_L || key == gdk::Key::Shift_R {
+        let other_mods = ctrl || alt || mods.contains(gdk::ModifierType::SUPER_MASK);
+        SHIFT_TAP.with(|t| {
+            t.borrow_mut()
+                .on_shift_pressed(key == gdk::Key::Shift_R, other_mods, Instant::now())
+        });
+        return (glib::Propagation::Proceed, false);
+    }
+    SHIFT_TAP.with(|t| t.borrow_mut().on_non_shift_key());
+
+    if key == gdk::Key::Tab && !ctrl && !alt && !mods.contains(gdk::ModifierType::SUPER_MASK) {
+        cycle_color_format(ctx);
+        return (glib::Propagation::Stop, false);
+    }
     if key == gdk::Key::Escape {
         let (closed, cleared_sel) = handle_escape_progressive();
         ctx.emit("sync", serde_json::json!({}));
@@ -165,25 +285,23 @@ pub fn handle_key_pressed(
                 return (glib::Propagation::Stop, false);
             }
             Some('s') => {
+                // Quick-save IN PLACE: never closes the capture overlay, on success OR failure.
                 let fmt = msnip_platform::ConfigStore::global()
                     .snapshot()
                     .export_image_format;
                 match store.bake_and_quick_save(fmt) {
-                    Ok(msg) => ctx.emit("close", serde_json::json!({ "toast": msg })),
+                    Ok(msg) => ctx.emit("toast", serde_json::json!({ "text": format!("{msg} · 截图保留，可继续标注") })),
                     Err(err) => ctx.emit("toast", serde_json::json!({ "text": err })),
                 }
                 return (glib::Propagation::Stop, false);
             }
-            _ => {}
+            // Unhandled Ctrl+key combos must never fall through into bare-letter
+            // tool shortcuts (previously Ctrl+R switched to Rect, Ctrl+A to Arrow).
+            _ => return (glib::Propagation::Proceed, false),
         }
     }
-    if key == gdk::Key::Shift_L || key == gdk::Key::Shift_R {
-        let has_sel = store.read(|s| s.selection.is_some());
-        if !has_sel {
-            store.write(|s| s.color_format = s.color_format.next());
-            ctx.emit("sync", serde_json::json!({}));
-            return (glib::Propagation::Stop, false);
-        }
+    if alt {
+        return (glib::Propagation::Proceed, false);
     }
     if let Some(ch) = key.to_unicode() {
         if ch == '[' || ch == '-' {
@@ -192,7 +310,7 @@ pub fn handle_key_pressed(
             ctx.emit("sync", serde_json::json!({}));
             return (glib::Propagation::Stop, false);
         }
-        if ch == ']' || ch == '=' {
+        if ch == ']' || ch == '=' || ch == '+' {
             let w = store.read(|s| s.style.line_width);
             store.set_stroke(w + 1.0);
             ctx.emit("sync", serde_json::json!({}));
@@ -202,8 +320,11 @@ pub fn handle_key_pressed(
         if cfg.hotkeys_enabled {
             let token = ch.to_ascii_lowercase().to_string();
             if let Some(action) = CanvasAction::resolve_action(&token, &cfg.custom_canvas_keys) {
-                handle_canvas_action(action, shift, mouse_pos, ctx);
-                return (glib::Propagation::Stop, false);
+                let handled = handle_canvas_action(action, shift, mouse_pos, ctx);
+                return (
+                    if handled { glib::Propagation::Stop } else { glib::Propagation::Proceed },
+                    false,
+                );
             }
         }
     }
@@ -236,7 +357,7 @@ fn handle_canvas_action(
     shift: bool,
     mouse_pos: Option<Point>,
     ctx: &ComponentContext,
-) {
+) -> bool {
     let store = CaptureSessionStore::global();
     match action {
         CanvasAction::Copy => {
@@ -254,19 +375,29 @@ fn handle_canvas_action(
                         .sample_rgb((mp.x * cs).round() as i32, (mp.y * cs).round() as i32);
                     s.color_format.format(r, g, b)
                 });
-                let _ = msnip_platform::write_text_clipboard(color_str.clone());
-                ctx.emit(
-                    "close",
-                    serde_json::json!({ "toast": format!("已复制色值 {color_str}") }),
-                );
+                match msnip_platform::write_text_clipboard(color_str.clone()) {
+                    Ok(()) => ctx.emit(
+                        "close",
+                        serde_json::json!({ "toast": format!("已复制色值 {color_str}") }),
+                    ),
+                    Err(e) => ctx.emit("toast", serde_json::json!({ "text": format!("复制色值失败: {e}") })),
+                }
+            } else {
+                ctx.emit("toast", serde_json::json!({ "text": "请先框选截图区域" }));
             }
         }
+        CanvasAction::Ocr => {
+            // Handled by UI (`capture_overlay_view` native event): runs OCR on T,
+            // LaTeX formula recognition on Shift+T (matching reference behavior).
+            ctx.emit("ocr", serde_json::json!({ "shift": shift }));
+        }
         CanvasAction::QuickSave => {
+            // In-place quick save: NEVER exits capture on 's' (neither on Ok nor Err).
             let fmt = msnip_platform::ConfigStore::global()
                 .snapshot()
                 .export_image_format;
             match store.bake_and_quick_save(fmt) {
-                Ok(msg) => ctx.emit("close", serde_json::json!({ "toast": msg })),
+                Ok(msg) => ctx.emit("toast", serde_json::json!({ "text": format!("{msg} · 截图保留，可继续标注") })),
                 Err(err) => ctx.emit("toast", serde_json::json!({ "text": err })),
             }
         }
@@ -352,14 +483,60 @@ fn handle_canvas_action(
         CanvasAction::CopyCoord => {
             if let Some(mp) = mouse_pos {
                 let txt = format!("{}, {}", mp.x.round() as i32, mp.y.round() as i32);
-                let _ = msnip_platform::write_text_clipboard(txt.clone());
-                ctx.emit(
-                    "toast",
-                    serde_json::json!({ "text": format!("已复制坐标 ({txt})") }),
-                );
+                match msnip_platform::write_text_clipboard(txt.clone()) {
+                    Ok(()) => ctx.emit(
+                        "toast",
+                        serde_json::json!({ "text": format!("已复制坐标 ({txt})") }),
+                    ),
+                    Err(e) => ctx.emit("toast", serde_json::json!({ "text": format!("复制坐标失败: {e}") })),
+                }
             }
         }
-        _ => {}
+        // Unimplemented actions are not advertised or bound on the canvas: let
+        // the key pass through normally instead of swallowing it as a dead key.
+        CanvasAction::Translate
+        | CanvasAction::LongShot
+        | CanvasAction::Record
+        | CanvasAction::SnapWindow
+        | CanvasAction::ToggleTips => return false,
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_tap_only_cycles_on_clean_quick_release_without_other_keys() {
+        let base = Instant::now();
+
+        // 1) Clean standalone tap: press -> release 120ms later cycles once.
+        let mut t = ShiftTapTracker::default();
+        t.on_shift_pressed(false, false, base);
+        assert!(t.on_shift_released(false, base + Duration::from_millis(120)));
+
+        // 2) Shift+R shortcut combo: other key pressed between press & release -> NO cycle.
+        let mut t = ShiftTapTracker::default();
+        t.on_shift_pressed(false, false, base);
+        t.on_non_shift_key();
+        assert!(!t.on_shift_released(false, base + Duration::from_millis(120)));
+
+        // 3) Long Shift hold for square/angle constraint (>600ms) -> NO cycle.
+        let mut t = ShiftTapTracker::default();
+        t.on_shift_pressed(false, false, base);
+        assert!(!t.on_shift_released(false, base + Duration::from_millis(1500)));
+
+        // 4) Ctrl+Shift chord -> NO cycle.
+        let mut t = ShiftTapTracker::default();
+        t.on_shift_pressed(false, true, base);
+        assert!(!t.on_shift_released(false, base + Duration::from_millis(100)));
+
+        // 5) Shift+mouse drag within 600ms -> pointer cancels candidate, NO cycle.
+        let mut t = ShiftTapTracker::default();
+        t.on_shift_pressed(false, false, base);
+        t.cancel_candidate();
+        assert!(!t.on_shift_released(false, base + Duration::from_millis(100)));
     }
 }
 

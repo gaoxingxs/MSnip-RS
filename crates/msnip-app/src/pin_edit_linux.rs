@@ -756,8 +756,12 @@ pub fn handle_edit_key(
                 sync_and_draw(ctx);
                 return glib::Propagation::Stop;
             }
-            _ => {}
+            // Do not let unhandled Ctrl+letter chords leak into bare-letter tools.
+            _ => return glib::Propagation::Proceed,
         }
+    }
+    if mods.contains(gdk::ModifierType::ALT_MASK) {
+        return glib::Propagation::Proceed;
     }
     if let Some(ch) = key.to_unicode() {
         if ch == '[' || ch == '-' {

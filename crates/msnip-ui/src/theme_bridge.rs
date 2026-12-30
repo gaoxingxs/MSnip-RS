@@ -23,7 +23,13 @@ impl CaptureFrameStore {
     pub fn global() -> &'static Self {
         static STORE: OnceLock<CaptureFrameStore> = OnceLock::new();
         STORE.get_or_init(|| {
-            let initial = Arc::new(msnip_platform::synthetic_demo_frame(1440, 900));
+            let initial = Arc::new(CapturedFrame {
+                width: 1,
+                height: 1,
+                scale_factor: 1.0,
+                rgba: Arc::from(vec![0u8; 4]),
+                source_label: "MSnip Idle".to_owned(),
+            });
             CaptureFrameStore {
                 inner: RwLock::new((1, initial)),
             }
@@ -247,7 +253,11 @@ pub fn blurred_desktop_src() -> Option<ImageSrc> {
 /// Captures the primary screen once and stores a heavily blurred, downscaled
 /// copy used behind non-Classic settings window glass cards.
 pub fn refresh_blurred_desktop() {
-    let frame = msnip_platform::capture_primary_screen();
+    let Ok(frame) = msnip_platform::capture_primary_screen() else {
+        // Never paint a synthetic desktop behind glass cards when capture fails.
+        log::warn!("blurred desktop backdrop unavailable: live capture failed");
+        return;
+    };
     let (w, h, pixels) = downsample_blur_rgba(frame.width, frame.height, &frame.rgba, 480, 11);
     if let Ok(mut guard) = blurred_desktop_store().write() {
         *guard = Some(Arc::new(BlurredDesktop {

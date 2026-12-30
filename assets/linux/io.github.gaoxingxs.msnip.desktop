@@ -2,7 +2,7 @@
 Type=Application
 Name=MSnip-RS
 GenericName=Screenshot & Annotation Studio
-Comment=Lightweight native screenshot, pinning, OCR and screen recording tool
+Comment=Lightweight native screenshot, annotation, pinning and OCR tool
 Exec=msnip-app
 Icon=io.github.gaoxingxs.msnip
 Terminal=false

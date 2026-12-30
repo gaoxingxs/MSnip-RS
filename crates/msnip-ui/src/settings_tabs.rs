@@ -1,4 +1,4 @@
-//! Secondary tabs (`快捷键`, `AI 与翻译`, `关于`) and reusable Geek controls
+//! Secondary tabs (`快捷键`, `识别与隐私`, `关于`) and reusable Geek controls
 //! for the 4-Tab Settings Center.
 
 use msnip_core::config::RedactionStylePreference;
@@ -37,32 +37,57 @@ pub fn shortcuts_tab(
     theme: ThemeSignals,
     lang: impl Fn() -> ResolvedLanguage + Copy + 'static,
     shortcut_status: Signal<SharedString>,
+    cfg: Signal<AppConfig>,
 ) -> impl IntoElement {
     let mut keys_card = geek_card(theme, 11.5).p_4().gap_1().flex_col();
     keys_card = keys_card.child(section_title(theme, move || {
-        MSnipL10n::tr(lang(), "画布单键")
+        MSnipL10n::tr(lang(), "画布快捷键")
     }));
-    for action in [
-        CanvasAction::Copy,
-        CanvasAction::QuickSave,
-        CanvasAction::Pin,
-        CanvasAction::Rect,
-        CanvasAction::Arrow,
-        CanvasAction::Pen,
-        CanvasAction::Text,
-        CanvasAction::Step,
-        CanvasAction::Mosaic,
-        CanvasAction::Eraser,
-        CanvasAction::Caliper,
-        CanvasAction::Eyedropper,
-        CanvasAction::CornerRadius,
-        CanvasAction::Watermark,
-    ] {
-        keys_card = keys_card.child(kv_row(
-            theme,
-            action.key_id(),
-            action.default_key().to_ascii_uppercase(),
-        ));
+    // Only list shortcuts that are actually wired and bound on the capture canvas.
+    // `(+Shift)` labels already describe Shift+<bound key>, so OCR does not hardcode Shift+T.
+    let rows: Vec<(&str, Option<CanvasAction>, Option<&'static str>)> = vec![
+        ("复制选区（未框选时复制鼠标色值）", Some(CanvasAction::Copy), None),
+        ("原地快存（不退出截图）", Some(CanvasAction::QuickSave), Some(" / Ctrl+S")),
+        ("贴到桌面", Some(CanvasAction::Pin), None),
+        ("识字 / 公式识别 (+Shift)", Some(CanvasAction::Ocr), None),
+        ("矩形 / 椭圆 (+Shift)", Some(CanvasAction::Rect), None),
+        ("箭头", Some(CanvasAction::Arrow), None),
+        ("画笔 / 荧光笔 (+Shift)", Some(CanvasAction::Pen), None),
+        ("文字标注", Some(CanvasAction::Text), None),
+        ("步骤序号", Some(CanvasAction::Step), None),
+        ("马赛克 / 高斯模糊 (+Shift)", Some(CanvasAction::Mosaic), None),
+        ("橡皮擦", Some(CanvasAction::Eraser), None),
+        ("文字胶囊底色", Some(CanvasAction::TextCapsule), None),
+        ("圆角裁切样式", Some(CanvasAction::CornerRadius), None),
+        ("背景衬底样式", Some(CanvasAction::BackdropOrCoord), None),
+        ("快捷水印样式", Some(CanvasAction::Watermark), None),
+        ("像素卡尺", Some(CanvasAction::Caliper), None),
+        ("吸管取色模式", Some(CanvasAction::Eyedropper), None),
+        ("复制光标坐标", Some(CanvasAction::CopyCoord), None),
+        ("显隐放大镜", Some(CanvasAction::ToggleMagnifier), None),
+        ("开关自动识别选框", Some(CanvasAction::ToggleAutoSnap), None),
+        ("切换色值格式 HEX/RGB/HSL/HSV", None, None),
+    ];
+    for (label, action, extra) in rows {
+        keys_card = keys_card.child(view().flex_row().items_center().justify_between().py_1()
+            .child(row_label(theme, move || label.to_owned()))
+            .child(
+                text(move || {
+                    let Some(action) = action else {
+                        return "Tab 或 轻按松开 Shift".to_owned();
+                    };
+                    let _ = cfg.get();
+                    let key = ConfigStore::global()
+                        .snapshot()
+                        .custom_canvas_keys
+                        .get(action.key_id())
+                        .map(|s| s.to_ascii_uppercase())
+                        .unwrap_or_else(|| action.default_key().to_ascii_uppercase());
+                    format!("{key}{}", extra.unwrap_or(""))
+                })
+                    .text_size(px(11.5))
+                    .text_color(move || to_hsla(theme.geek().ink_primary)),
+            ));
     }
 
     view()
@@ -86,7 +111,9 @@ pub fn shortcuts_tab(
                         ),
                 )
                 .child(kv_row(theme, "顶部暂存架", "Alt+Q".into()))
-                .child(kv_row(theme, "显隐全部贴图", "Alt+T".into())),
+                .child(kv_row(theme, "显隐全部贴图", "Alt+T".into()))
+                .child(kv_row(theme, "切换鼠标下贴图穿透", "Alt+P".into()))
+                .child(kv_row(theme, "解除全部贴图穿透", "Alt+Shift+P".into())),
         )
         .child(keys_card)
 }
@@ -107,7 +134,20 @@ pub fn ai_tab(
     });
     let guide_state = ocr_dep_state;
 
-    // OCR engine grid: 3 × 2 aligned option tiles.
+    // Real OCR engine on Linux/this build: local Tesseract (selected, enabled).
+    // The 6 cloud/Apple engine kinds are not wired to any backend -> disabled
+    // and explicitly tagged 即将推出 (never selectable).
+    let ocr_real_row = view().flex_row().gap_2().child(
+        engine_choice_tile(
+            theme,
+            || "Tesseract 离线".to_owned(),
+            move || MSnipL10n::tr(lang(), "本地离线"),
+            || true,
+            || {},
+            false,
+        )
+        .flex_1(),
+    );
     let mut ocr_row_1 = view().flex_row().gap_2();
     for engine in &OCREngineKind::ALL[0..3] {
         let engine = *engine;
@@ -205,7 +245,11 @@ pub fn ai_tab(
                         .flex_col()
                         .gap_2()
                         .child(field_caption(theme, move || {
-                            MSnipL10n::tr(lang(), "识别引擎")
+                            "当前生效引擎（本地 Tesseract）".to_owned()
+                        }))
+                        .child(ocr_real_row)
+                        .child(field_caption(theme, move || {
+                            MSnipL10n::tr(lang(), "其他识别引擎（即将推出，暂不可选）").to_owned()
                         }))
                         .child(ocr_row_1)
                         .child(ocr_row_2),
@@ -314,7 +358,7 @@ pub fn ai_tab(
                         .flex_col()
                         .gap_2()
                         .child(field_caption(theme, move || {
-                            MSnipL10n::tr(lang(), "识别引擎")
+                            "识别引擎（当前仅本地离线公式可用，其余即将推出）".to_owned()
                         }))
                         .child(latex_row_1)
                         .child(latex_row_2),
@@ -347,25 +391,16 @@ pub fn ai_tab(
 }
 
 fn ocr_engine_tag(engine: OCREngineKind, lang: ResolvedLanguage) -> String {
-    let key = match engine {
-        OCREngineKind::AppleVision => "本地离线",
-        OCREngineKind::VisionLlm => "多模态大模型",
-        OCREngineKind::BaiduOcr | OCREngineKind::TencentOcr | OCREngineKind::YoudaoOcr => "云端 API",
-        OCREngineKind::CustomHttp => "自定义接口",
-    };
-    MSnipL10n::tr(lang, key)
+    let _ = engine;
+    MSnipL10n::tr(lang, "即将推出")
 }
 
 fn latex_engine_tag(engine: LatexEngineKind, lang: ResolvedLanguage) -> String {
-    let key = match engine {
-        LatexEngineKind::AutoVisionLlm => "多模态大模型",
-        LatexEngineKind::SimpleTex => "专用公式服务",
-        LatexEngineKind::Mathpix => "学术公式服务",
-        LatexEngineKind::OfflineBasic => "无需联网",
-        LatexEngineKind::Pix2Tex | LatexEngineKind::RapidLatex => "本地模型",
-        LatexEngineKind::CustomHttp => "自定义接口",
-    };
-    MSnipL10n::tr(lang, key)
+    if engine == LatexEngineKind::OfflineBasic {
+        MSnipL10n::tr(lang, "本地离线")
+    } else {
+        MSnipL10n::tr(lang, "即将推出")
+    }
 }
 
 fn ai_section_header(
@@ -424,10 +459,10 @@ fn engine_choice_tile(
     tag: impl Fn() -> String + 'static,
     selected: impl Fn() -> bool + Copy + 'static,
     on_press: impl Fn() + 'static,
+    disabled: bool,
 ) -> View {
     let a11y = label.clone();
-    view().flex_1().min_w(px(0.0)).child(
-        button(theme, ButtonVariant::Secondary, ButtonSize::Fill)
+    let mut btn = button(theme, ButtonVariant::Secondary, ButtonSize::Fill)
         .w_full()
         .min_w(px(0.0))
         .h(px(52.0))
@@ -443,8 +478,12 @@ fn engine_choice_tile(
                 .border_color(move || to_hsla(theme.geek().accent))
         })
         .accessibility_label(move || Some(a11y().into()))
-        .on_press(on_press)
-        .child(
+        .disabled(disabled);
+    if !disabled {
+        btn = btn.on_press(on_press);
+    }
+    view().flex_1().min_w(px(0.0)).child(
+        btn.child(
             view()
                 .w_full()
                 .flex_col()
@@ -481,7 +520,7 @@ fn engine_choice_tile(
 
 fn ocr_engine_tile(
     theme: ThemeSignals,
-    cfg: Signal<AppConfig>,
+    _cfg: Signal<AppConfig>,
     engine: OCREngineKind,
     lang: impl Fn() -> ResolvedLanguage + Copy + 'static,
 ) -> impl IntoElement {
@@ -489,10 +528,9 @@ fn ocr_engine_tile(
         theme,
         move || engine.short_name(lang()),
         move || ocr_engine_tag(engine, lang()),
-        move || cfg.get().ocr_engine_kind == engine,
-        move || {
-            cfg.set(ConfigStore::global().update(|c| c.ocr_engine_kind = engine));
-        },
+        || false,
+        || {},
+        true,
     )
 }
 
@@ -502,14 +540,20 @@ fn latex_engine_tile(
     engine: LatexEngineKind,
     lang: impl Fn() -> ResolvedLanguage + Copy + 'static,
 ) -> impl IntoElement {
+    let wired = engine == LatexEngineKind::OfflineBasic;
+    // `OfflineBasic` is the only wired (and thus only selectable) formula engine;
+    // show it selected immediately regardless of stale stored cloud preferences.
     engine_choice_tile(
         theme,
         move || engine.short_name(lang()),
         move || latex_engine_tag(engine, lang()),
-        move || cfg.get().latex_engine_kind == engine,
+        move || wired,
         move || {
-            cfg.set(ConfigStore::global().update(|c| c.latex_engine_kind = engine));
+            if wired {
+                cfg.set(ConfigStore::global().update(|c| c.latex_engine_kind = LatexEngineKind::OfflineBasic));
+            }
         },
+        !wired,
     )
 }
 
@@ -818,11 +862,42 @@ fn ocr_guidance_card(
                             theme,
                             ButtonVariant::Primary,
                             ButtonSize::Medium,
+                            || "一键安装".to_owned(),
+                            move || {
+                                if let Some(cmd) = state
+                                    .get_untracked()
+                                    .and_then(|(_, guidance)| guidance)
+                                    .map(|g| g.primary_command)
+                                {
+                                    toast_msg.set(Some(SharedString::from(
+                                        "正在安装依赖，请在系统授权窗口确认（若用终端安装请稍候）…",
+                                    )));
+                                    spawn(async move {
+                                        let res = blocking(move || {
+                                            msnip_platform::install_packages_one_click(&cmd)
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| Err(format!("安装任务失败: {e}")));
+                                        let ok = res.is_ok();
+                                        let msg = res.unwrap_or_else(|e| e);
+                                        toast_msg.set(Some(SharedString::from(msg)));
+                                        if ok {
+                                            state.set(None);
+                                            refresh_ocr_probe(state);
+                                        }
+                                    });
+                                }
+                            },
+                        ))
+                        .child(text_button(
+                            theme,
+                            ButtonVariant::Secondary,
+                            ButtonSize::Medium,
                             move || {
                                 state
                                     .get()
                                     .and_then(|(_, guidance)| guidance)
-                                    .map(|g| format!("复制 {} 命令", g.detected_platform))
+                                    .map(|_| "复制本机命令".to_owned())
                                     .unwrap_or_default()
                             },
                             move || {

@@ -25,7 +25,8 @@ use nsh_platform_linux::{
 
 use crate::layer_shell_linux;
 use crate::surface_actions::{
-    handle_escape_progressive, handle_key_pressed, rgba_to_cairo_surface, update_draft,
+    cancel_shift_tap_candidate, handle_escape_progressive, handle_key_pressed, handle_key_released,
+    rgba_to_cairo_surface, update_draft,
 };
 use crate::surface_draw::{AnnotationLayerCache, DrawContext, draw_capture_surface};
 
@@ -196,6 +197,8 @@ impl LinuxCaptureSurface {
                         let area_k = area_weak.clone();
                         let ctx_k = ctx_win.clone();
                         let win_weak = win.downgrade();
+                        let win_rel = win_weak.clone();
+                        let ctx_rel = ctx_win.clone();
                         key_ctrl.connect_key_pressed(move |_, key, _keycode, mods| {
                             // If the Text tool's inline input box is focused, let it consume typing keys
                             // and only intercept Escape to unfocus back to the canvas.
@@ -227,6 +230,15 @@ impl LinuxCaptureSurface {
                                 area.queue_draw();
                             }
                             prop
+                        });
+                        key_ctrl.connect_key_released(move |_, key, _keycode, mods| {
+                            if let Some(win_ref) = win_rel.upgrade()
+                                && let Some(focus) = gtk::prelude::GtkWindowExt::focus(&win_ref)
+                                && focus.is::<gtk::Editable>()
+                            {
+                                return;
+                            }
+                            let _ = handle_key_released(key, mods, &ctx_rel);
                         });
                         win.add_controller(key_ctrl);
                     }
@@ -347,6 +359,7 @@ impl LinuxCaptureSurface {
             let area_weak = area.downgrade();
             let ctx_rc = ctx.clone();
             rclick.connect_pressed(move |gesture, _, x, y| {
+                cancel_shift_tap_candidate();
                 let Some(area) = area_weak.upgrade() else {
                     return;
                 };
@@ -438,6 +451,7 @@ impl LinuxCaptureSurface {
             let area_weak = area.downgrade();
             let ctx_begin = ctx.clone();
             drag.connect_drag_begin(move |gesture, x, y| {
+                cancel_shift_tap_candidate();
                 let store = CaptureSessionStore::global();
                 let Some(area) = area_weak.upgrade() else {
                     return;

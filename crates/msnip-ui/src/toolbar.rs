@@ -162,7 +162,7 @@ fn main_bar_width_for(state: &ToolbarUiState, mode: ToolbarMode) -> f64 {
     .collect();
     items.push(row_width(&appearance, PILL_GAP));
     items.push(1.0); // divider
-    let intelligence: Vec<f64> = ["识字", "公式", "打码", "扫码", "长图"]
+    let intelligence: Vec<f64> = ["识字", "公式", "打码", "扫码"]
         .iter()
         .map(|s| label_button_width(s))
         .collect();
@@ -517,6 +517,189 @@ fn local_hit_rects(l: &LocalToolbarLayout) -> (msnip_core::Rect, Option<msnip_co
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Runs OCR on the current selection on a worker thread and presents the result.
+/// Shared by the toolbar 识字 button and canvas shortcut `T` (`Shift+T` -> LaTeX).
+/// Never closes the capture overlay on failure or when nothing was recognized.
+pub(crate) fn run_ocr_flow(
+    overlay_open: Signal<bool>,
+    ocr_state: Signal<OcrPanelState>,
+    silent_ocr_toast: Signal<SilentOcrToastState>,
+    toast_msg: Signal<Option<SharedString>>,
+) {
+    let store = CaptureSessionStore::global();
+    let current_cfg = msnip_platform::ConfigStore::global().snapshot();
+    // Cheap metadata-only read on the UI thread for initial toast presentation;
+    // the full-resolution render itself runs on a worker thread below.
+    let pre = store.read(|s| {
+        s.selection
+            .filter(|sel| sel.width >= 2.0 && sel.height >= 2.0)
+            .map(|sel| (sel, s.viewport_w.max(1.0), s.viewport_h.max(1.0)))
+    });
+    let Some((sel, vw, vh)) = pre else {
+        toast_msg.set(Some(SharedString::from(
+            "请先框选截图区域（至少 2×2 pt）后再执行此操作",
+        )));
+        return;
+    };
+    let initial_decision = decide_ocr_presentation(
+        &current_cfg,
+        msnip_core::Size::new(sel.width, sel.height),
+        msnip_core::Size::new(vw, vh),
+        sel.height > sel.width * 3.0 || sel.width > sel.height * 3.0,
+        false,
+    );
+    if !initial_decision.opens_dual_pane {
+        silent_ocr_toast.update(|s| s.begin());
+    }
+    // Spawn detached from the toolbar node so closing the overlay never cancels the task.
+    Owner::detached().run(|| {
+        spawn(async move {
+            let worker_cfg = current_cfg.clone();
+            let job = blocking(move || {
+                let (source_img, crop) = store.selection_image_and_crop()?;
+                let (w, h) = (crop.width, crop.height);
+                let decision = decide_ocr_presentation(
+                    &worker_cfg,
+                    crop.image_size_pt(),
+                    crop.screen_size_pt,
+                    crop.is_long_image,
+                    false,
+                );
+                store
+                    .invoke_ocr_hook(crop)
+                    .map(|res| (source_img, w, h, decision, res))
+            })
+            .await;
+            let ocr_res = match job {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("识字任务失败: {e}")),
+            };
+            match ocr_res {
+                Ok((source_img, w, h, decision, res)) => {
+                    let missing_zh = res.engine_label.contains("缺少中文包");
+                    let switched = silent_ocr_toast.get_untracked().switched_to_dual;
+                    silent_ocr_toast.update(|s| s.finish());
+                    let mut panel = OcrPanelState::from_result(
+                        w,
+                        h,
+                        res.engine_label,
+                        res.observations,
+                        res.barcodes,
+                        res.sensitive_matches,
+                    )
+                    .with_source_crop(source_img);
+                    if missing_zh {
+                        panel.install_guidance = Some(
+                            msnip_platform::detect_ocr_install_guidance(
+                                msnip_platform::OcrDependencyIssue::MissingChinesePack,
+                            ),
+                        );
+                    }
+                    let clip_text = panel.primary_clipboard_text();
+                    if decision.opens_dual_pane || switched {
+                        ocr_state.set(panel);
+                        overlay_open.set(false);
+                    } else {
+                        let escalate = should_escalate_to_dual(
+                            decision,
+                            &panel,
+                            &current_cfg.ocr_auto_open_policy,
+                        );
+                        if !clip_text.is_empty() {
+                            let clip = clip_text.clone();
+                            let copied = blocking(move || msnip_platform::write_text_clipboard(&clip)).await;
+                            match copied {
+                                Ok(Ok(())) => {
+                                    if escalate {
+                                        ocr_state.set(panel);
+                                        overlay_open.set(false);
+                                    } else {
+                                        panel.open = false;
+                                        ocr_state.set(panel);
+                                        toast_msg.set(Some(SharedString::from(if missing_zh {
+                                            "已复制文字（缺少中文包 chi_sim，中文识别需安装语言包）"
+                                        } else {
+                                            "已识别并复制文字"
+                                        })));
+                                    }
+                                }
+                                _ => {
+                                    toast_msg.set(Some(SharedString::from(
+                                        "文字已识别但写入剪贴板失败 · 截图保留，可改看双栏重试",
+                                    )));
+                                }
+                            }
+                        } else {
+                            // Empty result in silent mode: keep screenshot open so the user can retry.
+                            toast_msg.set(Some(SharedString::from(if missing_zh {
+                                "缺少中文语言包 chi_sim（可在 设置 → 识别与隐私 一键安装）"
+                            } else {
+                                "未识别到文字 · 截图保留，可调整选区后重试"
+                            })));
+                        }
+                    }
+                }
+                Err(err) => {
+                    silent_ocr_toast.update(|s| s.finish());
+                    // Failure NEVER closes the capture overlay and NEVER opens a fake engine panel.
+                    toast_msg.set(Some(SharedString::from(format!(
+                        "识字失败：{err} · 截图已保留"
+                    ))));
+                }
+            }
+        });
+    });
+}
+
+/// Runs offline formula recognition on the current selection. Never closes the
+/// capture overlay on failure or empty recognition; uses truthful `OfflineBasic`
+/// engine kind since the wired backend is local Tesseract + spatial layout.
+pub(crate) fn run_latex_flow(
+    overlay_open: Signal<bool>,
+    latex_state: Signal<LatexPanelState>,
+    toast_msg: Signal<Option<SharedString>>,
+) {
+    use msnip_core::ocr::LatexEngineKind;
+    let store = CaptureSessionStore::global();
+    let wrap_format = msnip_platform::ConfigStore::global()
+        .snapshot()
+        .latex_wrap_format;
+    Owner::detached().run(|| {
+        spawn(async move {
+            let res = blocking(move || {
+                let crop = store.crop_selection_rgba()?;
+                let (w, h) = (crop.width, crop.height);
+                store.invoke_latex_hook(crop).map(|res| (res, w, h))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("公式任务失败: {e}")));
+            match res {
+                Ok((res, _, _)) if res.latex.trim().is_empty() => {
+                    toast_msg.set(Some(SharedString::from(
+                        "未识别到公式内容 · 截图保留，可框选更清晰的公式区域重试",
+                    )));
+                }
+                Ok((res, w, h)) => {
+                    latex_state.set(LatexPanelState::from_result(
+                        &res.latex,
+                        LatexEngineKind::OfflineBasic,
+                        res.engine_label,
+                        wrap_format,
+                        w,
+                        h,
+                    ));
+                    overlay_open.set(false);
+                }
+                Err(err) => {
+                    toast_msg.set(Some(SharedString::from(format!(
+                        "公式识别失败：{err} · 截图保留可重试"
+                    ))));
+                }
+            }
+        });
+    });
+}
+
 pub fn floating_dual_toolbar(
     theme: ThemeSignals,
     cfg: Signal<AppConfig>,
@@ -900,7 +1083,7 @@ fn dual_toolbar(
                     move || sync(store.cycle_backdrop()),
                 )))
                 .child(bar_divider(theme))
-                // 2.5) M3/M4 Intelligence Actions: OCR, LaTeX, One-Click Redact, Multi-Code, Longshot
+                // 2.5) Wired Intelligence Actions: OCR, LaTeX, One-Click Redact, Multi-Code (Longshot hidden: unimplemented)
                 .child(
                     view()
                         .flex_row()
@@ -912,114 +1095,7 @@ fn dual_toolbar(
                     ButtonSize::Toolbar,
                     Icon::ScanText,
                     || "识字".into(),
-                    move || {
-                        let current_cfg = cfg.get();
-                        let crop = match store.crop_selection_rgba() {
-                            Ok(c) => c,
-                            Err(err) => {
-                                toast_msg.set(Some(SharedString::from(err)));
-                                return;
-                            }
-                        };
-                        let decision = decide_ocr_presentation(
-                            &current_cfg,
-                            crop.image_size_pt(),
-                            crop.screen_size_pt,
-                            crop.is_long_image,
-                            false,
-                        );
-                        let (w, h) = (crop.width, crop.height);
-                        // Keep the capture overlay mounted until OCR finishes: closing it
-                        // here would dispose this window's reactive owner and cancel the
-                        // spawned OCR task, making the screenshot area just vanish.
-                        if !decision.opens_dual_pane {
-                            silent_ocr_toast.update(|s| s.begin());
-                        }
-                        spawn(async move {
-                            let ocr_res = blocking(move || {
-                                store.invoke_ocr_hook(crop)
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(format!("识字任务失败: {e}")));
-                            match ocr_res {
-                                Ok(res) => {
-                                    let missing_zh = res.engine_label.contains("缺少中文包");
-                                    let switched = silent_ocr_toast.get().switched_to_dual;
-                                    silent_ocr_toast.update(|s| s.finish());
-                                    let mut panel = OcrPanelState::from_result(
-                                        w,
-                                        h,
-                                        res.engine_label,
-                                        res.observations,
-                                        res.barcodes,
-                                        res.sensitive_matches,
-                                    );
-                                    if missing_zh {
-                                        panel.install_guidance = Some(
-                                            msnip_platform::detect_ocr_install_guidance(
-                                                msnip_platform::OcrDependencyIssue::MissingChinesePack,
-                                            ),
-                                        );
-                                    }
-                                    let clip_text = panel.primary_clipboard_text();
-                                    if !decision.opens_dual_pane && !switched {
-                                        let escalate = should_escalate_to_dual(
-                                            decision,
-                                            &panel,
-                                            &current_cfg.ocr_auto_open_policy,
-                                        );
-                                        if !clip_text.is_empty() {
-                                            let clip = clip_text.clone();
-                                            let _ = blocking(move || {
-                                                msnip_platform::write_text_clipboard(&clip)
-                                            })
-                                            .await;
-                                        }
-                                        if escalate || (missing_zh && clip_text.is_empty()) {
-                                            ocr_state.set(panel);
-                                            overlay_open.set(false);
-                                        } else {
-                                            panel.open = false;
-                                            ocr_state.set(panel);
-                                            toast_msg.set(Some(SharedString::from(
-                                                if clip_text.is_empty() {
-                                                    "未识别到文字"
-                                                } else if missing_zh {
-                                                    "已复制文字 · 缺少中文语言包 chi_sim（可在设置中查看安装命令）"
-                                                } else {
-                                                    "已识别并复制文字"
-                                                },
-                                            )));
-                                        }
-                                    } else {
-                                        ocr_state.set(panel);
-                                        overlay_open.set(false);
-                                    }
-                                }
-                                Err(err) => {
-                                    silent_ocr_toast.update(|s| s.finish());
-                                    let mut panel = OcrPanelState::from_result(
-                                        w,
-                                        h,
-                                        "未检测到 Tesseract",
-                                        Vec::new(),
-                                        Vec::new(),
-                                        Vec::new(),
-                                    );
-                                    panel.install_guidance = Some(
-                                        msnip_platform::detect_ocr_install_guidance(
-                                            msnip_platform::OcrDependencyIssue::MissingEngine,
-                                        ),
-                                    );
-                                    ocr_state.set(panel);
-                                    overlay_open.set(false);
-                                    toast_msg.set(Some(SharedString::from(format!(
-                                        "识字失败: {err}"
-                                    ))));
-                                }
-                            }
-                        });
-                    },
+                    move || run_ocr_flow(overlay_open, ocr_state, silent_ocr_toast, toast_msg),
                 ))
                 .child(icon_text_button(
                     theme,
@@ -1027,39 +1103,7 @@ fn dual_toolbar(
                     ButtonSize::Toolbar,
                     Icon::Sigma,
                     || "公式".into(),
-                    move || {
-                        let engine_kind = cfg.get().latex_engine_kind;
-                        let wrap_format = cfg.get().latex_wrap_format;
-                        spawn(async move {
-                            let res = blocking(move || {
-                                let crop = store.crop_selection_rgba()?;
-                                let (w, h) = (crop.width, crop.height);
-                                let res = store.invoke_latex_hook(crop)?;
-                                Ok::<_, String>((res, w, h))
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(format!("公式任务失败: {e}")));
-                            match res {
-                                Ok((res, w, h)) => {
-                                    overlay_open.set(false);
-                                    latex_state.set(LatexPanelState::from_result(
-                                        &res.latex,
-                                        engine_kind,
-                                        res.engine_label,
-                                        wrap_format,
-                                        w,
-                                        h,
-                                    ));
-                                }
-                                Err(err) => {
-                                    overlay_open.set(false);
-                                    toast_msg.set(Some(SharedString::from(format!(
-                                        "公式识别失败: {err}"
-                                    ))));
-                                }
-                            }
-                        });
-                    },
+                    move || run_latex_flow(overlay_open, latex_state, toast_msg),
                 ))
                 .child(icon_text_button(
                     theme,
@@ -1072,25 +1116,26 @@ fn dual_toolbar(
                         spawn(async move {
                             let res = blocking(move || {
                                 let crop = store.crop_selection_rgba()?;
-                                store.invoke_redact_hook(crop)
+                                let matches = store.invoke_redact_hook(crop)?;
+                                if matches.is_empty() {
+                                    return Ok(None);
+                                }
+                                let count = matches.len();
+                                let next = store.apply_sensitive_redactions(&matches, style_pref);
+                                Ok(Some((count, next)))
                             })
                             .await
                             .unwrap_or_else(|e| Err(format!("打码任务失败: {e}")));
                             match res {
-                                Ok(matches) if !matches.is_empty() => {
-                                    let count = matches.len();
-                                    let next = store
-                                        .apply_sensitive_redactions(&matches, style_pref);
+                                Ok(Some((count, next))) => {
                                     sync(next);
                                     toast_msg.set(Some(SharedString::from(format!(
                                         "已打码 {count} 处敏感信息"
                                     ))));
                                 }
-                                Ok(_) => toast_msg
+                                Ok(None) => toast_msg
                                     .set(Some(SharedString::from("未发现敏感字段"))),
-                                Err(err) => toast_msg.set(Some(SharedString::from(format!(
-                                    "打码失败: {err}"
-                                )))),
+                                Err(err) => toast_msg.set(Some(SharedString::from(err))),
                             }
                         });
                     },
@@ -1127,38 +1172,12 @@ fn dual_toolbar(
                                 Ok(_) => toast_msg.set(Some(SharedString::from(
                                     "未识别到二维码或条码",
                                 ))),
-                                Err(err) => toast_msg.set(Some(SharedString::from(format!(
-                                    "扫码失败: {err}"
-                                )))),
+                                Err(err) => toast_msg.set(Some(SharedString::from(err))),
                             }
                         });
                     },
                 ))
-                .child(icon_text_button(
-                    theme,
-                    ButtonVariant::Ghost,
-                    ButtonSize::Toolbar,
-                    Icon::Longshot,
-                    || "长图".into(),
-                    move || {
-                        spawn(async move {
-                            let res = blocking(move || {
-                                store.invoke_longshot_hook()
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(format!("长截图任务失败: {e}")));
-                            match res {
-                                Ok(msg) => {
-                                    overlay_open.set(false);
-                                    toast_msg.set(Some(SharedString::from(msg)));
-                                }
-                                Err(err) => toast_msg.set(Some(SharedString::from(format!(
-                                    "长截图失败: {err}"
-                                )))),
-                            }
-                        });
-                    },
-                )))
+                )
                     },
                 ))
                 // PinEdit One-Click Sensitive Redaction
@@ -1176,20 +1195,24 @@ fn dual_toolbar(
                                 spawn(async move {
                                     let res = blocking(move || {
                                         let crop = store.crop_selection_rgba()?;
-                                        store.invoke_redact_hook(crop)
+                                        let matches = store.invoke_redact_hook(crop)?;
+                                        if matches.is_empty() {
+                                            return Ok(None);
+                                        }
+                                        let count = matches.len();
+                                        let next = store.apply_sensitive_redactions(&matches, style_pref);
+                                        Ok(Some((count, next)))
                                     })
                                     .await
                                     .unwrap_or_else(|e| Err(format!("打码任务失败: {e}")));
                                     match res {
-                                        Ok(matches) if !matches.is_empty() => {
-                                            let count = matches.len();
-                                            let next = store.apply_sensitive_redactions(&matches, style_pref);
+                                        Ok(Some((count, next))) => {
                                             sync(next);
                                             toast_msg.set(Some(SharedString::from(format!(
                                                 "已打码 {count} 处敏感信息"
                                             ))));
                                         }
-                                        Ok(_) => toast_msg.set(Some(SharedString::from("未发现敏感字段"))),
+                                        Ok(None) => toast_msg.set(Some(SharedString::from("未发现敏感字段"))),
                                         Err(err) => toast_msg.set(Some(SharedString::from(format!(
                                             "打码失败: {err}"
                                         )))),
@@ -1218,24 +1241,25 @@ fn dual_toolbar(
                     Icon::Pin,
                     || "贴图".into(),
                     move || {
-                        spawn(async move {
-                            let res = blocking(move || {
-                                store.bake_and_pin()
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(format!("贴图任务失败: {e}")));
-                            overlay_open.set(false);
-                            match res {
-                                Ok((_, rev, msg)) => {
-                                    pins_hidden.set(false);
-                                    pin_rev.set(rev);
-                                    history_rev.update(|v| *v = v.wrapping_add(1));
-                                    toast_msg.set(Some(SharedString::from(msg)));
+                        Owner::detached().run(|| {
+                            spawn(async move {
+                                let res = blocking(move || store.bake_and_pin()).await;
+                                match res {
+                                    Ok(Ok((_, rev, msg))) => {
+                                        overlay_open.set(false);
+                                        pins_hidden.set(false);
+                                        pin_rev.set(rev);
+                                        history_rev.update(|v| *v = v.wrapping_add(1));
+                                        toast_msg.set(Some(SharedString::from(msg)));
+                                    }
+                                    Ok(Err(err)) => toast_msg.set(Some(SharedString::from(format!(
+                                        "贴图失败：{err} · 截图保留"
+                                    )))),
+                                    Err(e) => toast_msg.set(Some(SharedString::from(format!(
+                                        "贴图任务失败: {e}"
+                                    )))),
                                 }
-                                Err(err) => toast_msg.set(Some(SharedString::from(format!(
-                                    "贴图失败: {err}"
-                                )))),
-                            }
+                            });
                         });
                     },
                 ))
@@ -1247,21 +1271,27 @@ fn dual_toolbar(
                     || "保存".into(),
                     move || {
                         let cfg_snapshot = msnip_platform::ConfigStore::global().snapshot();
-                        spawn(async move {
-                            let res = blocking(move || {
-                                store
-                                    .bake_and_quick_save(cfg_snapshot.export_image_format)
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(format!("保存任务失败: {e}")));
-                            overlay_open.set(false);
-                            history_rev.update(|v| *v = v.wrapping_add(1));
-                            match res {
-                                Ok(msg) => toast_msg.set(Some(SharedString::from(msg))),
-                                Err(err) => toast_msg.set(Some(SharedString::from(format!(
-                                    "保存失败: {err}"
-                                )))),
-                            }
+                        Owner::detached().run(|| {
+                            spawn(async move {
+                                let res = blocking(move || {
+                                    store
+                                        .bake_and_quick_save(cfg_snapshot.export_image_format)
+                                })
+                                .await;
+                                match res {
+                                    Ok(Ok(msg)) => {
+                                        overlay_open.set(false);
+                                        history_rev.update(|v| *v = v.wrapping_add(1));
+                                        toast_msg.set(Some(SharedString::from(msg)));
+                                    }
+                                    Ok(Err(err)) => toast_msg.set(Some(SharedString::from(format!(
+                                        "保存失败：{err} · 截图保留"
+                                    )))),
+                                    Err(e) => toast_msg.set(Some(SharedString::from(format!(
+                                        "保存任务失败: {e}"
+                                    )))),
+                                }
+                            });
                         });
                     },
                 ))
@@ -1280,20 +1310,23 @@ fn dual_toolbar(
                     Icon::Check,
                     || "复制".into(),
                     move || {
-                        spawn(async move {
-                            let res = blocking(move || {
-                                store.bake_and_copy(false)
-                            })
-                            .await
-                            .unwrap_or_else(|e| Err(format!("复制任务失败: {e}")));
-                            overlay_open.set(false);
-                            history_rev.update(|v| *v = v.wrapping_add(1));
-                            match res {
-                                Ok(msg) => toast_msg.set(Some(SharedString::from(msg))),
-                                Err(err) => toast_msg.set(Some(SharedString::from(format!(
-                                    "复制失败: {err}"
-                                )))),
-                            }
+                        Owner::detached().run(|| {
+                            spawn(async move {
+                                let res = blocking(move || store.bake_and_copy(false)).await;
+                                match res {
+                                    Ok(Ok(msg)) => {
+                                        overlay_open.set(false);
+                                        history_rev.update(|v| *v = v.wrapping_add(1));
+                                        toast_msg.set(Some(SharedString::from(msg)));
+                                    }
+                                    Ok(Err(err)) => toast_msg.set(Some(SharedString::from(format!(
+                                        "复制失败：{err} · 截图保留"
+                                    )))),
+                                    Err(e) => toast_msg.set(Some(SharedString::from(format!(
+                                        "复制任务失败: {e}"
+                                    )))),
+                                }
+                            });
                         });
                     },
                 )

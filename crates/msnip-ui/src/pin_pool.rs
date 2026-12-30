@@ -1,13 +1,17 @@
-//! Floating Desktop Pin Window Pool (up to 8 on-demand `WindowKind::Panel` slots).
+//! Floating Desktop Pin Window Pool (dynamic on-demand `WindowKind::Panel` windows).
 //!
-//! Closed slots drop their `Arc<RgbaImage>` immediately for zero idle RAM.
+//! Live pins are NEVER silently overwritten or evicted (a 9th/20th pin appends a new
+//! slot). Closed pins move to a bounded recoverable LIFO stack (`restore_last_closed`
+//! / `restore_all_closed`) while `Alt+T` (`pins_hidden`) merely hides them in place.
+//! `ghost_mode` is true input click-through (`WindowPointerEvents::None` -> empty
+//! Wayland input region) with global hotkeys and one-click restore-all.
 //! Supports 8-direction frameless edge/corner drag resize, multiplicative scroll-wheel
 //! zoom (`0.1..=12.0`) that resizes the window proportionally (and keeps zooming the
 //! image inside the window when the window itself reaches screen/box bounds),
 //! `Ctrl+Scroll` opacity, ghost click-through, luminous glow rim, lossless 90° rotation
 //! & horizontal flip, drag-anywhere movement, double-click close, Copy, and Quick Save.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::capture_session::ToolbarUiState;
@@ -25,7 +29,11 @@ use nsh_core::prelude::*;
 use crate::theme_bridge::{ThemeSignals, geek_card, runtime_capabilities, to_hsla};
 use crate::ui::{ButtonSize, ButtonVariant, Icon, icon_button};
 
+/// Historical default slot hint retained for callers/imports; the pool itself is
+/// a dynamic `Vec` and grows past this with zero silent eviction.
 pub const PIN_POOL_SLOTS: usize = 8;
+/// Maximum number of closed pins kept for recovery via `restore_last_closed`.
+pub const MAX_CLOSED_PIN_STACK: usize = 32;
 
 /// Transparent margin around a pin image for its soft ambient shadow/glow
 /// (matches the original MSnip `PinGlowContainerView.glowPadding = 14`).
@@ -153,41 +161,92 @@ impl Default for PinSlotSummary {
     }
 }
 
+/// Identifies a currently active pin row for keyed window mounting (`each` by pin id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinSlotEntry {
+    pub slot: usize,
+    pub id: u64,
+}
+
 pub struct PinPoolStore {
-    slots: RwLock<[Option<PinItem>; PIN_POOL_SLOTS]>,
+    slots: RwLock<Vec<Option<PinItem>>>,
+    closed_stack: RwLock<Vec<PinItem>>,
     pool_rev: AtomicU64,
-    bar_hovered: [AtomicBool; PIN_POOL_SLOTS],
+    bar_hovered: RwLock<Vec<bool>>,
 }
 
 impl PinPoolStore {
+    fn empty() -> Self {
+        Self {
+            slots: RwLock::new(Vec::new()),
+            closed_stack: RwLock::new(Vec::new()),
+            pool_rev: AtomicU64::new(1),
+            bar_hovered: RwLock::new(Vec::new()),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn test_pool() -> Self {
-        Self {
-            slots: RwLock::new(std::array::from_fn(|_| None)),
-            pool_rev: AtomicU64::new(1),
-            bar_hovered: std::array::from_fn(|_| AtomicBool::new(false)),
-        }
+        Self::empty()
     }
 
     pub fn global() -> &'static Self {
         static INSTANCE: OnceLock<PinPoolStore> = OnceLock::new();
-        INSTANCE.get_or_init(|| Self {
-            slots: RwLock::new(std::array::from_fn(|_| None)),
-            pool_rev: AtomicU64::new(1),
-            bar_hovered: std::array::from_fn(|_| AtomicBool::new(false)),
-        })
+        INSTANCE.get_or_init(Self::empty)
     }
 
     pub fn set_bar_hovered(&self, slot: usize, hovered: bool) {
-        if let Some(flag) = self.bar_hovered.get(slot) {
-            flag.store(hovered, Ordering::Relaxed);
+        let mut guard = self.bar_hovered.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = guard.get_mut(slot) {
+            *h = hovered;
         }
     }
 
     pub fn is_bar_hovered(&self, slot: usize) -> bool {
         self.bar_hovered
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
             .get(slot)
-            .is_some_and(|f| f.load(Ordering::Relaxed))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn sync_bar_hovered_len(&self, len: usize) {
+        let mut guard = self.bar_hovered.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < len {
+            guard.resize(len, false);
+        } else if guard.len() > len {
+            guard.truncate(len);
+        }
+    }
+
+    /// Inserts an item into a free hole or appends a brand-new slot (never evicts).
+    fn insert_item(&self, item: PinItem) -> usize {
+        let (slot, len) = {
+            let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(idx) = guard.iter().position(|s| s.is_none()) {
+                guard[idx] = Some(item);
+                (idx, guard.len())
+            } else {
+                guard.push(Some(item));
+                (guard.len() - 1, guard.len())
+            }
+        };
+        self.sync_bar_hovered_len(len);
+        self.set_bar_hovered(slot, false);
+        slot
+    }
+
+    pub fn active_pin_entries(&self) -> Vec<PinSlotEntry> {
+        self.slots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, s)| {
+                s.as_ref().map(|p| PinSlotEntry { slot, id: p.id })
+            })
+            .collect()
     }
 
     pub fn revision(&self) -> u64 {
@@ -204,6 +263,23 @@ impl PinPoolStore {
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|s| s.is_some())
+            .count()
+    }
+
+    pub fn closed_count(&self) -> usize {
+        self.closed_stack
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub fn passthrough_count(&self) -> usize {
+        self.slots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .flatten()
+            .filter(|p| p.ghost_mode)
             .count()
     }
 
@@ -283,24 +359,11 @@ impl PinPoolStore {
         position: Option<(f64, f64)>,
         initial_zoom: f64,
     ) -> (usize, u64) {
-        // Pick the slot under a read lock and release it before cancelling any
-        // edit session (`cancel_for_slot_in` itself reads `slots` via `slot_item`).
-        let slot = {
-            let guard = self.slots.read().unwrap_or_else(|e| e.into_inner());
-            guard.iter().position(|s| s.is_none()).unwrap_or_else(|| {
-                guard
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, s)| s.as_ref().map(|p| p.id).unwrap_or(0))
-                    .map(|(i, _)| i)
-                    .unwrap_or(0)
-            })
-        };
-        crate::pin_edit::PinEditStore::global().cancel_for_slot_in(self, slot);
-        let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
-        let id = NEXT_PIN_ID.fetch_add(1, Ordering::Relaxed);
-        guard[slot] = Some(PinItem {
-            id,
+        // Dynamic pool: reuse a closed/empty slot hole or append a new slot.
+        // NEVER overwrite or evict an existing pin (the old 8-slot pool silently
+        // replaced the oldest pin on the 9th capture).
+        let item = PinItem {
+            id: NEXT_PIN_ID.fetch_add(1, Ordering::Relaxed),
             revision: 1,
             size_rev: 1,
             image: Arc::new(image),
@@ -310,8 +373,8 @@ impl PinPoolStore {
             ghost_mode: false,
             title,
             position,
-        });
-        drop(guard);
+        };
+        let slot = self.insert_item(item);
         (slot, self.bump())
     }
 
@@ -348,27 +411,91 @@ impl PinPoolStore {
         }
     }
 
+    fn push_closed_items(&self, mut items: Vec<PinItem>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .closed_stack
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for mut item in items.drain(..) {
+            // Restore a closed pin in normal interactive state, never click-through.
+            item.ghost_mode = false;
+            guard.push(item);
+        }
+        if guard.len() > MAX_CLOSED_PIN_STACK {
+            let excess = guard.len() - MAX_CLOSED_PIN_STACK;
+            guard.drain(..excess);
+        }
+    }
+
+    /// Closes a pin window into the recoverable closed stack (LIFO). Use
+    /// `restore_last_closed` to bring it back with its image, position and zoom.
     pub fn close_slot(&self, slot: usize) -> u64 {
         crate::pin_edit::PinEditStore::global().cancel_for_slot_in(self, slot);
         self.set_bar_hovered(slot, false);
-        let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = guard.get_mut(slot) {
-            *s = None;
+        let removed = {
+            let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
+            guard.get_mut(slot).and_then(Option::take)
+        };
+        if let Some(item) = removed {
+            self.push_closed_items(vec![item]);
         }
-        drop(guard);
         self.bump()
     }
 
+    /// Closes all visible pins into the recoverable closed stack (unlike `Alt+T`
+    /// visibility toggle which only hides them in place). Recoverable with
+    /// `restore_all_closed` or `restore_last_closed`.
     pub fn close_all(&self) -> u64 {
         if std::ptr::eq(self, PinPoolStore::global()) {
             crate::pin_edit::PinEditStore::global().cancel();
         }
-        let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
-        for s in guard.iter_mut() {
-            *s = None;
+        let removed: Vec<PinItem> = {
+            let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for s in guard.iter_mut() {
+                if let Some(item) = s.take() {
+                    out.push(item);
+                }
+            }
+            out
+        };
+        if let Ok(mut h) = self.bar_hovered.write() {
+            h.fill(false);
         }
-        drop(guard);
+        self.push_closed_items(removed);
         self.bump()
+    }
+
+    /// Restores the most recently closed pin (LIFO). Returns `(slot, rev, msg)`.
+    pub fn restore_last_closed(&self) -> Option<(usize, u64, String)> {
+        let item = self
+            .closed_stack
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()?;
+        let title = item.title.clone();
+        let slot = self.insert_item(item);
+        let rev = self.bump();
+        Some((slot, rev, format!("已恢复贴图「{title}」")))
+    }
+
+    /// Restores every pin in the closed stack back onto the desktop.
+    pub fn restore_all_closed(&self) -> (usize, u64) {
+        let items: Vec<PinItem> = {
+            let mut guard = self
+                .closed_stack
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let count = items.len();
+        for item in items {
+            self.insert_item(item);
+        }
+        (count, self.bump())
     }
 
     pub fn replace_slot_image(&self, slot: usize, image: RgbaImage, expected_id: u64) -> u64 {
@@ -475,15 +602,58 @@ impl PinPoolStore {
         self.bump()
     }
 
+    /// Toggles true mouse input pass-through (`ghost_mode`) without touching the
+    /// pin's image opacity (ghost styling is a blue rim, not fake translucency).
     pub fn toggle_ghost(&self, slot: usize) -> u64 {
+        // Pass-through pins cannot be clicked to edit; exit edit mode before enabling.
+        let turning_on = self
+            .slots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|p| !p.ghost_mode);
+        if turning_on && crate::pin_edit::PinEditStore::global().is_editing_slot_in(self, slot) {
+            crate::pin_edit::PinEditStore::global().cancel_for_slot_in(self, slot);
+        }
         let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
         if let Some(Some(item)) = guard.get_mut(slot) {
             item.ghost_mode = !item.ghost_mode;
-            item.opacity = if item.ghost_mode { 0.45 } else { 1.0 };
             item.revision = item.revision.wrapping_add(1);
         }
         drop(guard);
         self.bump()
+    }
+
+    /// One-click release of pass-through across ALL pins.
+    pub fn restore_all_passthrough(&self) -> (usize, u64) {
+        let mut count = 0usize;
+        {
+            let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
+            for item in guard.iter_mut().flatten() {
+                if item.ghost_mode {
+                    item.ghost_mode = false;
+                    item.revision = item.revision.wrapping_add(1);
+                    count += 1;
+                }
+            }
+        }
+        (count, self.bump())
+    }
+
+    /// Most recently pinned slot currently in pass-through mode (fallback target
+    /// when pointer position is not over an interactive pin, e.g. on Wayland).
+    pub fn most_recent_passthrough_slot(&self) -> Option<usize> {
+        self.slots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, s)| {
+                s.as_ref().filter(|p| p.ghost_mode).map(|p| (idx, p.id))
+            })
+            .max_by_key(|(_, id)| *id)
+            .map(|(idx, _)| idx)
     }
 
     pub fn copy_slot(&self, slot: usize) -> Result<String, String> {
@@ -567,7 +737,17 @@ pub fn pin_window_slot(
         .kind(WindowKind::Panel)
         .title("MSnip Pin")
         .default_size(size(px(360.0), px(260.0)))
-        .attributes(attrs)
+        // Reactive `pointer_events`: `WindowPointerEvents::None` sets an empty
+        // input region on Wayland (and X11 shape) so clicks pass straight through.
+        .attributes(move || {
+            let mut a = attrs.clone();
+            a.pointer_events = Some(if summary().ghost_mode {
+                WindowPointerEvents::None
+            } else {
+                WindowPointerEvents::Auto
+            });
+            a
+        })
         .open(move || !pins_hidden.get() && summary().open)
         .on_open_change(move |e| {
             if e.open || pins_hidden.get() {
@@ -860,11 +1040,21 @@ pub fn pin_window_slot(
                                             .child(pin_btn(
                                                 theme,
                                                 Icon::Ghost,
-                                                "切换穿透模式",
+                                                "切换鼠标穿透（点击穿透至下层；Alt+P 切换 / Alt+Shift+P 全部恢复）",
                                                 move || {
+                                                    let was_on = PinPoolStore::global()
+                                                        .slot_item(slot)
+                                                        .is_some_and(|p| p.ghost_mode);
                                                     pin_rev.set(
                                                         PinPoolStore::global().toggle_ghost(slot),
                                                     );
+                                                    toast_msg.set(Some(SharedString::from(
+                                                        if was_on {
+                                                            "已恢复贴图鼠标交互"
+                                                        } else {
+                                                            "已开启鼠标穿透 · 按 Alt+Shift+P 或托盘菜单可一键恢复全部穿透"
+                                                        },
+                                                    )));
                                                 },
                                             ))
                                             .child(pin_btn(
@@ -1055,11 +1245,7 @@ mod tests {
 
     #[test]
     fn pin_zoom_and_rotate_update_window_size_and_size_rev() {
-        let store = PinPoolStore {
-            slots: RwLock::new(std::array::from_fn(|_| None)),
-            pool_rev: AtomicU64::new(1),
-            bar_hovered: std::array::from_fn(|_| AtomicBool::new(false)),
-        };
+        let store = PinPoolStore::test_pool();
         let img = RgbaImage {
             width: 400,
             height: 200,
@@ -1101,11 +1287,7 @@ mod tests {
 
     #[test]
     fn large_capture_opens_unshrunk_and_zooms_past_legacy_cap() {
-        let store = PinPoolStore {
-            slots: RwLock::new(std::array::from_fn(|_| None)),
-            pool_rev: AtomicU64::new(1),
-            bar_hovered: std::array::from_fn(|_| AtomicBool::new(false)),
-        };
+        let store = PinPoolStore::test_pool();
         // 1900×1100 on a 2560×1440 monitor fits comfortably -> must stay 1:1.
         let z_fit = pin_initial_fit_zoom(1900, 1100, 1.0, 2560.0, 1440.0);
         assert!((z_fit - 1.0).abs() < 1e-9);
@@ -1199,65 +1381,108 @@ mod tests {
     }
 
     #[test]
-    fn add_pin_evicting_active_edit_does_not_deadlock_and_releases_pixels() {
-        let _serial = crate::pin_edit::GLOBAL_EDIT_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let pool = PinPoolStore::global();
-        let editor = crate::pin_edit::PinEditStore::global();
-        editor.cancel();
-        pool.close_all();
-
-        for i in 0..PIN_POOL_SLOTS {
-            pool.add_pin(
+    fn ninth_and_twenty_first_pins_never_evict_existing_or_active_edits() {
+        let pool = PinPoolStore::test_pool();
+        let editor = crate::pin_edit::PinEditStore::new();
+        let mut first_ids = Vec::new();
+        for i in 0..8usize {
+            let (slot, _) = pool.add_pin(
                 RgbaImage {
                     width: 40,
                     height: 30,
                     scale_factor: 1.0,
                     rgba: vec![(20 + i * 10) as u8; 40 * 30 * 4],
                 },
-                format!("fill-{i}"),
+                format!("pin-{i}"),
                 0.4,
             );
+            first_ids.push(pool.slot_item(slot).unwrap().id);
         }
-        let oldest_slot = (0..PIN_POOL_SLOTS)
-            .min_by_key(|&s| pool.slot_item(s).map(|p| p.id).unwrap_or(u64::MAX))
-            .expect("pool full");
-        editor
-            .start(oldest_slot)
-            .expect("start editing oldest slot");
-        assert!(editor.is_editing_slot(oldest_slot));
+        editor.start_on(&pool, 0).expect("start editing first pin");
 
-        // Pool is full and oldest slot is being edited: previously this deadlocked
-        // on slots.write() -> cancel_for_slot_in -> slot_item -> slots.read().
-        // Run on a worker with a timeout so a regression fails instead of hanging.
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let (slot, _) = PinPoolStore::global().add_pin(
+        // 9th through 21st pins must append without touching any existing pin.
+        for i in 8..21usize {
+            pool.add_pin(
                 RgbaImage {
                     width: 40,
                     height: 30,
                     scale_factor: 1.0,
-                    rgba: vec![250u8; 40 * 30 * 4],
+                    rgba: vec![200u8; 40 * 30 * 4],
                 },
-                "ninth-pin".into(),
+                format!("pin-{i}"),
                 0.4,
             );
-            let _ = tx.send(slot);
-        });
-        let evicted = rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("add_pin deadlocked while evicting an actively edited slot");
-        assert_eq!(evicted, oldest_slot);
-        assert!(
-            !editor.is_editing(),
-            "evicted pin edit session must be cancelled"
-        );
-        editor.session.read(|s| {
-            assert_eq!(s.desktop.screens[0].frame.width, 1);
-            assert!(s.doc.is_empty() && s.draft.is_none());
-        });
+        }
+        assert_eq!(pool.active_count(), 21);
+        for (slot, expected_id) in first_ids.into_iter().enumerate() {
+            assert_eq!(
+                pool.slot_item(slot).map(|p| p.id),
+                Some(expected_id),
+                "slot {slot} was silently overwritten"
+            );
+        }
+        assert!(editor.is_editing_slot_in(&pool, 0), "active edit must survive 9th pin");
+        assert_eq!(pool.active_pin_entries().len(), 21);
+    }
+
+    #[test]
+    fn closed_pins_go_to_recoverable_stack_and_close_all_is_recoverable() {
+        let pool = PinPoolStore::test_pool();
+        for i in 0..3usize {
+            pool.add_pin(
+                RgbaImage {
+                    width: 60,
+                    height: 40,
+                    scale_factor: 1.0,
+                    rgba: vec![(50 + i * 20) as u8; 60 * 40 * 4],
+                },
+                format!("close-{i}"),
+                0.4,
+            );
+        }
+        let third_id = pool.slot_item(2).unwrap().id;
+        pool.close_slot(2);
+        assert!(pool.slot_item(2).is_none());
+        assert_eq!(pool.closed_count(), 1);
+
+        let (slot, _, msg) = pool.restore_last_closed().expect("restore last closed pin");
+        assert!(msg.contains("close-2"));
+        assert_eq!(pool.slot_item(slot).unwrap().id, third_id);
+        assert_eq!(pool.closed_count(), 0);
 
         pool.close_all();
+        assert_eq!(pool.active_count(), 0);
+        assert_eq!(pool.closed_count(), 3);
+        let (restored, _) = pool.restore_all_closed();
+        assert_eq!(restored, 3);
+        assert_eq!(pool.active_count(), 3);
+        assert_eq!(pool.closed_count(), 0);
+    }
+
+    #[test]
+    fn passthrough_keeps_opacity_and_restore_all_clears_every_ghost() {
+        let pool = PinPoolStore::test_pool();
+        let (a, _) = pool.add_pin(
+            RgbaImage { width: 50, height: 50, scale_factor: 1.0, rgba: vec![10u8; 50 * 50 * 4] },
+            "a".into(),
+            0.4,
+        );
+        let (b, _) = pool.add_pin(
+            RgbaImage { width: 50, height: 50, scale_factor: 1.0, rgba: vec![20u8; 50 * 50 * 4] },
+            "b".into(),
+            0.4,
+        );
+        pool.adjust_opacity(a, -0.3);
+        let alpha_before = pool.slot_item(a).unwrap().opacity;
+        pool.toggle_ghost(a);
+        pool.toggle_ghost(b);
+        assert!(pool.slot_item(a).unwrap().ghost_mode);
+        assert!((pool.slot_item(a).unwrap().opacity - alpha_before).abs() < 1e-6);
+        assert_eq!(pool.passthrough_count(), 2);
+
+        let (count, _) = pool.restore_all_passthrough();
+        assert_eq!(count, 2);
+        assert_eq!(pool.passthrough_count(), 0);
+        assert!(!pool.slot_item(b).unwrap().ghost_mode);
     }
 }
