@@ -38,11 +38,25 @@ const LABEL_GAP: f64 = 4.0;
 const COPY_PAD_X: f64 = 8.0;
 
 fn label_text_width(label: &str) -> f64 {
-    let font = ButtonSize::Toolbar.font_size() as f64;
-    label
+    text_run_width(label, ButtonSize::Toolbar.font_size() as f64)
+}
+
+/// Upper-bound estimate of a single-line text run's advance in logical points.
+/// Real desktop fonts advance CJK ideographs at ~1em and Latin/digits at ~0.55em
+/// (matching NSH's own `estimate_line`); adding 2pt per run keeps the estimate
+/// at or above real shaping advances so cards never outgrow their hit boxes on
+/// the left. (Headless `ApproxTextEngine` advances 0.55em per char, so its cards
+/// are narrower than this upper bound — placement tolerates that by anchoring on
+/// the container's right edge.)
+fn text_run_width(text: &str, font: f64) -> f64 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let advance: f64 = text
         .chars()
-        .map(|c| if c.is_ascii() { font * 0.62 } else { font * 1.1 })
-        .sum()
+        .map(|c| if c as u32 >= 0x2e80 { font } else { font * 0.55 })
+        .sum();
+    advance.ceil() + 2.0
 }
 
 fn label_button_width(label: &str) -> f64 {
@@ -135,157 +149,323 @@ fn main_bar_width(state: &ToolbarUiState) -> f64 {
     row_width(&items, SECTION_GAP) + BAR_PAD_X * 2.0 + 2.0
 }
 
-/// Computed logical placement of the floating dual toolbar anchored to the selection rect.
+fn text_pill_width(label: &str) -> f64 {
+    2.0 + ButtonSize::Toolbar.padding_x() as f64 * 2.0 + label_text_width(label)
+}
+
+/// Width of the secondary style subbar for the active tool group.
+/// Mirrors the group containers of `style_subbar` (8pt card insets + 4pt group gaps).
+fn sub_bar_width(state: &ToolbarUiState) -> f64 {
+    use msnip_core::ToolKind as T;
+    let mut groups: Vec<f64> = Vec::new();
+    match state.active_tool {
+        Some(T::Rect | T::Ellipse | T::Spotlight) => {
+            groups.push(row_width(
+                &[
+                    text_pill_width("矩形"),
+                    text_pill_width("椭圆"),
+                    text_pill_width("聚光灯"),
+                    1.0,
+                ],
+                4.0,
+            ));
+        }
+        Some(T::Pen | T::Highlighter | T::Line) => {
+            groups.push(row_width(
+                &[
+                    text_pill_width("画笔"),
+                    text_pill_width("荧光笔"),
+                    text_pill_width("直线"),
+                    1.0,
+                ],
+                4.0,
+            ));
+        }
+        Some(T::Mosaic | T::GaussianBlur) => {
+            groups.push(row_width(
+                &[text_pill_width("马赛克"), text_pill_width("毛玻璃"), 1.0],
+                4.0,
+            ));
+        }
+        _ => {}
+    }
+    if state.is_text_subbar() {
+        let font_stepper = row_width(&[CONTROL_H, 34.0, CONTROL_H, 1.0], 2.0);
+        groups.push(row_width(
+            &[label_button_width("胶囊底"), 176.0, 1.0, font_stepper],
+            4.0,
+        ));
+    } else {
+        let label_w = text_run_width(
+            &format!("{}px", state.line_width.round() as i32),
+            11.0,
+        );
+        groups.push(row_width(
+            &[CONTROL_H, CONTROL_H, CONTROL_H, CONTROL_H, CONTROL_H, label_w],
+            4.0,
+        ));
+    }
+    if state.is_text_subbar()
+        || !matches!(
+            state.active_tool,
+            Some(T::Mosaic | T::GaussianBlur | T::Eraser | T::Spotlight)
+        )
+    {
+        groups.push(row_width(
+            &[
+                1.0,
+                CONTROL_H,
+                CONTROL_H,
+                CONTROL_H,
+                CONTROL_H,
+                CONTROL_H,
+                CONTROL_H,
+                text_pill_width("吸管"),
+            ],
+            4.0,
+        ));
+    }
+    row_width(&groups, 4.0) + 8.0 * 2.0 + 2.0
+}
+
+fn toolbar_container_width(state: &ToolbarUiState) -> f64 {
+    let main_w = main_bar_width(state);
+    if state.has_subbar() {
+        main_w.max(sub_bar_width(state))
+    } else {
+        main_w
+    }
+}
+
+fn toolbar_base_visible(state: &ToolbarUiState) -> bool {
+    state.selection_active && !state.is_dragging_new && state.sel_w >= 4 && state.sel_h >= 4
+}
+
+/// Index of the screen that owns the floating toolbar for the current selection:
+/// the display with the largest intersection area with the selection (ties broken
+/// by the screen containing the selection center).
+fn target_screen_for_selection(state: &ToolbarUiState, screens: &[msnip_core::Rect]) -> usize {
+    let sel = msnip_core::Rect::new(
+        state.sel_x as f64,
+        state.sel_y as f64,
+        state.sel_w as f64,
+        state.sel_h as f64,
+    );
+    let center = msnip_core::Point::new(sel.x + sel.width * 0.5, sel.y + sel.height * 0.5);
+    let mut best_idx = 0;
+    let mut best_area = -1.0_f64;
+    let mut best_center_hit = false;
+    for (i, sr) in screens.iter().enumerate() {
+        let area = sr
+            .intersection(sel)
+            .map_or(0.0, |r| (r.width * r.height).max(0.0));
+        let center_hit = sr.contains_point(center);
+        let better = if (area - best_area).abs() > 1e-6 {
+            area > best_area
+        } else {
+            center_hit && !best_center_hit
+        };
+        if better {
+            best_idx = i;
+            best_area = area;
+            best_center_hit = center_hit;
+        }
+    }
+    best_idx
+}
+
+/// Card rectangles and anchor offset in the local logical coordinates of the
+/// target screen window (`sr` in virtual-desktop global logical coordinates).
+struct LocalToolbarLayout {
+    left: f64,
+    top: f64,
+    subbar_above: bool,
+    main_rect: msnip_core::Rect,
+    sub_rect: Option<msnip_core::Rect>,
+}
+
+fn layout_on_screen(state: &ToolbarUiState, sr: msnip_core::Rect) -> LocalToolbarLayout {
+    let bw = sr.width.max(1.0);
+    let bh = sr.height.max(1.0);
+    // Selection and screen rects share virtual-desktop logical coordinates, so
+    // converting into the overlay window's local space is a pure translation.
+    let sel_t = state.sel_y as f64 - sr.y;
+    let sel_r = (state.sel_x + state.sel_w) as f64 - sr.x;
+    let sel_b = (state.sel_y + state.sel_h) as f64 - sr.y;
+
+    let main_w = main_bar_width(state);
+    let main_h: f64 = 36.0;
+    let has_sub = state.has_subbar();
+    let sub_w = if has_sub { sub_bar_width(state) } else { 0.0 };
+    let sub_h: f64 = if has_sub { 34.0 } else { 0.0 };
+    let card_gap: f64 = 6.0;
+    let w_box = main_w.max(sub_w);
+    let total_h = main_h + if has_sub { sub_h + card_gap } else { 0.0 };
+    let gap = 10.0;
+    let margin = 10.0;
+
+    let max_left = (bw - w_box - margin).max(margin);
+    let left = (sel_r - w_box).clamp(margin, max_left).round();
+
+    let below_top = sel_b + gap;
+    let above_top = sel_t - gap - total_h;
+    let (top, subbar_above) = if below_top + total_h + margin <= bh {
+        (below_top, false)
+    } else if above_top >= margin {
+        (above_top, true)
+    } else {
+        let inside_top =
+            (sel_b - total_h - 12.0).clamp(margin, (bh - total_h - margin).max(margin));
+        (inside_top, true)
+    };
+    let top = top.round();
+
+    // Outer container has explicit width `w_box` (upper-bound estimate) and
+    // `items_end()`, so both rendered cards are right-aligned to `left + w_box`.
+    // `main_rect`/`sub_rect` are conservative upper-bound boxes sharing that exact
+    // right edge: they always contain the rendered cards and stay inside `bounds`.
+    let main_x = left + w_box - main_w;
+    let (main_y, sub_y) = if has_sub {
+        if subbar_above {
+            (top + sub_h + card_gap, top)
+        } else {
+            (top, top + main_h + card_gap)
+        }
+    } else {
+        (top, top)
+    };
+    let main_rect = msnip_core::Rect::new(main_x, main_y, main_w, main_h);
+    let sub_rect = if has_sub {
+        Some(msnip_core::Rect::new(left + w_box - sub_w, sub_y, sub_w, sub_h))
+    } else {
+        None
+    };
+
+    LocalToolbarLayout {
+        left,
+        top,
+        subbar_above,
+        main_rect,
+        sub_rect,
+    }
+}
+
+/// Computed logical placement of the floating dual toolbar in the target screen
+/// window's local logical coordinates (`left`/`top` of the outer container).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ToolbarPlacement {
     pub visible: bool,
     pub left: f32,
     pub top: f32,
     pub subbar_above: bool,
-    pub align_end: bool,
+}
+
+/// Pure placement helper over an explicit list of screen rectangles (global
+/// logical coordinates). Only the target screen gets `visible = true`, and its
+/// `left`/`top` are local to that screen's overlay window.
+pub fn compute_toolbar_placement_for_screens(
+    state: &ToolbarUiState,
+    screens: &[msnip_core::Rect],
+    screen_index: usize,
+) -> ToolbarPlacement {
+    let visible = toolbar_base_visible(state);
+    if screens.is_empty() {
+        let vw = if state.viewport_w > 1.0 {
+            state.viewport_w
+        } else {
+            state.frame_w.max(1.0)
+        };
+        let vh = if state.viewport_h > 1.0 {
+            state.viewport_h
+        } else {
+            state.frame_h.max(1.0)
+        };
+        let l = layout_on_screen(state, msnip_core::Rect::new(0.0, 0.0, vw, vh));
+        return ToolbarPlacement {
+            visible: visible && screen_index == 0,
+            left: l.left as f32,
+            top: l.top as f32,
+            subbar_above: l.subbar_above,
+        };
+    }
+    let target = target_screen_for_selection(state, screens);
+    let sr = screens.get(screen_index).copied().unwrap_or(screens[target]);
+    let l = layout_on_screen(state, sr);
+    ToolbarPlacement {
+        visible: visible && screen_index == target,
+        left: l.left as f32,
+        top: l.top as f32,
+        subbar_above: l.subbar_above,
+    }
 }
 
 pub fn compute_toolbar_placement(state: &ToolbarUiState) -> ToolbarPlacement {
-    if !state.selection_active || state.is_dragging_new || state.sel_w < 4 || state.sel_h < 4 {
-        return ToolbarPlacement {
-            visible: false,
-            left: 0.0,
-            top: 0.0,
-            subbar_above: false,
-            align_end: true,
-        };
-    }
+    compute_toolbar_placement_for_screens(state, &[], 0)
+}
 
-    let vw = if state.viewport_w > 1.0 {
-        state.viewport_w
-    } else {
-        state.frame_w.max(1.0)
-    };
-    let vh = if state.viewport_h > 1.0 {
-        state.viewport_h
-    } else {
-        state.frame_h.max(1.0)
-    };
-    let sx = vw / state.frame_w.max(1.0);
-    let sy = vh / state.frame_h.max(1.0);
-
-    let sel_t = state.sel_y as f64 * sy;
-    let sel_r = (state.sel_x + state.sel_w) as f64 * sx;
-    let sel_b = (state.sel_y + state.sel_h) as f64 * sy;
-
-    let main_w = main_bar_width(state);
-    let main_h: f64 = 36.0;
-    let has_sub = state.has_subbar();
-    let sub_h: f64 = if has_sub { 34.0 + 6.0 } else { 0.0 };
-    let total_h = main_h + sub_h;
-    let gap = 10.0;
-    let margin = 10.0;
-
-    // Right-align to selection's right edge (matching macOS MSnip OverlayToolbarLayout),
-    // clamped cleanly within the overlay viewport safe area.
-    let max_left = (vw - main_w - margin).max(margin);
-    let raw_left = sel_r - main_w;
-    let left = raw_left.clamp(margin, max_left);
-    let align_end = raw_left >= margin;
-
-    // Prefer below selection -> flip above selection -> dock inside bottom-right of full-screen selection.
-    let below_top = sel_b + gap;
-    let above_top = sel_t - gap - total_h;
-    let (top, subbar_above) = if below_top + total_h + margin <= vh {
-        (below_top, false)
-    } else if above_top >= margin {
-        (above_top, true)
-    } else {
-        let inside_top =
-            (sel_b - total_h - 12.0).clamp(margin, (vh - total_h - margin).max(margin));
-        (inside_top, true)
-    };
-
-    ToolbarPlacement {
-        visible: true,
-        left: left.round() as f32,
-        top: top.round() as f32,
-        subbar_above,
-        align_end,
-    }
+fn global_screen_rects() -> Vec<msnip_core::Rect> {
+    CaptureSessionStore::global().read(|s| {
+        (0..s.desktop.screens.len())
+            .filter_map(|i| s.desktop.screen_rect(i))
+            .collect()
+    })
 }
 
 /// Toolbar placement in the local logical coordinates of overlay window
-/// `screen_index`, or hidden when the toolbar's center lies on another screen.
+/// `screen_index`. Visible only on the target screen of the selection.
 pub fn compute_toolbar_placement_for_screen(
     state: &ToolbarUiState,
     screen_index: usize,
 ) -> ToolbarPlacement {
-    let mut p = compute_toolbar_placement(state);
-    if !p.visible {
-        return p;
-    }
-    let Some(sr) = CaptureSessionStore::global().read(|s| s.desktop.screen_rect(screen_index))
-    else {
-        return p;
-    };
-    let main_w = main_bar_width(state);
-    let has_sub = state.has_subbar();
-    let total_h: f64 = 36.0 + if has_sub { 34.0 + 6.0 } else { 0.0 };
-    let center = msnip_core::Point::new(p.left as f64 + main_w * 0.5, p.top as f64 + total_h * 0.5);
-    if !sr.contains_point(center) {
-        p.visible = false;
-        return p;
-    }
-    p.left = (p.left as f64 - sr.x) as f32;
-    p.top = (p.top as f64 - sr.y) as f32;
-    p
+    compute_toolbar_placement_for_screens(state, &global_screen_rects(), screen_index)
 }
 
-/// Logical hit-test rectangles `(main_bar, style_subbar)` with 4pt padding so
-/// canvas pointer gestures never swallow or leak clicks intended for the floating toolbar.
+fn pad_rect(r: msnip_core::Rect, pad: f64) -> msnip_core::Rect {
+    msnip_core::Rect::new(
+        r.x - pad,
+        r.y - pad,
+        r.width + pad * 2.0,
+        r.height + pad * 2.0,
+    )
+}
+
+/// Hit-test rectangles `(main_bar, style_subbar)` with 4pt padding in
+/// **virtual-desktop global logical coordinates**, matching what
+/// `map_widget_to_logical` produces for canvas pointer events. Only the target
+/// screen's toolbar rectangles are returned.
 pub fn toolbar_hit_rects(
     state: &ToolbarUiState,
 ) -> (Option<msnip_core::Rect>, Option<msnip_core::Rect>) {
-    let p = compute_toolbar_placement(state);
-    if !p.visible {
+    if !toolbar_base_visible(state) {
         return (None, None);
     }
-    let main_w = main_bar_width(state);
-    let main_h: f64 = 36.0;
-    let has_sub = state.has_subbar();
-    let sub_h: f64 = 34.0;
-    let gap: f64 = 6.0;
-    let pad: f64 = 4.0;
-    let x = p.left as f64;
-    let y = p.top as f64;
-
-    if has_sub {
-        let (main_y, sub_y) = if p.subbar_above {
-            (y + sub_h + gap, y)
+    let screens = global_screen_rects();
+    let sr = if screens.is_empty() {
+        let vw = if state.viewport_w > 1.0 {
+            state.viewport_w
         } else {
-            (y, y + main_h + gap)
+            state.frame_w.max(1.0)
         };
-        (
-            Some(msnip_core::Rect::new(
-                x - pad,
-                main_y - pad,
-                main_w + pad * 2.0,
-                main_h + pad * 2.0,
-            )),
-            Some(msnip_core::Rect::new(
-                x - pad,
-                sub_y - pad,
-                main_w + pad * 2.0,
-                sub_h + pad * 2.0,
-            )),
-        )
+        let vh = if state.viewport_h > 1.0 {
+            state.viewport_h
+        } else {
+            state.frame_h.max(1.0)
+        };
+        msnip_core::Rect::new(0.0, 0.0, vw, vh)
     } else {
-        (
-            Some(msnip_core::Rect::new(
-                x - pad,
-                y - pad,
-                main_w + pad * 2.0,
-                main_h + pad * 2.0,
-            )),
-            None,
-        )
-    }
+        let target = target_screen_for_selection(state, &screens);
+        screens[target]
+    };
+    let l = layout_on_screen(state, sr);
+    let (main_r, sub_r) = local_hit_rects(&l);
+    let to_global = |r: msnip_core::Rect| {
+        msnip_core::Rect::new(sr.x + r.x, sr.y + r.y, r.width, r.height)
+    };
+    (Some(to_global(main_r)), sub_r.map(to_global))
+}
+
+fn local_hit_rects(l: &LocalToolbarLayout) -> (msnip_core::Rect, Option<msnip_core::Rect>) {
+    (pad_rect(l.main_rect, 4.0), l.sub_rect.map(|r| pad_rect(r, 4.0)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -312,39 +492,30 @@ pub fn floating_dual_toolbar(
                 .absolute()
                 .left(move || px(compute_toolbar_placement_for_screen(&ui_state.get(), screen_index).left))
                 .top(move || px(compute_toolbar_placement_for_screen(&ui_state.get(), screen_index).top))
+                .w(move || px(toolbar_container_width(&ui_state.get()) as f32))
+                .test_id("floating-toolbar-box")
                 .flex_col()
-                .style_when(
-                    move || compute_toolbar_placement_for_screen(&ui_state.get(), screen_index).align_end,
-                    |s| s.items_end(),
-                )
-                .style_when(
-                    move || !compute_toolbar_placement_for_screen(&ui_state.get(), screen_index).align_end,
-                    |s| s.items_start(),
-                )
+                .items_end()
                 .gap(px(6.0))
                 .pointer_events(PointerEvents::BoxNone)
                 // Secondary Style Subbar ABOVE main bar when anchored above/inside selection
                 .child(when(
                     move || {
                         let s = ui_state.get();
-                        s.has_subbar() && compute_toolbar_placement(&s).subbar_above
+                        s.has_subbar()
+                            && compute_toolbar_placement_for_screen(&s, screen_index).subbar_above
                     },
                     move || style_subbar(theme, ui_state),
                 ))
                 // Primary 36pt Floating Toolbar
                 .child(
                     geek_card(theme, 8.5)
+                        .test_id("floating-main-bar")
                         .h(px(36.0))
                         .px(px(BAR_PAD_X as f32))
                         .flex_row()
                         .items_center()
                         .gap(px(SECTION_GAP as f32))
-                        .on_mouse_enter(move |_: &MouseEvent| {
-                            CaptureSessionStore::global().set_toolbar_hovered(true);
-                        })
-                        .on_mouse_leave(move |_: &MouseEvent| {
-                            CaptureSessionStore::global().set_toolbar_hovered(false);
-                        })
                 // 0) Progressive left-expanding Undo / Redo (only shown when stack is non-empty)
                 .child(when(
                     move || {
@@ -946,7 +1117,8 @@ pub fn floating_dual_toolbar(
         .child(when(
             move || {
                 let s = ui_state.get();
-                s.has_subbar() && !compute_toolbar_placement(&s).subbar_above
+                s.has_subbar()
+                    && !compute_toolbar_placement_for_screen(&s, screen_index).subbar_above
             },
             move || style_subbar(theme, ui_state),
         ))
@@ -969,17 +1141,12 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
     });
 
     geek_card(theme, 8.0)
+        .test_id("floating-sub-bar")
         .h(px(34.0))
         .px_2()
         .flex_row()
         .items_center()
         .gap_1()
-        .on_mouse_enter(move |_: &MouseEvent| {
-            CaptureSessionStore::global().set_toolbar_hovered(true);
-        })
-        .on_mouse_leave(move |_: &MouseEvent| {
-            CaptureSessionStore::global().set_toolbar_hovered(false);
-        })
         // Sub-variant switcher for Shape / Brush / Redact / Text groups
         .child(when(
             move || {
@@ -1373,6 +1540,9 @@ fn bar_divider(theme: ThemeSignals) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use msnip_core::Rect;
+    use std::sync::Mutex;
+    use std::time::Duration;
 
     #[test]
     fn toolbar_hides_without_selection_or_while_dragging_new() {
@@ -1400,9 +1570,8 @@ mod tests {
             selection_active: true,
             frame_w: 2560.0,
             frame_h: 1440.0,
-            viewport_w: 1280.0,
-            viewport_h: 720.0,
-            // Selection near bottom of 2560x1440 frame -> logical y=600..700
+            viewport_w: 2560.0,
+            viewport_h: 1440.0,
             sel_x: 800,
             sel_y: 1200,
             sel_w: 1200,
@@ -1412,21 +1581,524 @@ mod tests {
         let p = compute_toolbar_placement(&s);
         assert!(p.visible);
         assert!(p.subbar_above);
-        assert!(p.top < 600.0);
+        assert!(p.top < 1200.0);
+        assert!(p.top >= 10.0);
 
-        // Fullscreen selection -> docks inside bottom
+        // Fullscreen selection -> docks inside bottom, all cards stay inside margins.
         s.sel_x = 0;
         s.sel_y = 0;
         s.sel_w = 2560;
         s.sel_h = 1440;
-        let p_full = compute_toolbar_placement(&s);
-        assert!(p_full.visible);
-        assert!(p_full.subbar_above);
-        assert!(p_full.top >= 10.0 && p_full.top <= 720.0 - 36.0);
-
-        // Hit rects cover both main bar and active style subbar
         s.active_tool = Some(ToolKind::Rect);
+        let sr = Rect::new(0.0, 0.0, 2560.0, 1440.0);
+        let l = layout_on_screen(&s, sr);
+        assert!(compute_toolbar_placement(&s).visible);
+        assert!(compute_toolbar_placement(&s).subbar_above);
+        assert!(l.sub_rect.is_some());
+        for r in [Some(l.main_rect), l.sub_rect].into_iter().flatten() {
+            assert!(r.x >= 9.0 && r.y >= 9.0, "rect out of top-left margin: {r:?}");
+            assert!(
+                r.x + r.width <= sr.width - 9.0 && r.y + r.height <= sr.height - 9.0,
+                "rect out of bottom-right margin: {r:?}"
+            );
+        }
+
         let (main_r, sub_r) = toolbar_hit_rects(&s);
         assert!(main_r.is_some() && sub_r.is_some());
+    }
+
+    fn assert_only_target_visible_and_clamped(
+        state: &ToolbarUiState,
+        screens: &[Rect],
+        expected_target: usize,
+    ) -> LocalToolbarLayout {
+        for (idx, _sr) in screens.iter().enumerate() {
+            let p = compute_toolbar_placement_for_screens(state, screens, idx);
+            assert_eq!(
+                p.visible,
+                idx == expected_target,
+                "unexpected visibility on screen {idx}: {p:?}"
+            );
+        }
+        let sr = screens[expected_target];
+        let l = layout_on_screen(state, sr);
+        assert!((l.main_rect.width - main_bar_width(state)).abs() < 1e-6);
+        for r in [Some(l.main_rect), l.sub_rect].into_iter().flatten() {
+            assert!(r.x >= 9.0, "left margin violated: {r:?} in {sr:?}");
+            assert!(r.y >= 9.0, "top margin violated: {r:?} in {sr:?}");
+            if sr.width >= r.width + 20.0 {
+                assert!(
+                    r.x + r.width <= sr.width - 9.0,
+                    "right edge exceeds screen: {r:?} in {sr:?}"
+                );
+            }
+            if sr.height >= r.height + 20.0 {
+                assert!(
+                    r.y + r.height <= sr.height - 9.0,
+                    "bottom edge exceeds screen: {r:?} in {sr:?}"
+                );
+            }
+        }
+        // Hit rects (pad 4) must fully cover each card rect and stay on target screen.
+        let (hit_main, hit_sub) = local_hit_rects(&l);
+        for (card, hit) in [(l.main_rect, hit_main)]
+            .into_iter()
+            .chain(l.sub_rect.zip(hit_sub))
+        {
+            assert!(hit.x <= card.x && hit.y <= card.y);
+            assert!(hit.x + hit.width >= card.x + card.width);
+            assert!(hit.y + hit.height >= card.y + card.height);
+            assert!(hit.x >= 0.0 && hit.y >= 0.0);
+            assert!(hit.x + hit.width <= sr.width && hit.y + hit.height <= sr.height);
+        }
+        l
+    }
+
+    #[test]
+    fn dual_screen_placements_stay_inside_target_screen() {
+        // Vertical stacked screens: 0..1080 and 1080..2160 (screen 1 has non-zero global y).
+        let v_screens = [Rect::new(0.0, 0.0, 1920.0, 1080.0), Rect::new(0.0, 1080.0, 1920.0, 1080.0)];
+        let mut s = ToolbarUiState {
+            selection_active: true,
+            sel_x: 0,
+            sel_y: 1080,
+            sel_w: 1920,
+            sel_h: 1080,
+            frame_w: 1920.0,
+            frame_h: 2160.0,
+            viewport_w: 1920.0,
+            viewport_h: 2160.0,
+            ..ToolbarUiState::default()
+        };
+        // Lower monitor fullscreen: toolbar stays on monitor 1 (not top monitor's bottom).
+        let l = assert_only_target_visible_and_clamped(&s, &v_screens, 1);
+        assert!(l.top >= 10.0 && l.top + l.main_rect.height <= 1080.0 - 9.0);
+
+        s.active_tool = Some(ToolKind::Rect);
+        let l = assert_only_target_visible_and_clamped(&s, &v_screens, 1);
+        assert!(l.subbar_above);
+        assert!(l.top + l.main_rect.height - l.main_rect.y <= 1080.0 - 10.0 + 1.0);
+
+        // Upper monitor fullscreen -> only screen 0 visible.
+        s.sel_y = 0;
+        let l = assert_only_target_visible_and_clamped(&s, &v_screens, 0);
+        assert!(l.top + 76.0 <= 1080.0);
+
+        // Non-zero sr.x / sr.y on an offset monitor (e.g. 1920..4480, 1080..2520).
+        let offset_screens = [
+            Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            Rect::new(1920.0, 1080.0, 2560.0, 1440.0),
+        ];
+        s.sel_x = 1920;
+        s.sel_y = 1080;
+        s.sel_w = 2560;
+        s.sel_h = 1440;
+        let l = assert_only_target_visible_and_clamped(&s, &offset_screens, 1);
+        assert!(l.left >= 10.0);
+
+        // Horizontal dual screens with seam at x = 1920.
+        let h_screens = [
+            Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            Rect::new(1920.0, 0.0, 1920.0, 1080.0),
+        ];
+        // Cross-seam selection mostly on right monitor -> target = 1, clamped to screen 1's width.
+        s.sel_x = 1500;
+        s.sel_y = 100;
+        s.sel_w = 900;
+        s.sel_h = 200;
+        let l = assert_only_target_visible_and_clamped(&s, &h_screens, 1);
+        assert!(l.main_rect.x + l.main_rect.width <= 1920.0 - 9.0);
+        assert!(l.left + main_bar_width(&s) <= 1920.0 - 9.0 + 1.0);
+
+        // Equal intersection tie (400px each side) -> selection center at x=1920 belongs to screen 1.
+        s.sel_x = 1520;
+        s.sel_w = 800;
+        assert_eq!(target_screen_for_selection(&s, &h_screens), 1);
+        assert_only_target_visible_and_clamped(&s, &h_screens, 1);
+
+        // Selection mostly on left monitor but extending past its right edge -> clamped to left screen.
+        s.sel_x = 1200;
+        s.sel_w = 900;
+        let l = assert_only_target_visible_and_clamped(&s, &h_screens, 0);
+        assert!(l.main_rect.x + l.main_rect.width <= 1920.0 - 9.0);
+
+        // Selection touching bottom of screen with subbar -> flips above selection.
+        s.sel_x = 100;
+        s.sel_y = 880;
+        s.sel_w = 800;
+        s.sel_h = 190;
+        let p = compute_toolbar_placement_for_screens(&s, &h_screens, 0);
+        assert!(p.visible && p.subbar_above);
+        assert_only_target_visible_and_clamped(&s, &h_screens, 0);
+
+        // Narrow monitor narrower than toolbar -> degenerates to left margin, still visible.
+        let narrow = [Rect::new(0.0, 0.0, 500.0, 1080.0)];
+        s.sel_x = 10;
+        s.sel_y = 100;
+        s.sel_w = 400;
+        s.sel_h = 300;
+        let p = compute_toolbar_placement_for_screens(&s, &narrow, 0);
+        assert!(p.visible);
+        assert!((p.left - 10.0).abs() < 0.5);
+
+    }
+
+    #[derive(Debug, Clone, PartialEq, Props)]
+    struct HeadlessToolbarProbeProps {}
+
+    static HEADLESS_TARGET: Mutex<Option<(u64, ToolbarUiState)>> = Mutex::new(None);
+
+    #[component]
+    fn HeadlessToolbarProbe(_props: HeadlessToolbarProbeProps) -> impl IntoElement {
+        let cfg = signal(AppConfig::default());
+        let theme = ThemeSignals::new(cfg);
+        let initial = CaptureSessionStore::global().ui_snapshot();
+        let ui_state = signal(initial);
+        let overlay_open = signal(true);
+        let pin_rev = signal(1u64);
+        let pins_hidden = signal(false);
+        let history_rev = signal(1u64);
+        let toast_msg = signal(Option::<SharedString>::None);
+        let ocr_state = signal(OcrPanelState::default());
+        let silent_ocr_toast = signal(SilentOcrToastState::default());
+        let latex_state = signal(LatexPanelState::default());
+
+        spawn(async move {
+            let mut last_seq = 0u64;
+            loop {
+                if let Some((seq, next)) = HEADLESS_TARGET.lock().unwrap().clone()
+                    && seq != last_seq
+                {
+                    last_seq = seq;
+                    ui_state.set(next);
+                }
+                timer(Duration::from_millis(5)).await;
+            }
+        });
+
+        let root = view().relative().w(px(1920.0)).h(px(1080.0)).child(text("probe"));
+        let root = root.child(floating_dual_toolbar(
+            theme,
+            cfg,
+            ui_state,
+            overlay_open,
+            pin_rev,
+            pins_hidden,
+            history_rev,
+            toast_msg,
+            ocr_state,
+            silent_ocr_toast,
+            latex_state,
+            0,
+        ));
+        root.child(floating_dual_toolbar(
+            theme,
+            cfg,
+            ui_state,
+            overlay_open,
+            pin_rev,
+            pins_hidden,
+            history_rev,
+            toast_msg,
+            ocr_state,
+            silent_ocr_toast,
+            latex_state,
+            1,
+        ))
+    }
+
+    fn two_screen_desktop(horizontal: bool) -> msnip_platform::DesktopCapture {
+        use msnip_platform::{DesktopCapture, ScreenCapture, ScreenGeometry};
+        let (w, h, x1, y1) = if horizontal {
+            (1920.0, 1080.0, 1920.0, 0.0)
+        } else {
+            (1920.0, 1080.0, 0.0, 1080.0)
+        };
+        let make_screen = |name: &str, lx: f64, ly: f64| ScreenCapture {
+            geometry: ScreenGeometry {
+                name: name.into(),
+                logical_x: lx,
+                logical_y: ly,
+                logical_width: w,
+                logical_height: h,
+                scale_factor: 1.0,
+            },
+            frame: msnip_platform::CapturedFrame {
+                width: w as usize,
+                height: h as usize,
+                scale_factor: 1.0,
+                rgba: std::sync::Arc::from(vec![0u8; (w as usize) * (h as usize) * 4]),
+                source_label: name.into(),
+            },
+        };
+        DesktopCapture::from_screen_captures(vec![
+            make_screen("S0", 0.0, 0.0),
+            make_screen("S1", x1, y1),
+        ])
+    }
+
+    #[test]
+    fn headless_toolbar_renders_on_target_screen_inside_bounds_and_hits_match() -> Result<(), String> {
+        use msnip_core::{BackdropStyle, WatermarkStyle};
+        use nsh_engine::EngineConfig;
+        use nsh_testing::Headless;
+
+        #[derive(Clone)]
+        struct Case {
+            horiz: bool,
+            sel: Rect,
+            tool: Option<ToolKind>,
+            corner: f64,
+            wm: WatermarkStyle,
+            bd: BackdropStyle,
+            line_w: f64,
+        }
+        fn case(horiz: bool, sel: Rect, tool: Option<ToolKind>) -> Case {
+            Case {
+                horiz,
+                sel,
+                tool,
+                corner: 0.0,
+                wm: WatermarkStyle::None,
+                bd: BackdropStyle::None,
+                line_w: 3.0,
+            }
+        }
+
+        let left_sel = Rect::new(20.0, 200.0, 500.0, 300.0); // sel_r = 520 -> triggers left clamp
+        let scenarios: Vec<Case> = vec![
+            // Fullscreen lower monitor (0,1080..2160): must render on target window only, inside bottom.
+            case(false, Rect::new(0.0, 1080.0, 1920.0, 1080.0), Some(ToolKind::Rect)),
+            case(false, Rect::new(0.0, 1080.0, 1920.0, 1080.0), None),
+            // Fullscreen upper monitor.
+            case(false, Rect::new(0.0, 0.0, 1920.0, 1080.0), Some(ToolKind::Rect)),
+            // Bottom of lower monitor with no space below -> flip above.
+            case(false, Rect::new(900.0, 2000.0, 1000.0, 70.0), Some(ToolKind::Text)),
+            // Horizontal seam cross selection mostly on right monitor (sr.x = 1920).
+            case(true, Rect::new(1500.0, 100.0, 900.0, 200.0), Some(ToolKind::Rect)),
+            // Horizontal seam cross selection mostly on left monitor -> clamped inside screen 0.
+            case(true, Rect::new(1200.0, 100.0, 900.0, 200.0), Some(ToolKind::Rect)),
+            // Tool variants (subbar widths).
+            case(false, Rect::new(500.0, 300.0, 900.0, 400.0), None),
+            case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Pen)),
+            case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Mosaic)),
+            case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Text)),
+            case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Eraser)),
+            case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Spotlight)),
+            case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Arrow)),
+            // Dynamic labels under left-clamp and mid-screen conditions.
+            Case { corner: 12.0, ..case(false, left_sel, Some(ToolKind::Rect)) },
+            Case { corner: 120.0, ..case(false, left_sel, None) },
+            Case { wm: WatermarkStyle::Corner, ..case(false, left_sel, Some(ToolKind::Pen)) },
+            Case { wm: WatermarkStyle::Tiled, ..case(false, Rect::new(500.0, 300.0, 900.0, 400.0), None) },
+            Case { bd: BackdropStyle::OceanAurora, ..case(false, left_sel, Some(ToolKind::Rect)) },
+            Case { bd: BackdropStyle::CleanStudio, ..case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Text)) },
+            Case { line_w: 1.0, ..case(false, left_sel, Some(ToolKind::Rect)) },
+            Case { line_w: 12.0, ..case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Rect)) },
+            Case { line_w: 128.0, ..case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Rect)) },
+        ];
+
+        let apply_case = |store: &CaptureSessionStore, c: &Case| {
+            store.write(|s| {
+                s.selection = Some(c.sel);
+                s.active_tool = c.tool;
+                s.corner_radius_pt = c.corner;
+                s.watermark_style = c.wm;
+                s.backdrop_style = c.bd;
+                s.style.line_width = c.line_w;
+            });
+        };
+
+        let store = CaptureSessionStore::global();
+        let mut current_horizontal = scenarios[0].horiz;
+        store.reset_with_desktop(two_screen_desktop(current_horizontal), None);
+        apply_case(store, &scenarios[0]);
+        *HEADLESS_TARGET.lock().unwrap() = Some((0, store.ui_snapshot()));
+
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<HeadlessToolbarProbe>());
+        config.viewport = nsh_core::geometry::size(px(1920.0), px(1080.0));
+        let mut app = Headless::start(config).map_err(|e| e.to_string())?;
+        app.wait_for("probe")?;
+
+        for (case_idx, c) in scenarios.iter().enumerate() {
+            if c.horiz != current_horizontal {
+                store.reset_with_desktop(two_screen_desktop(c.horiz), None);
+                current_horizontal = c.horiz;
+            }
+            apply_case(store, c);
+            let snap = store.ui_snapshot();
+            let seq = (case_idx as u64) + 1;
+            *HEADLESS_TARGET.lock().unwrap() = Some((seq, snap.clone()));
+
+            let screens: Vec<Rect> = store.read(|s| {
+                (0..s.desktop.screens.len())
+                    .filter_map(|i| s.desktop.screen_rect(i))
+                    .collect()
+            });
+            let target_idx = target_screen_for_selection(&snap, &screens);
+            let sr = screens[target_idx];
+            let expected_layout = layout_on_screen(&snap, sr);
+            let expect_cards = 1 + usize::from(snap.has_subbar());
+
+            app.wait_until(
+                &format!("toolbar cards updated for scenario {case_idx}"),
+                Duration::from_secs(3),
+                |screen| {
+                    let has_sub = screen
+                        .layout_nodes()
+                        .into_iter()
+                        .any(|n| n.test_id.as_deref() == Some("floating-sub-bar"));
+                    let has_main = screen
+                        .layout_nodes()
+                        .into_iter()
+                        .any(|n| n.test_id.as_deref() == Some("floating-main-bar"));
+                    has_main && (has_sub == (expect_cards == 2))
+                },
+            )?;
+            // Let the 5ms poll apply the new snapshot and the non-target `when` unmount settle.
+            app.wait(Duration::from_millis(80))?;
+
+            let mut cards: Vec<(f32, f32, f32, f32)> = Vec::new();
+            for n in app.screen().layout_nodes() {
+                let w = n.bounds.size.width.0;
+                let h = n.bounds.size.height.0;
+                let is_card = matches!(
+                    n.test_id.as_deref(),
+                    Some("floating-main-bar" | "floating-sub-bar")
+                );
+                if is_card {
+                    let c = (
+                        (n.bounds.origin.x.0 * 2.0).round() / 2.0,
+                        (n.bounds.origin.y.0 * 2.0).round() / 2.0,
+                        (w * 2.0).round() / 2.0,
+                        (h * 2.0).round() / 2.0,
+                    );
+                    if !cards.iter().any(|e| {
+                        (e.0 - c.0).abs() < 1.0
+                            && (e.1 - c.1).abs() < 1.0
+                            && (e.2 - c.2).abs() < 1.0
+                            && (e.3 - c.3).abs() < 1.0
+                    }) {
+                        cards.push(c);
+                    }
+                }
+            }
+            cards.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+            assert_eq!(
+                cards.len(),
+                expect_cards,
+                "scenario {case_idx} (target screen {target_idx}): unexpected card set {cards:?}"
+            );
+
+            let main_card = cards
+                .iter()
+                .find(|c| (c.3 - 36.0).abs() < 0.6)
+                .copied()
+                .expect("main card present");
+            let sub_card = cards.iter().find(|c| (c.3 - 34.0).abs() < 0.6).copied();
+
+            // Upper-bound contract: width estimates never under-size rendered cards.
+            assert!(
+                main_bar_width(&snap) >= main_card.2 as f64 - 0.5,
+                "scenario {case_idx}: main width estimate {} < rendered {}",
+                main_bar_width(&snap),
+                main_card.2
+            );
+            if let Some(sc) = sub_card {
+                assert!(
+                    sub_bar_width(&snap) >= sc.2 as f64 - 0.5,
+                    "scenario {case_idx}: sub width estimate {} < rendered {}",
+                    sub_bar_width(&snap),
+                    sc.2
+                );
+            }
+
+            // Rendered cards stay inside window margins and right-align to the exact
+            // estimated box's right edge (`left + w_box`).
+            for (x, y, w, h) in &cards {
+                assert!(*x >= 9.0 && *y >= 9.0, "card outside top-left margin: {cards:?}");
+                assert!(
+                    *x + *w <= sr.width as f32 - 9.0,
+                    "card exceeds target window right edge: card=({x}, {y}, {w}, {h}) window_w={}",
+                    sr.width
+                );
+                assert!(
+                    *y + *h <= sr.height as f32 - 9.0,
+                    "card exceeds target window bottom edge: {cards:?} window_h={}",
+                    sr.height
+                );
+            }
+            let main_right = expected_layout.main_rect.x + expected_layout.main_rect.width;
+            assert!(
+                ((main_card.0 + main_card.2) as f64 - main_right).abs() < 1.5
+                    && (main_card.1 as f64 - expected_layout.main_rect.y).abs() < 1.5,
+                "scenario {case_idx}: rendered main card {main_card:?} misaligned with {:?}",
+                expected_layout.main_rect
+            );
+            if let (Some(sc), Some(sr_est)) = (sub_card, expected_layout.sub_rect) {
+                assert!(
+                    ((sc.0 + sc.2) as f64 - (sr_est.x + sr_est.width)).abs() < 1.5
+                        && (sc.1 as f64 - sr_est.y).abs() < 1.5,
+                    "scenario {case_idx}: rendered sub card {sc:?} misaligned with {sr_est:?}"
+                );
+            }
+            for i in 0..screens.len() {
+                let p = compute_toolbar_placement_for_screen(&snap, i);
+                assert_eq!(p.visible, i == target_idx);
+            }
+
+            // Hit rects fully contain each rendered card (not symmetric equality).
+            let (hit_main, hit_sub) = toolbar_hit_rects(&snap);
+            let hit_main = hit_main.expect("visible main hit rect");
+            let contains_global_card = |hr: Rect, x: f32, y: f32, w: f32, h: f32| {
+                let gx = sr.x + x as f64;
+                let gy = sr.y + y as f64;
+                hr.x <= gx + 0.5
+                    && hr.y <= gy + 0.5
+                    && hr.x + hr.width >= gx + w as f64 - 0.5
+                    && hr.y + hr.height >= gy + h as f64 - 0.5
+            };
+            assert!(
+                contains_global_card(hit_main, main_card.0, main_card.1, main_card.2, main_card.3),
+                "scenario {case_idx}: main hit rect {hit_main:?} misses card {main_card:?}"
+            );
+            if let Some(sc) = sub_card {
+                let hit_sub = hit_sub.expect("visible sub hit rect");
+                assert!(
+                    contains_global_card(hit_sub, sc.0, sc.1, sc.2, sc.3),
+                    "scenario {case_idx}: sub hit rect {hit_sub:?} misses card {sc:?}"
+                );
+            }
+
+            // Global hit testing via store.is_toolbar_hit (now purely rectangle-based)
+            // covers every rendered card including left/right extremes on the target
+            // screen, never leaks to sibling monitors, and misses clear canvas points.
+            for (x, y, w, h) in &cards {
+                for (fx, fy) in [(0.5, 0.5), (0.01, 0.5), (0.99, 0.5), (0.5, 0.15), (0.5, 0.85)] {
+                    let gx = sr.x + *x as f64 + *w as f64 * fx;
+                    let gy = sr.y + *y as f64 + *h as f64 * fy;
+                    assert!(
+                        store.is_toolbar_hit(gx, gy),
+                        "scenario {case_idx}: expected hit at global ({gx}, {gy}) inside card ({x}, {y}, {w}, {h}) on sr {sr:?}"
+                    );
+                }
+            }
+            assert!(
+                !store.is_toolbar_hit(sr.x + 2.0, sr.y + sr.height - 2.0),
+                "scenario {case_idx}: hit rect extended into screen corner outside margins"
+            );
+            for (i, other_sr) in screens.iter().enumerate() {
+                if i != target_idx {
+                    let (x, y, w, h) = cards[0];
+                    let gx = other_sr.x + x as f64 + w as f64 * 0.5;
+                    let gy = other_sr.y + y as f64 + h as f64 * 0.5;
+                    assert!(
+                        !store.is_toolbar_hit(gx, gy),
+                        "scenario {case_idx}: toolbar hit leaked onto non-target screen {i}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }

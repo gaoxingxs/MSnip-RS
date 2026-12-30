@@ -1,7 +1,6 @@
 //! Shared thread-safe capture session state bridging the NSH UI toolbar and
 //! the 120Hz `NativeComponent` (`msnip.surface`) with zero image copying.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use msnip_core::config::RedactionStylePreference;
@@ -422,7 +421,6 @@ impl CaptureSession {
 
 pub struct CaptureSessionStore {
     inner: RwLock<CaptureSession>,
-    toolbar_hovered: AtomicBool,
 }
 
 impl CaptureSessionStore {
@@ -430,20 +428,14 @@ impl CaptureSessionStore {
         static INSTANCE: OnceLock<CaptureSessionStore> = OnceLock::new();
         INSTANCE.get_or_init(|| Self {
             inner: RwLock::new(CaptureSession::new()),
-            toolbar_hovered: AtomicBool::new(false),
         })
     }
 
-    pub fn set_toolbar_hovered(&self, hovered: bool) {
-        self.toolbar_hovered.store(hovered, Ordering::Relaxed);
-    }
-
-    /// Returns `true` if logical overlay coordinates `(x, y)` hit the floating toolbar
-    /// or its secondary style subbar, so canvas pointer handlers must ignore the event.
+    /// Returns `true` if virtual-desktop global logical coordinates `(x, y)` hit
+    /// the floating toolbar (on its target screen) or its secondary style subbar,
+    /// so canvas pointer handlers must ignore the event. Purely rectangle-based
+    /// so hover state cannot leak across monitors or stick on subbar unmount.
     pub fn is_toolbar_hit(&self, logical_x: f64, logical_y: f64) -> bool {
-        if self.toolbar_hovered.load(Ordering::Relaxed) {
-            return true;
-        }
         let state = self.ui_snapshot();
         let (main_r, sub_r) = crate::toolbar::toolbar_hit_rects(&state);
         let pt = Point::new(logical_x, logical_y);
@@ -490,7 +482,6 @@ impl CaptureSessionStore {
         desktop: DesktopCapture,
         frontmost_app: Option<String>,
     ) -> ToolbarUiState {
-        self.toolbar_hovered.store(false, Ordering::Relaxed);
         self.write(|s| {
             let desktop = Arc::new(desktop);
             let scale = desktop.max_scale();
@@ -1168,7 +1159,6 @@ mod tests {
     fn apply_sensitive_redactions_is_single_undoable_transaction() {
         let store = CaptureSessionStore {
             inner: RwLock::new(CaptureSession::new()),
-            toolbar_hovered: AtomicBool::new(false),
         };
         store.write(|s| {
             s.selection = Some(Rect::new(100.0, 100.0, 400.0, 200.0));
@@ -1240,7 +1230,6 @@ mod tests {
         ]);
         let store = CaptureSessionStore {
             inner: RwLock::new(CaptureSession::new()),
-            toolbar_hovered: AtomicBool::new(false),
         };
         let snap = store.reset_with_desktop(desktop, None);
         assert_eq!((snap.frame_w, snap.frame_h), (1600.0, 600.0));
@@ -1275,7 +1264,6 @@ mod tests {
     fn placed_text_annotation_can_be_reselected_and_edited_live() {
         let store = CaptureSessionStore {
             inner: RwLock::new(CaptureSession::new()),
-            toolbar_hovered: AtomicBool::new(false),
         };
         store.write(|s| {
             s.selection = Some(Rect::new(40.0, 40.0, 600.0, 400.0));
