@@ -4,7 +4,7 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>PolyForm-Noncommercial-1.0.0</project_license>
   <name>MSnip-RS</name>
-  <summary>Screenshot, annotation, pinning, OCR and screen recording tool</summary>
+  <summary>Screenshot, annotation, pinning and OCR tool</summary>
   <description>
     <p>MSnip-RS is a compact native desktop capture utility built with Pure Rust and Native Shell.</p>
     <ul>
@@ -27,6 +27,7 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.3.0" date="2026-12-30"/>
     <release version="0.2.0" date="2026-12-30"/>
     <release version="0.1.0" date="2026-12-25"/>
   </releases>
