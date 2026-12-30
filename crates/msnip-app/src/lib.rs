@@ -7,8 +7,7 @@ pub use msnip_ui::*;
 
 use nsh_core::prelude::*;
 
-/// The app's UI set for NSH tooling.
+/// The app's UI set for NSH tooling (`App` itself is registered by `msnip-ui`'s
+/// own `#[native_module]`, which the NSH runner also installs as a UI set).
 #[native_module("msnip/app")]
-fn native(registry: &mut Registry) {
-    registry.register::<msnip_ui::App>();
-}
+fn native(_registry: &mut Registry) {}
