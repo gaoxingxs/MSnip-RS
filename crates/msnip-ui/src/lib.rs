@@ -3,6 +3,7 @@
 pub mod capture_session;
 pub mod latex_panel;
 pub mod ocr_panel;
+pub mod pin_edit;
 pub mod pin_pool;
 pub mod settings;
 pub mod settings_tabs;
@@ -23,6 +24,7 @@ pub use ocr_panel::{
     OcrPanelState, OcrViewTab, SilentOcrToastState, decide_ocr_presentation, ocr_dual_pane_window,
     should_escalate_to_dual, silent_ocr_toast_window,
 };
+pub use pin_edit::PinEditStore;
 pub use pin_pool::{PIN_POOL_SLOTS, PinItem, PinPoolStore};
 pub use settings::SettingsTab;
 pub use theme_bridge::{

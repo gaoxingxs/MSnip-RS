@@ -13,6 +13,8 @@ mod clipboard_linux;
 #[cfg(target_os = "linux")]
 mod layer_shell_linux;
 #[cfg(target_os = "linux")]
+mod pin_edit_linux;
+#[cfg(target_os = "linux")]
 mod pin_surface_linux;
 #[cfg(target_os = "linux")]
 mod surface_actions;

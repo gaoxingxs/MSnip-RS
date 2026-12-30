@@ -257,9 +257,23 @@ pub struct CaptureSession {
 
 impl CaptureSession {
     fn new() -> Self {
-        let desktop = Arc::new(DesktopCapture::from_frame(
+        Self::with_desktop(DesktopCapture::from_frame(
             msnip_platform::synthetic_demo_frame(1440, 900),
-        ));
+        ))
+    }
+
+    fn idle_desktop() -> DesktopCapture {
+        DesktopCapture::from_frame(CapturedFrame {
+            width: 1,
+            height: 1,
+            scale_factor: 1.0,
+            rgba: std::sync::Arc::from(vec![0u8; 4]),
+            source_label: "MSnip Pin Idle".to_owned(),
+        })
+    }
+
+    fn with_desktop(desktop: DesktopCapture) -> Self {
+        let desktop = Arc::new(desktop);
         let sampler_scale = desktop.max_scale();
         let sampler = desktop.sampler(sampler_scale);
         let fw = desktop.logical_width;
@@ -423,11 +437,58 @@ pub struct CaptureSessionStore {
     inner: RwLock<CaptureSession>,
 }
 
+impl Default for CaptureSessionStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CaptureSessionStore {
+    pub fn new() -> Self {
+        Self {
+            inner: RwLock::new(CaptureSession::new()),
+        }
+    }
+
+    /// Creates a store without allocating a full desktop demo frame (used by
+    /// `PinEditStore`, which must not hold any image pixels while idle).
+    pub fn new_idle() -> Self {
+        Self {
+            inner: RwLock::new(CaptureSession::with_desktop(CaptureSession::idle_desktop())),
+        }
+    }
+
     pub fn global() -> &'static Self {
         static INSTANCE: OnceLock<CaptureSessionStore> = OnceLock::new();
-        INSTANCE.get_or_init(|| Self {
-            inner: RwLock::new(CaptureSession::new()),
+        INSTANCE.get_or_init(Self::new)
+    }
+
+    /// Initializes an independent session bound to a pinned image so the
+    /// screenshot annotation tools and dual toolbar can annotate the pin
+    /// directly. Selection covers the whole image; export modifiers that do
+    /// not belong to pin annotations are reset to neutral defaults.
+    pub fn reset_for_pin_edit(&self, image: &RgbaImage) -> ToolbarUiState {
+        let scale = image.scale_factor.max(1.0);
+        let frame = CapturedFrame {
+            width: image.width,
+            height: image.height,
+            scale_factor: scale,
+            rgba: std::sync::Arc::from(image.rgba.as_slice()),
+            source_label: "MSnip Pin".to_owned(),
+        };
+        let desktop = DesktopCapture::from_frame(frame);
+        let (lw, lh) = (desktop.logical_width, desktop.logical_height);
+        self.reset_with_desktop(desktop, None);
+        self.write(|s| {
+            s.selection = Some(Rect::new(0.0, 0.0, lw, lh));
+            s.active_tool = Some(ToolKind::Rect);
+            s.corner_radius_pt = 0.0;
+            s.backdrop_style = BackdropStyle::None;
+            s.watermark_style = WatermarkStyle::None;
+            s.caliper_enabled = false;
+            s.auto_snap_enabled = false;
+            s.magnifier_enabled = false;
+            s.ui_snapshot()
         })
     }
 
@@ -509,6 +570,18 @@ impl CaptureSessionStore {
 
     pub fn export_scale_for_selection(&self, sel: Rect) -> f64 {
         self.read(|s| s.desktop.export_scale_for(sel))
+    }
+
+    /// Releases the pinned image pixels and draft annotations after a pin edit
+    /// session ends so the long-lived `PinEditStore` keeps zero idle image RAM.
+    pub fn release_pin_edit(&self) {
+        self.reset_with_desktop(CaptureSession::idle_desktop(), None);
+    }
+
+    /// Bakes the full pinned image plus current annotations/draft-free document
+    /// into a new RGBA image at native pixel scale.
+    pub fn bake_pin_edit_image(&self) -> Option<RgbaImage> {
+        self.bake_selection_image()
     }
 
     /// Bakes `selection` (logical coords) and annotations into a real image.
@@ -1288,9 +1361,16 @@ mod tests {
 
         // Typing in the input edits the existing annotation in place and re-measures.
         let edited = store.update_text_content("修改后的文字内容明显更长");
-        assert_eq!(edited.editing_text.as_deref(), Some("修改后的文字内容明显更长"));
+        assert_eq!(
+            edited.editing_text.as_deref(),
+            Some("修改后的文字内容明显更长")
+        );
         let w1 = store.read(|s| match &s.doc.objects()[idx].payload {
-            AnnotationPayload::Text { content, measured_size, .. } => {
+            AnnotationPayload::Text {
+                content,
+                measured_size,
+                ..
+            } => {
                 assert_eq!(content, "修改后的文字内容明显更长");
                 measured_size.width
             }
@@ -1301,7 +1381,8 @@ mod tests {
         // Font size and capsule updates also recompute measured bounds.
         let fs_snap = store.set_font_size(32.0);
         assert!((fs_snap.text_font_size - 32.0).abs() < 1e-6);
-        let expected_capsule_size = msnip_render::measure_text("修改后的文字内容明显更长", 32.0, true);
+        let expected_capsule_size =
+            msnip_render::measure_text("修改后的文字内容明显更长", 32.0, true);
         let cap_snap = store.toggle_text_capsule();
         assert!(cap_snap.text_capsule);
         store.read(|s| match &s.doc.objects()[idx].payload {

@@ -17,6 +17,8 @@ use crate::latex_panel::LatexPanelState;
 use crate::ocr_panel::{
     OcrPanelState, SilentOcrToastState, decide_ocr_presentation, should_escalate_to_dual,
 };
+use crate::pin_edit::PinEditStore;
+use crate::pin_pool::PinPoolStore;
 use crate::theme_bridge::{ThemeSignals, geek_card, to_hsla};
 use crate::ui::{
     ButtonSize, ButtonVariant, Icon, choice_button, icon_button, icon_text_button,
@@ -54,7 +56,13 @@ fn text_run_width(text: &str, font: f64) -> f64 {
     }
     let advance: f64 = text
         .chars()
-        .map(|c| if c as u32 >= 0x2e80 { font } else { font * 0.55 })
+        .map(|c| {
+            if c as u32 >= 0x2e80 {
+                font
+            } else {
+                font * 0.55
+            }
+        })
         .sum();
     advance.ceil() + 2.0
 }
@@ -80,9 +88,19 @@ fn row_width(widths: &[f64], gap: f64) -> f64 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarMode {
+    Capture,
+    PinEdit,
+}
+
 /// Width of the primary toolbar row for the current labels and undo state.
 /// Mirrors the nested group containers of `floating_dual_toolbar` exactly.
 fn main_bar_width(state: &ToolbarUiState) -> f64 {
+    main_bar_width_for(state, ToolbarMode::Capture)
+}
+
+fn main_bar_width_for(state: &ToolbarUiState, mode: ToolbarMode) -> f64 {
     let has_undo = state.can_undo || state.can_redo;
     let mut items: Vec<f64> = Vec::new();
     if has_undo {
@@ -102,6 +120,19 @@ fn main_bar_width(state: &ToolbarUiState) -> f64 {
         TOOL_GAP,
     ));
     items.push(1.0); // divider
+    if mode == ToolbarMode::PinEdit {
+        items.push(label_button_width("打码"));
+        items.push(1.0); // divider
+        items.push(row_width(
+            &[
+                label_button_width("复制"),
+                CONTROL_H,
+                label_button_width("完成"),
+            ],
+            PILL_GAP,
+        ));
+        return row_width(&items, SECTION_GAP) + BAR_PAD_X * 2.0 + 2.0;
+    }
     let corner_label = {
         let r = state.corner_radius_pt.round() as i32;
         if r > 0 {
@@ -196,12 +227,11 @@ fn sub_bar_width(state: &ToolbarUiState) -> f64 {
             4.0,
         ));
     } else {
-        let label_w = text_run_width(
-            &format!("{}px", state.line_width.round() as i32),
-            11.0,
-        );
+        let label_w = text_run_width(&format!("{}px", state.line_width.round() as i32), 11.0);
         groups.push(row_width(
-            &[CONTROL_H, CONTROL_H, CONTROL_H, CONTROL_H, CONTROL_H, label_w],
+            &[
+                CONTROL_H, CONTROL_H, CONTROL_H, CONTROL_H, CONTROL_H, label_w,
+            ],
             4.0,
         ));
     }
@@ -228,13 +258,21 @@ fn sub_bar_width(state: &ToolbarUiState) -> f64 {
     row_width(&groups, 4.0) + 8.0 * 2.0 + 2.0
 }
 
-fn toolbar_container_width(state: &ToolbarUiState) -> f64 {
-    let main_w = main_bar_width(state);
+fn toolbar_container_width_for(state: &ToolbarUiState, mode: ToolbarMode) -> f64 {
+    let main_w = main_bar_width_for(state, mode);
     if state.has_subbar() {
         main_w.max(sub_bar_width(state))
     } else {
         main_w
     }
+}
+
+/// Card container width and total card stack height (excluding outer margins)
+/// for the inline pin annotation toolbar.
+pub fn pin_toolbar_card_size(state: &ToolbarUiState) -> (f32, f32) {
+    let w = toolbar_container_width_for(state, ToolbarMode::PinEdit) as f32;
+    let h = 36.0 + if state.has_subbar() { 34.0 + 6.0 } else { 0.0 };
+    (w, h as f32)
 }
 
 fn toolbar_base_visible(state: &ToolbarUiState) -> bool {
@@ -336,7 +374,12 @@ fn layout_on_screen(state: &ToolbarUiState, sr: msnip_core::Rect) -> LocalToolba
     };
     let main_rect = msnip_core::Rect::new(main_x, main_y, main_w, main_h);
     let sub_rect = if has_sub {
-        Some(msnip_core::Rect::new(left + w_box - sub_w, sub_y, sub_w, sub_h))
+        Some(msnip_core::Rect::new(
+            left + w_box - sub_w,
+            sub_y,
+            sub_w,
+            sub_h,
+        ))
     } else {
         None
     };
@@ -389,7 +432,10 @@ pub fn compute_toolbar_placement_for_screens(
         };
     }
     let target = target_screen_for_selection(state, screens);
-    let sr = screens.get(screen_index).copied().unwrap_or(screens[target]);
+    let sr = screens
+        .get(screen_index)
+        .copied()
+        .unwrap_or(screens[target]);
     let l = layout_on_screen(state, sr);
     ToolbarPlacement {
         visible: visible && screen_index == target,
@@ -458,14 +504,16 @@ pub fn toolbar_hit_rects(
     };
     let l = layout_on_screen(state, sr);
     let (main_r, sub_r) = local_hit_rects(&l);
-    let to_global = |r: msnip_core::Rect| {
-        msnip_core::Rect::new(sr.x + r.x, sr.y + r.y, r.width, r.height)
-    };
+    let to_global =
+        |r: msnip_core::Rect| msnip_core::Rect::new(sr.x + r.x, sr.y + r.y, r.width, r.height);
     (Some(to_global(main_r)), sub_r.map(to_global))
 }
 
 fn local_hit_rects(l: &LocalToolbarLayout) -> (msnip_core::Rect, Option<msnip_core::Rect>) {
-    (pad_rect(l.main_rect, 4.0), l.sub_rect.map(|r| pad_rect(r, 4.0)))
+    (
+        pad_rect(l.main_rect, 4.0),
+        l.sub_rect.map(|r| pad_rect(r, 4.0)),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -483,29 +531,114 @@ pub fn floating_dual_toolbar(
     latex_state: Signal<LatexPanelState>,
     screen_index: usize,
 ) -> impl IntoElement {
+    dual_toolbar(
+        theme,
+        cfg,
+        CaptureSessionStore::global(),
+        ToolbarMode::Capture,
+        ui_state,
+        overlay_open,
+        pin_rev,
+        pins_hidden,
+        history_rev,
+        toast_msg,
+        ocr_state,
+        silent_ocr_toast,
+        latex_state,
+        screen_index,
+    )
+}
+
+/// Screenshot-style dual toolbar mounted inline inside a pin window during
+/// annotation editing. Uses `PinEditStore`'s session and commits/cancels edits.
+pub fn pin_edit_toolbar(
+    theme: ThemeSignals,
+    cfg: Signal<AppConfig>,
+    ui_state: Signal<ToolbarUiState>,
+    pin_rev: Signal<u64>,
+    toast_msg: Signal<Option<SharedString>>,
+) -> impl IntoElement {
+    let store = &crate::pin_edit::PinEditStore::global().session;
+    dual_toolbar(
+        theme,
+        cfg,
+        store,
+        ToolbarMode::PinEdit,
+        ui_state,
+        signal(false),
+        pin_rev,
+        signal(false),
+        signal(1u64),
+        toast_msg,
+        signal(OcrPanelState::default()),
+        signal(SilentOcrToastState::default()),
+        signal(LatexPanelState::default()),
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dual_toolbar(
+    theme: ThemeSignals,
+    cfg: Signal<AppConfig>,
+    store: &'static CaptureSessionStore,
+    mode: ToolbarMode,
+    ui_state: Signal<ToolbarUiState>,
+    overlay_open: Signal<bool>,
+    pin_rev: Signal<u64>,
+    pins_hidden: Signal<bool>,
+    history_rev: Signal<u64>,
+    toast_msg: Signal<Option<SharedString>>,
+    ocr_state: Signal<OcrPanelState>,
+    silent_ocr_toast: Signal<SilentOcrToastState>,
+    latex_state: Signal<LatexPanelState>,
+    screen_index: usize,
+) -> impl IntoElement {
     let sync = move |next: ToolbarUiState| ui_state.set(next);
+    let subbar_above = move || match mode {
+        ToolbarMode::Capture => {
+            compute_toolbar_placement_for_screen(&ui_state.get(), screen_index).subbar_above
+        }
+        ToolbarMode::PinEdit => false,
+    };
 
     when(
-        move || compute_toolbar_placement_for_screen(&ui_state.get(), screen_index).visible,
+        move || match mode {
+            ToolbarMode::Capture => {
+                compute_toolbar_placement_for_screen(&ui_state.get(), screen_index).visible
+            }
+            ToolbarMode::PinEdit => true,
+        },
         move || {
-            view()
-                .absolute()
-                .left(move || px(compute_toolbar_placement_for_screen(&ui_state.get(), screen_index).left))
-                .top(move || px(compute_toolbar_placement_for_screen(&ui_state.get(), screen_index).top))
-                .w(move || px(toolbar_container_width(&ui_state.get()) as f32))
+            let box_view = view()
+                .w(move || px(toolbar_container_width_for(&ui_state.get(), mode) as f32))
                 .test_id("floating-toolbar-box")
                 .flex_col()
                 .items_end()
                 .gap(px(6.0))
-                .pointer_events(PointerEvents::BoxNone)
+                .pointer_events(PointerEvents::BoxNone);
+            let box_view = match mode {
+                ToolbarMode::Capture => box_view
+                    .absolute()
+                    .left(move || {
+                        px(
+                            compute_toolbar_placement_for_screen(&ui_state.get(), screen_index)
+                                .left,
+                        )
+                    })
+                    .top(move || {
+                        px(compute_toolbar_placement_for_screen(&ui_state.get(), screen_index).top)
+                    }),
+                ToolbarMode::PinEdit => box_view,
+            };
+            box_view
                 // Secondary Style Subbar ABOVE main bar when anchored above/inside selection
                 .child(when(
                     move || {
                         let s = ui_state.get();
-                        s.has_subbar()
-                            && compute_toolbar_placement_for_screen(&s, screen_index).subbar_above
+                        s.has_subbar() && subbar_above()
                     },
-                    move || style_subbar(theme, ui_state),
+                    move || style_subbar(theme, store, ui_state),
                 ))
                 // Primary 36pt Floating Toolbar
                 .child(
@@ -533,7 +666,7 @@ pub fn floating_dual_toolbar(
                                 ButtonSize::IconToolbar,
                                 Icon::Undo,
                                 || "撤销".into(),
-                                move || sync(CaptureSessionStore::global().undo()),
+                                move || sync(store.undo()),
                             ))
                             .child(icon_button(
                                 theme,
@@ -541,7 +674,7 @@ pub fn floating_dual_toolbar(
                                 ButtonSize::IconToolbar,
                                 Icon::Redo,
                                 || "重做".into(),
-                                move || sync(CaptureSessionStore::global().redo()),
+                                move || sync(store.redo()),
                             ))
                     },
                 ))
@@ -578,7 +711,7 @@ pub fn floating_dual_toolbar(
                             Some(ToolKind::Rect | ToolKind::Ellipse | ToolKind::Spotlight)
                         );
                         let next = if active { None } else { Some(cur.last_shape_tool) };
-                        sync(CaptureSessionStore::global().select_tool(next));
+                        sync(store.select_tool(next));
                     },
                 ))
                 .child(icon_toggle_button(
@@ -601,7 +734,7 @@ pub fn floating_dual_toolbar(
                             Some(ToolKind::Pen | ToolKind::Highlighter | ToolKind::Line)
                         );
                         let next = if active { None } else { Some(cur.last_brush_tool) };
-                        sync(CaptureSessionStore::global().select_tool(next));
+                        sync(store.select_tool(next));
                     },
                 ))
                 .child(icon_toggle_button(
@@ -618,7 +751,7 @@ pub fn floating_dual_toolbar(
                         } else {
                             Some(ToolKind::Arrow)
                         };
-                        sync(CaptureSessionStore::global().select_tool(next));
+                        sync(store.select_tool(next));
                     },
                 ))
                 .child(icon_toggle_button(
@@ -635,7 +768,7 @@ pub fn floating_dual_toolbar(
                         } else {
                             Some(ToolKind::Text)
                         };
-                        sync(CaptureSessionStore::global().select_tool(next));
+                        sync(store.select_tool(next));
                     },
                 ))
                 .child(icon_toggle_button(
@@ -652,7 +785,7 @@ pub fn floating_dual_toolbar(
                         } else {
                             Some(ToolKind::Step)
                         };
-                        sync(CaptureSessionStore::global().select_tool(next));
+                        sync(store.select_tool(next));
                     },
                 ))
                 .child(icon_toggle_button(
@@ -675,7 +808,7 @@ pub fn floating_dual_toolbar(
                             Some(ToolKind::Mosaic | ToolKind::GaussianBlur)
                         );
                         let next = if active { None } else { Some(cur.last_redact_tool) };
-                        sync(CaptureSessionStore::global().select_tool(next));
+                        sync(store.select_tool(next));
                     },
                 ))
                 .child(icon_toggle_button(
@@ -692,11 +825,19 @@ pub fn floating_dual_toolbar(
                         } else {
                             Some(ToolKind::Eraser)
                         };
-                        sync(CaptureSessionStore::global().select_tool(next));
+                        sync(store.select_tool(next));
                     },
                 )))
                 .child(bar_divider(theme))
-                // 2) Inspection & Appearance Quick Toggles
+                // 2) Inspection & Appearance & Capture Intelligence Groups (screenshot mode only)
+                .child(when(
+                    move || mode == ToolbarMode::Capture,
+                    move || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(SECTION_GAP as f32))
+// 2) Inspection & Appearance Quick Toggles
                 .child(
                     view()
                         .flex_row()
@@ -709,7 +850,7 @@ pub fn floating_dual_toolbar(
                     || "卡尺".into(),
                     move || ui_state.get().caliper_enabled,
                     move || {
-                        let next = CaptureSessionStore::global().write(|s| {
+                        let next = store.write(|s| {
                             s.caliper_enabled = !s.caliper_enabled;
                             s.ui_snapshot()
                         });
@@ -729,7 +870,7 @@ pub fn floating_dual_toolbar(
                         }
                     },
                     move || ui_state.get().corner_radius_pt > 0.5,
-                    move || sync(CaptureSessionStore::global().cycle_corner_radius()),
+                    move || sync(store.cycle_corner_radius()),
                 ))
                 .child(toggle_label_button(
                     theme,
@@ -741,7 +882,7 @@ pub fn floating_dual_toolbar(
                         WatermarkStyle::Tiled => "斜纹".into(),
                     },
                     move || ui_state.get().watermark_style != WatermarkStyle::None,
-                    move || sync(CaptureSessionStore::global().cycle_watermark()),
+                    move || sync(store.cycle_watermark()),
                 ))
                 .child(toggle_label_button(
                     theme,
@@ -756,7 +897,7 @@ pub fn floating_dual_toolbar(
                         }
                     },
                     move || ui_state.get().backdrop_style != BackdropStyle::None,
-                    move || sync(CaptureSessionStore::global().cycle_backdrop()),
+                    move || sync(store.cycle_backdrop()),
                 )))
                 .child(bar_divider(theme))
                 // 2.5) M3/M4 Intelligence Actions: OCR, LaTeX, One-Click Redact, Multi-Code, Longshot
@@ -773,7 +914,7 @@ pub fn floating_dual_toolbar(
                     || "识字".into(),
                     move || {
                         let current_cfg = cfg.get();
-                        let crop = match CaptureSessionStore::global().crop_selection_rgba() {
+                        let crop = match store.crop_selection_rgba() {
                             Ok(c) => c,
                             Err(err) => {
                                 toast_msg.set(Some(SharedString::from(err)));
@@ -796,7 +937,7 @@ pub fn floating_dual_toolbar(
                         }
                         spawn(async move {
                             let ocr_res = blocking(move || {
-                                CaptureSessionStore::global().invoke_ocr_hook(crop)
+                                store.invoke_ocr_hook(crop)
                             })
                             .await
                             .unwrap_or_else(|e| Err(format!("识字任务失败: {e}")));
@@ -891,9 +1032,9 @@ pub fn floating_dual_toolbar(
                         let wrap_format = cfg.get().latex_wrap_format;
                         spawn(async move {
                             let res = blocking(move || {
-                                let crop = CaptureSessionStore::global().crop_selection_rgba()?;
+                                let crop = store.crop_selection_rgba()?;
                                 let (w, h) = (crop.width, crop.height);
-                                let res = CaptureSessionStore::global().invoke_latex_hook(crop)?;
+                                let res = store.invoke_latex_hook(crop)?;
                                 Ok::<_, String>((res, w, h))
                             })
                             .await
@@ -930,15 +1071,15 @@ pub fn floating_dual_toolbar(
                         let style_pref = cfg.get().redaction_style;
                         spawn(async move {
                             let res = blocking(move || {
-                                let crop = CaptureSessionStore::global().crop_selection_rgba()?;
-                                CaptureSessionStore::global().invoke_redact_hook(crop)
+                                let crop = store.crop_selection_rgba()?;
+                                store.invoke_redact_hook(crop)
                             })
                             .await
                             .unwrap_or_else(|e| Err(format!("打码任务失败: {e}")));
                             match res {
                                 Ok(matches) if !matches.is_empty() => {
                                     let count = matches.len();
-                                    let next = CaptureSessionStore::global()
+                                    let next = store
                                         .apply_sensitive_redactions(&matches, style_pref);
                                     sync(next);
                                     toast_msg.set(Some(SharedString::from(format!(
@@ -963,9 +1104,9 @@ pub fn floating_dual_toolbar(
                     move || {
                         spawn(async move {
                             let res = blocking(move || {
-                                let crop = CaptureSessionStore::global().crop_selection_rgba()?;
+                                let crop = store.crop_selection_rgba()?;
                                 let (w, h) = (crop.width, crop.height);
-                                let items = CaptureSessionStore::global().invoke_barcode_hook(crop)?;
+                                let items = store.invoke_barcode_hook(crop)?;
                                 Ok::<_, String>((items, w, h))
                             })
                             .await
@@ -1002,7 +1143,7 @@ pub fn floating_dual_toolbar(
                     move || {
                         spawn(async move {
                             let res = blocking(move || {
-                                CaptureSessionStore::global().invoke_longshot_hook()
+                                store.invoke_longshot_hook()
                             })
                             .await
                             .unwrap_or_else(|e| Err(format!("长截图任务失败: {e}")));
@@ -1018,9 +1159,54 @@ pub fn floating_dual_toolbar(
                         });
                     },
                 )))
-                .child(bar_divider(theme))
+                    },
+                ))
+                // PinEdit One-Click Sensitive Redaction
+                .child(when(
+                    move || mode == ToolbarMode::PinEdit,
+                    move || {
+                        icon_text_button(
+                            theme,
+                            ButtonVariant::Ghost,
+                            ButtonSize::Toolbar,
+                            Icon::Shield,
+                            || "打码".into(),
+                            move || {
+                                let style_pref = cfg.get().redaction_style;
+                                spawn(async move {
+                                    let res = blocking(move || {
+                                        let crop = store.crop_selection_rgba()?;
+                                        store.invoke_redact_hook(crop)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| Err(format!("打码任务失败: {e}")));
+                                    match res {
+                                        Ok(matches) if !matches.is_empty() => {
+                                            let count = matches.len();
+                                            let next = store.apply_sensitive_redactions(&matches, style_pref);
+                                            sync(next);
+                                            toast_msg.set(Some(SharedString::from(format!(
+                                                "已打码 {count} 处敏感信息"
+                                            ))));
+                                        }
+                                        Ok(_) => toast_msg.set(Some(SharedString::from("未发现敏感字段"))),
+                                        Err(err) => toast_msg.set(Some(SharedString::from(format!(
+                                            "打码失败: {err}"
+                                        )))),
+                                    }
+                                });
+                            },
+                        )
+                    },
+                ))
+                .child(when(
+                    move || mode == ToolbarMode::PinEdit,
+                    move || bar_divider(theme),
+                ))
                 // 3) Terminal Output Group: Pin, Quick Save, Cancel, Primary Copy CTA
-                .child(
+                .child(when(
+                    move || mode == ToolbarMode::Capture,
+                    move || {
                     view()
                         .flex_row()
                         .items_center()
@@ -1034,7 +1220,7 @@ pub fn floating_dual_toolbar(
                     move || {
                         spawn(async move {
                             let res = blocking(move || {
-                                CaptureSessionStore::global().bake_and_pin()
+                                store.bake_and_pin()
                             })
                             .await
                             .unwrap_or_else(|e| Err(format!("贴图任务失败: {e}")));
@@ -1063,7 +1249,7 @@ pub fn floating_dual_toolbar(
                         let cfg_snapshot = msnip_platform::ConfigStore::global().snapshot();
                         spawn(async move {
                             let res = blocking(move || {
-                                CaptureSessionStore::global()
+                                store
                                     .bake_and_quick_save(cfg_snapshot.export_image_format)
                             })
                             .await
@@ -1096,7 +1282,7 @@ pub fn floating_dual_toolbar(
                     move || {
                         spawn(async move {
                             let res = blocking(move || {
-                                CaptureSessionStore::global().bake_and_copy(false)
+                                store.bake_and_copy(false)
                             })
                             .await
                             .unwrap_or_else(|e| Err(format!("复制任务失败: {e}")));
@@ -1111,22 +1297,87 @@ pub fn floating_dual_toolbar(
                         });
                     },
                 )
-                .px(px(COPY_PAD_X as f32))))
-        )
+                .px(px(COPY_PAD_X as f32)))
+                    },
+                ))
+                .child(when(
+                    move || mode == ToolbarMode::PinEdit,
+                    move || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(PILL_GAP as f32))
+                            .child(icon_text_button(
+                                theme,
+                                ButtonVariant::Ghost,
+                                ButtonSize::Toolbar,
+                                Icon::Copy,
+                                || "复制".into(),
+                                move || {
+                                    spawn(async move {
+                                        let res = blocking(|| {
+                                            PinEditStore::global().copy_annotated()
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| Err(format!("复制任务失败: {e}")));
+                                        match res {
+                                            Ok(msg) => toast_msg.set(Some(SharedString::from(msg))),
+                                            Err(err) => toast_msg.set(Some(SharedString::from(err))),
+                                        }
+                                    });
+                                },
+                            ))
+                            .child(icon_button(
+                                theme,
+                                ButtonVariant::Ghost,
+                                ButtonSize::IconToolbar,
+                                Icon::X,
+                                || "取消标注 (Esc)".into(),
+                                move || {
+                                    if PinEditStore::global().cancel() {
+                                        pin_rev.set(PinPoolStore::global().bump());
+                                        ui_state.set(PinEditStore::global().ui_snapshot());
+                                    }
+                                },
+                            ))
+                            .child(icon_text_button(
+                                theme,
+                                ButtonVariant::Primary,
+                                ButtonSize::Toolbar,
+                                Icon::Check,
+                                || "完成".into(),
+                                move || match PinEditStore::global().commit() {
+                                    Ok((rev, msg)) => {
+                                        ui_state.set(PinEditStore::global().ui_snapshot());
+                                        pin_rev.set(rev);
+                                        toast_msg.set(Some(SharedString::from(msg)));
+                                    }
+                                    Err(err) => {
+                                        pin_rev.set(PinPoolStore::global().bump());
+                                        toast_msg.set(Some(SharedString::from(err)));
+                                    }
+                                },
+                            ))
+                    },
+                ))
+                )
         // Secondary Style Subbar BELOW main bar when anchored below selection
         .child(when(
             move || {
                 let s = ui_state.get();
-                s.has_subbar()
-                    && !compute_toolbar_placement_for_screen(&s, screen_index).subbar_above
+                s.has_subbar() && !subbar_above()
             },
-            move || style_subbar(theme, ui_state),
+            move || style_subbar(theme, store, ui_state),
         ))
         },
     )
 }
 
-fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl IntoElement {
+fn style_subbar(
+    theme: ThemeSignals,
+    store: &'static CaptureSessionStore,
+    ui_state: Signal<ToolbarUiState>,
+) -> impl IntoElement {
     let sync = move |next: ToolbarUiState| ui_state.set(next);
     let text_input_ref = element_ref();
     let last_focus_seq = stored(ui_state.get_untracked().text_focus_seq);
@@ -1166,9 +1417,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                         ButtonSize::Toolbar,
                         || "矩形".into(),
                         move || ui_state.get().active_tool == Some(ToolKind::Rect),
-                        move || {
-                            sync(CaptureSessionStore::global().select_tool(Some(ToolKind::Rect)))
-                        },
+                        move || sync(store.select_tool(Some(ToolKind::Rect))),
                     ))
                     .child(toggle_label_button(
                         theme,
@@ -1176,9 +1425,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                         ButtonSize::Toolbar,
                         || "椭圆".into(),
                         move || ui_state.get().active_tool == Some(ToolKind::Ellipse),
-                        move || {
-                            sync(CaptureSessionStore::global().select_tool(Some(ToolKind::Ellipse)))
-                        },
+                        move || sync(store.select_tool(Some(ToolKind::Ellipse))),
                     ))
                     .child(toggle_label_button(
                         theme,
@@ -1186,12 +1433,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                         ButtonSize::Toolbar,
                         || "聚光灯".into(),
                         move || ui_state.get().active_tool == Some(ToolKind::Spotlight),
-                        move || {
-                            sync(
-                                CaptureSessionStore::global()
-                                    .select_tool(Some(ToolKind::Spotlight)),
-                            )
-                        },
+                        move || sync(store.select_tool(Some(ToolKind::Spotlight))),
                     ))
                     .child(bar_divider(theme))
             },
@@ -1214,9 +1456,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                         ButtonSize::Toolbar,
                         || "画笔".into(),
                         move || ui_state.get().active_tool == Some(ToolKind::Pen),
-                        move || {
-                            sync(CaptureSessionStore::global().select_tool(Some(ToolKind::Pen)))
-                        },
+                        move || sync(store.select_tool(Some(ToolKind::Pen))),
                     ))
                     .child(toggle_label_button(
                         theme,
@@ -1224,12 +1464,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                         ButtonSize::Toolbar,
                         || "荧光笔".into(),
                         move || ui_state.get().active_tool == Some(ToolKind::Highlighter),
-                        move || {
-                            sync(
-                                CaptureSessionStore::global()
-                                    .select_tool(Some(ToolKind::Highlighter)),
-                            )
-                        },
+                        move || sync(store.select_tool(Some(ToolKind::Highlighter))),
                     ))
                     .child(toggle_label_button(
                         theme,
@@ -1237,9 +1472,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                         ButtonSize::Toolbar,
                         || "直线".into(),
                         move || ui_state.get().active_tool == Some(ToolKind::Line),
-                        move || {
-                            sync(CaptureSessionStore::global().select_tool(Some(ToolKind::Line)))
-                        },
+                        move || sync(store.select_tool(Some(ToolKind::Line))),
                     ))
                     .child(bar_divider(theme))
             },
@@ -1262,9 +1495,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                         ButtonSize::Toolbar,
                         || "马赛克".into(),
                         move || ui_state.get().active_tool == Some(ToolKind::Mosaic),
-                        move || {
-                            sync(CaptureSessionStore::global().select_tool(Some(ToolKind::Mosaic)))
-                        },
+                        move || sync(store.select_tool(Some(ToolKind::Mosaic))),
                     ))
                     .child(toggle_label_button(
                         theme,
@@ -1272,12 +1503,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                         ButtonSize::Toolbar,
                         || "毛玻璃".into(),
                         move || ui_state.get().active_tool == Some(ToolKind::GaussianBlur),
-                        move || {
-                            sync(
-                                CaptureSessionStore::global()
-                                    .select_tool(Some(ToolKind::GaussianBlur)),
-                            )
-                        },
+                        move || sync(store.select_tool(Some(ToolKind::GaussianBlur))),
                     ))
                     .child(bar_divider(theme))
             },
@@ -1295,7 +1521,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                         ButtonSize::Toolbar,
                         || "胶囊底".into(),
                         move || ui_state.get().text_capsule,
-                        move || sync(CaptureSessionStore::global().toggle_text_capsule()),
+                        move || sync(store.toggle_text_capsule()),
                     ))
                     .child(
                         input()
@@ -1329,7 +1555,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                                 s.editing_text.unwrap_or(s.pending_text)
                             })
                             .on_change(move |val: &str| {
-                                let next = CaptureSessionStore::global().update_text_content(val);
+                                let next = store.update_text_content(val);
                                 sync(next);
                             }),
                     )
@@ -1348,7 +1574,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                                 || "减小字号".into(),
                                 move || {
                                     let fs = ui_state.get().text_font_size - 2.0;
-                                    sync(CaptureSessionStore::global().set_font_size(fs));
+                                    sync(store.set_font_size(fs));
                                 },
                             ))
                             .child(
@@ -1368,7 +1594,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                                 || "增大字号".into(),
                                 move || {
                                     let fs = ui_state.get().text_font_size + 2.0;
-                                    sync(CaptureSessionStore::global().set_font_size(fs));
+                                    sync(store.set_font_size(fs));
                                 },
                             ))
                             .child(bar_divider(theme)),
@@ -1391,23 +1617,26 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                         || "减小线宽".into(),
                         move || {
                             let w = ui_state.get().line_width - 1.0;
-                            sync(CaptureSessionStore::global().set_stroke(w));
+                            sync(store.set_stroke(w));
                         },
                     ))
                     .child(stroke_dot(
                         theme,
+                        store,
                         ui_state,
                         AnnotationStyle::STROKE_PRESETS[0],
                         5.0,
                     ))
                     .child(stroke_dot(
                         theme,
+                        store,
                         ui_state,
                         AnnotationStyle::STROKE_PRESETS[1],
                         8.0,
                     ))
                     .child(stroke_dot(
                         theme,
+                        store,
                         ui_state,
                         AnnotationStyle::STROKE_PRESETS[2],
                         11.0,
@@ -1420,7 +1649,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                         || "增大线宽".into(),
                         move || {
                             let w = ui_state.get().line_width + 1.0;
-                            sync(CaptureSessionStore::global().set_stroke(w));
+                            sync(store.set_stroke(w));
                         },
                     ))
                     .child(
@@ -1450,12 +1679,12 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                     .items_center()
                     .gap_1()
                     .child(bar_divider(theme))
-                    .child(color_dot(theme, ui_state, 0))
-                    .child(color_dot(theme, ui_state, 1))
-                    .child(color_dot(theme, ui_state, 2))
-                    .child(color_dot(theme, ui_state, 3))
-                    .child(color_dot(theme, ui_state, 4))
-                    .child(color_dot(theme, ui_state, 5))
+                    .child(color_dot(theme, store, ui_state, 0))
+                    .child(color_dot(theme, store, ui_state, 1))
+                    .child(color_dot(theme, store, ui_state, 2))
+                    .child(color_dot(theme, store, ui_state, 3))
+                    .child(color_dot(theme, store, ui_state, 4))
+                    .child(color_dot(theme, store, ui_state, 5))
                     .child(toggle_label_button(
                         theme,
                         None,
@@ -1463,7 +1692,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
                         || "吸管".into(),
                         move || ui_state.get().eyedropper_active,
                         move || {
-                            let next = CaptureSessionStore::global().write(|s| {
+                            let next = store.write(|s| {
                                 s.eyedropper_active = !s.eyedropper_active;
                                 s.ui_snapshot()
                             });
@@ -1476,6 +1705,7 @@ fn style_subbar(theme: ThemeSignals, ui_state: Signal<ToolbarUiState>) -> impl I
 
 fn stroke_dot(
     theme: ThemeSignals,
+    store: &'static CaptureSessionStore,
     ui_state: Signal<ToolbarUiState>,
     stroke: f64,
     dia: f64,
@@ -1488,7 +1718,7 @@ fn stroke_dot(
         move || label.clone(),
         active,
         move || {
-            ui_state.set(CaptureSessionStore::global().set_stroke(stroke));
+            ui_state.set(store.set_stroke(stroke));
         },
     )
     .child(view().size(px(dia as f32)).rounded_full().bg(move || {
@@ -1502,6 +1732,7 @@ fn stroke_dot(
 
 fn color_dot(
     theme: ThemeSignals,
+    store: &'static CaptureSessionStore,
     ui_state: Signal<ToolbarUiState>,
     index: usize,
 ) -> impl IntoElement {
@@ -1517,7 +1748,7 @@ fn color_dot(
         move || label.clone(),
         selected,
         move || {
-            ui_state.set(CaptureSessionStore::global().set_color_index(index));
+            ui_state.set(store.set_color_index(index));
         },
     )
     .child(
@@ -1596,7 +1827,10 @@ mod tests {
         assert!(compute_toolbar_placement(&s).subbar_above);
         assert!(l.sub_rect.is_some());
         for r in [Some(l.main_rect), l.sub_rect].into_iter().flatten() {
-            assert!(r.x >= 9.0 && r.y >= 9.0, "rect out of top-left margin: {r:?}");
+            assert!(
+                r.x >= 9.0 && r.y >= 9.0,
+                "rect out of top-left margin: {r:?}"
+            );
             assert!(
                 r.x + r.width <= sr.width - 9.0 && r.y + r.height <= sr.height - 9.0,
                 "rect out of bottom-right margin: {r:?}"
@@ -1657,7 +1891,10 @@ mod tests {
     #[test]
     fn dual_screen_placements_stay_inside_target_screen() {
         // Vertical stacked screens: 0..1080 and 1080..2160 (screen 1 has non-zero global y).
-        let v_screens = [Rect::new(0.0, 0.0, 1920.0, 1080.0), Rect::new(0.0, 1080.0, 1920.0, 1080.0)];
+        let v_screens = [
+            Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            Rect::new(0.0, 1080.0, 1920.0, 1080.0),
+        ];
         let mut s = ToolbarUiState {
             selection_active: true,
             sel_x: 0,
@@ -1740,7 +1977,6 @@ mod tests {
         let p = compute_toolbar_placement_for_screens(&s, &narrow, 0);
         assert!(p.visible);
         assert!((p.left - 10.0).abs() < 0.5);
-
     }
 
     #[derive(Debug, Clone, PartialEq, Props)]
@@ -1776,7 +2012,11 @@ mod tests {
             }
         });
 
-        let root = view().relative().w(px(1920.0)).h(px(1080.0)).child(text("probe"));
+        let root = view()
+            .relative()
+            .w(px(1920.0))
+            .h(px(1080.0))
+            .child(text("probe"));
         let root = root.child(floating_dual_toolbar(
             theme,
             cfg,
@@ -1838,7 +2078,8 @@ mod tests {
     }
 
     #[test]
-    fn headless_toolbar_renders_on_target_screen_inside_bounds_and_hits_match() -> Result<(), String> {
+    fn headless_toolbar_renders_on_target_screen_inside_bounds_and_hits_match() -> Result<(), String>
+    {
         use msnip_core::{BackdropStyle, WatermarkStyle};
         use nsh_engine::EngineConfig;
         use nsh_testing::Headless;
@@ -1868,34 +2109,117 @@ mod tests {
         let left_sel = Rect::new(20.0, 200.0, 500.0, 300.0); // sel_r = 520 -> triggers left clamp
         let scenarios: Vec<Case> = vec![
             // Fullscreen lower monitor (0,1080..2160): must render on target window only, inside bottom.
-            case(false, Rect::new(0.0, 1080.0, 1920.0, 1080.0), Some(ToolKind::Rect)),
+            case(
+                false,
+                Rect::new(0.0, 1080.0, 1920.0, 1080.0),
+                Some(ToolKind::Rect),
+            ),
             case(false, Rect::new(0.0, 1080.0, 1920.0, 1080.0), None),
             // Fullscreen upper monitor.
-            case(false, Rect::new(0.0, 0.0, 1920.0, 1080.0), Some(ToolKind::Rect)),
+            case(
+                false,
+                Rect::new(0.0, 0.0, 1920.0, 1080.0),
+                Some(ToolKind::Rect),
+            ),
             // Bottom of lower monitor with no space below -> flip above.
-            case(false, Rect::new(900.0, 2000.0, 1000.0, 70.0), Some(ToolKind::Text)),
+            case(
+                false,
+                Rect::new(900.0, 2000.0, 1000.0, 70.0),
+                Some(ToolKind::Text),
+            ),
             // Horizontal seam cross selection mostly on right monitor (sr.x = 1920).
-            case(true, Rect::new(1500.0, 100.0, 900.0, 200.0), Some(ToolKind::Rect)),
+            case(
+                true,
+                Rect::new(1500.0, 100.0, 900.0, 200.0),
+                Some(ToolKind::Rect),
+            ),
             // Horizontal seam cross selection mostly on left monitor -> clamped inside screen 0.
-            case(true, Rect::new(1200.0, 100.0, 900.0, 200.0), Some(ToolKind::Rect)),
+            case(
+                true,
+                Rect::new(1200.0, 100.0, 900.0, 200.0),
+                Some(ToolKind::Rect),
+            ),
             // Tool variants (subbar widths).
             case(false, Rect::new(500.0, 300.0, 900.0, 400.0), None),
-            case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Pen)),
-            case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Mosaic)),
-            case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Text)),
-            case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Eraser)),
-            case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Spotlight)),
-            case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Arrow)),
+            case(
+                false,
+                Rect::new(500.0, 300.0, 900.0, 400.0),
+                Some(ToolKind::Pen),
+            ),
+            case(
+                false,
+                Rect::new(500.0, 300.0, 900.0, 400.0),
+                Some(ToolKind::Mosaic),
+            ),
+            case(
+                false,
+                Rect::new(500.0, 300.0, 900.0, 400.0),
+                Some(ToolKind::Text),
+            ),
+            case(
+                false,
+                Rect::new(500.0, 300.0, 900.0, 400.0),
+                Some(ToolKind::Eraser),
+            ),
+            case(
+                false,
+                Rect::new(500.0, 300.0, 900.0, 400.0),
+                Some(ToolKind::Spotlight),
+            ),
+            case(
+                false,
+                Rect::new(500.0, 300.0, 900.0, 400.0),
+                Some(ToolKind::Arrow),
+            ),
             // Dynamic labels under left-clamp and mid-screen conditions.
-            Case { corner: 12.0, ..case(false, left_sel, Some(ToolKind::Rect)) },
-            Case { corner: 120.0, ..case(false, left_sel, None) },
-            Case { wm: WatermarkStyle::Corner, ..case(false, left_sel, Some(ToolKind::Pen)) },
-            Case { wm: WatermarkStyle::Tiled, ..case(false, Rect::new(500.0, 300.0, 900.0, 400.0), None) },
-            Case { bd: BackdropStyle::OceanAurora, ..case(false, left_sel, Some(ToolKind::Rect)) },
-            Case { bd: BackdropStyle::CleanStudio, ..case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Text)) },
-            Case { line_w: 1.0, ..case(false, left_sel, Some(ToolKind::Rect)) },
-            Case { line_w: 12.0, ..case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Rect)) },
-            Case { line_w: 128.0, ..case(false, Rect::new(500.0, 300.0, 900.0, 400.0), Some(ToolKind::Rect)) },
+            Case {
+                corner: 12.0,
+                ..case(false, left_sel, Some(ToolKind::Rect))
+            },
+            Case {
+                corner: 120.0,
+                ..case(false, left_sel, None)
+            },
+            Case {
+                wm: WatermarkStyle::Corner,
+                ..case(false, left_sel, Some(ToolKind::Pen))
+            },
+            Case {
+                wm: WatermarkStyle::Tiled,
+                ..case(false, Rect::new(500.0, 300.0, 900.0, 400.0), None)
+            },
+            Case {
+                bd: BackdropStyle::OceanAurora,
+                ..case(false, left_sel, Some(ToolKind::Rect))
+            },
+            Case {
+                bd: BackdropStyle::CleanStudio,
+                ..case(
+                    false,
+                    Rect::new(500.0, 300.0, 900.0, 400.0),
+                    Some(ToolKind::Text),
+                )
+            },
+            Case {
+                line_w: 1.0,
+                ..case(false, left_sel, Some(ToolKind::Rect))
+            },
+            Case {
+                line_w: 12.0,
+                ..case(
+                    false,
+                    Rect::new(500.0, 300.0, 900.0, 400.0),
+                    Some(ToolKind::Rect),
+                )
+            },
+            Case {
+                line_w: 128.0,
+                ..case(
+                    false,
+                    Rect::new(500.0, 300.0, 900.0, 400.0),
+                    Some(ToolKind::Rect),
+                )
+            },
         ];
 
         let apply_case = |store: &CaptureSessionStore, c: &Case| {
@@ -2016,7 +2340,10 @@ mod tests {
             // Rendered cards stay inside window margins and right-align to the exact
             // estimated box's right edge (`left + w_box`).
             for (x, y, w, h) in &cards {
-                assert!(*x >= 9.0 && *y >= 9.0, "card outside top-left margin: {cards:?}");
+                assert!(
+                    *x >= 9.0 && *y >= 9.0,
+                    "card outside top-left margin: {cards:?}"
+                );
                 assert!(
                     *x + *w <= sr.width as f32 - 9.0,
                     "card exceeds target window right edge: card=({x}, {y}, {w}, {h}) window_w={}",
@@ -2074,7 +2401,13 @@ mod tests {
             // covers every rendered card including left/right extremes on the target
             // screen, never leaks to sibling monitors, and misses clear canvas points.
             for (x, y, w, h) in &cards {
-                for (fx, fy) in [(0.5, 0.5), (0.01, 0.5), (0.99, 0.5), (0.5, 0.15), (0.5, 0.85)] {
+                for (fx, fy) in [
+                    (0.5, 0.5),
+                    (0.01, 0.5),
+                    (0.99, 0.5),
+                    (0.5, 0.15),
+                    (0.5, 0.85),
+                ] {
                     let gx = sr.x + *x as f64 + *w as f64 * fx;
                     let gy = sr.y + *y as f64 + *h as f64 * fy;
                     assert!(

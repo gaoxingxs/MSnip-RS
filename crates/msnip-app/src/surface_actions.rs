@@ -15,7 +15,25 @@ use nsh_platform_linux::{
 };
 
 pub fn update_draft(tool: ToolKind, start: Point, cur: Point, points: &[Point], shift: bool) {
-    CaptureSessionStore::global().write_silent(|s| {
+    update_draft_on(
+        CaptureSessionStore::global(),
+        tool,
+        start,
+        cur,
+        points,
+        shift,
+    );
+}
+
+pub fn update_draft_on(
+    store: &CaptureSessionStore,
+    tool: ToolKind,
+    start: Point,
+    cur: Point,
+    points: &[Point],
+    shift: bool,
+) {
+    store.write_silent(|s| {
         let style = s.style;
         let payload = match tool {
             ToolKind::Rect => {

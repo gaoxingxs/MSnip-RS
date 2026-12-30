@@ -258,7 +258,10 @@ pub fn App() -> impl IntoElement {
         let style_pref = cfg.get().redaction_style;
         let next = CaptureSessionStore::global().apply_sensitive_redactions(&matches, style_pref);
         ui_state.set(next);
-        toast_msg.set(Some(SharedString::from(format!("已应用 {} 处敏感打码", matches.len()))));
+        toast_msg.set(Some(SharedString::from(format!(
+            "已应用 {} 处敏感打码",
+            matches.len()
+        ))));
     });
     let silent_ocr_win = silent_ocr_toast_window(theme, lang, silent_ocr_toast, move || {
         ocr_state.update(|s| s.open = true);
@@ -314,12 +317,15 @@ pub fn App() -> impl IntoElement {
         .child(ocr_win)
         .child(silent_ocr_win)
         .child(latex_win);
+    let edit_ui = signal(ToolbarUiState::default());
     for slot in 0..PIN_POOL_SLOTS {
         root = root.child(pin_window_slot(
             slot,
             theme,
+            cfg,
             pin_rev,
             pins_hidden,
+            edit_ui,
             toast_msg,
         ));
     }

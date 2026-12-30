@@ -5,7 +5,7 @@
 
 #![cfg(target_os = "linux")]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use msnip_platform::CaptureHistoryRing;
@@ -17,9 +17,9 @@ use nsh_platform_linux::{
     gtk4::{self as gtk, cairo, gdk, glib, prelude::*},
 };
 
+use crate::layer_shell_linux;
 use msnip_core::Rgba as CoreRgba;
 use msnip_core::theme::{GeekPalette, SurfaceStyle};
-use crate::layer_shell_linux;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PinGlowKey {
@@ -44,8 +44,8 @@ struct PinGlowCache {
     ghost: Option<cairo::ImageSurface>,
 }
 
-struct PinSurfaceState {
-    slot: usize,
+pub(crate) struct PinSurfaceState {
+    pub(crate) slot: usize,
     slot_set: bool,
     layer_shell: bool,
     layer_configured: bool,
@@ -103,6 +103,7 @@ fn set_source_token(cr: &cairo::Context, c: CoreRgba) {
 pub struct LinuxPinSurface {
     area: gtk::DrawingArea,
     state: Rc<RefCell<PinSurfaceState>>,
+    edit_tick_running: Rc<Cell<bool>>,
 }
 
 impl LinuxPinSurface {
@@ -200,7 +201,13 @@ impl LinuxPinSurface {
                 }
                 if width > 0 && height > 0 {
                     let slot = state.borrow().slot;
-                    PinPoolStore::global().sync_zoom_from_window(slot, width as f64, height as f64);
+                    if !msnip_ui::PinEditStore::global().is_editing_slot(slot) {
+                        PinPoolStore::global().sync_zoom_from_window(
+                            slot,
+                            width as f64,
+                            height as f64,
+                        );
+                    }
                 }
             });
         }
@@ -219,6 +226,10 @@ impl LinuxPinSurface {
             let area_weak = area.downgrade();
             click.connect_pressed(move |gesture, n_press, x, y| {
                 let slot = state.borrow().slot;
+                if msnip_ui::PinEditStore::global().is_editing_slot(slot) {
+                    gesture.set_state(gtk::EventSequenceState::Denied);
+                    return;
+                }
                 if PinPoolStore::global().is_bar_hovered(slot) {
                     gesture.set_state(gtk::EventSequenceState::Denied);
                     return;
@@ -279,6 +290,9 @@ impl LinuxPinSurface {
             let area_weak = area.downgrade();
             scroll.connect_scroll(move |ctrl, _dx, dy| {
                 let slot = state.borrow().slot;
+                if msnip_ui::PinEditStore::global().is_editing_slot(slot) {
+                    return glib::Propagation::Stop;
+                }
                 let mods = ctrl.current_event_state();
                 if mods.contains(gdk::ModifierType::CONTROL_MASK) {
                     let delta = if dy < 0.0 { 0.08 } else { -0.08 };
@@ -289,7 +303,12 @@ impl LinuxPinSurface {
                     if let Some(area) = area_weak.upgrade() {
                         let summary = PinPoolStore::global().slot_summary(slot);
                         if summary.open {
-                            apply_pin_window_size(&area, &state, summary.width_pt, summary.height_pt);
+                            apply_pin_window_size(
+                                &area,
+                                &state,
+                                summary.width_pt,
+                                summary.height_pt,
+                            );
                         }
                     }
                 }
@@ -310,12 +329,22 @@ impl LinuxPinSurface {
             let area_weak = area.downgrade();
             key_ctrl.connect_key_pressed(move |_, key, _, mods| {
                 let slot = state.borrow().slot;
+                if msnip_ui::PinEditStore::global().is_editing_slot(slot) {
+                    if let Some(area) = area_weak.upgrade() {
+                        return crate::pin_edit_linux::handle_edit_key(key, mods, &area, &ctx_k);
+                    }
+                    return glib::Propagation::Stop;
+                }
                 let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
                 if key == gdk::Key::Escape {
                     ctx_k.emit("close", serde_json::json!({}));
                     return glib::Propagation::Stop;
                 }
                 if let Some(ch) = key.to_unicode().map(|c| c.to_ascii_lowercase()) {
+                    if !ctrl && ch == 'e' {
+                        ctx_k.emit("startEdit", serde_json::json!({}));
+                        return glib::Propagation::Stop;
+                    }
                     if ctrl && ch == 'c' {
                         match PinPoolStore::global().copy_slot(slot) {
                             Ok(m) => ctx_k.emit("toast", serde_json::json!({ "text": m })),
@@ -368,6 +397,22 @@ impl LinuxPinSurface {
                 let Some(area) = area_weak.upgrade() else {
                     return;
                 };
+                if msnip_ui::PinEditStore::global().is_editing_slot(state.borrow().slot) {
+                    let cur = crate::pin_edit_linux::edit_cursor_name();
+                    let changed = {
+                        let mut st = state.borrow_mut();
+                        if st.cursor_name != cur {
+                            st.cursor_name = cur;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        area.set_cursor_from_name(Some(cur));
+                    }
+                    return;
+                }
                 let layer_shell = state.borrow().layer_shell;
                 // Update cursor feedback for native layer-shell edges.
                 let cursor = if layer_shell && press_drag.borrow().is_none() {
@@ -380,16 +425,17 @@ impl LinuxPinSurface {
                 } else {
                     state.borrow().cursor_name
                 };
-                {
+                let changed = {
                     let mut st = state.borrow_mut();
                     if st.cursor_name != cursor {
                         st.cursor_name = cursor;
-                        if cursor == "grab" {
-                            area.set_cursor_from_name(Some("grab"));
-                        } else {
-                            area.set_cursor_from_name(Some(cursor));
-                        }
+                        true
+                    } else {
+                        false
                     }
+                };
+                if changed {
+                    area.set_cursor_from_name(Some(cursor));
                 }
                 if layer_shell {
                     let (should_start, win_pos, start_size, edge, start_x, start_y, start_win_pos) = {
@@ -486,9 +532,13 @@ impl LinuxPinSurface {
         }
         area.add_controller(motion);
 
+        // Install annotation-edit canvas handlers (active only when this slot is editing).
+        crate::pin_edit_linux::install(&area, &state, &ctx);
+
         // Draw crisp rounded pin image with soft ambient shadow/glow and luminous rim
         {
             let state = Rc::clone(&state);
+            let mut edit_overlay_cache = crate::pin_edit_linux::PinEditOverlayCache::default();
             area.set_draw_func(move |_area, cr, width, height| {
                 let w = width as f64;
                 let h = height as f64;
@@ -572,10 +622,7 @@ impl LinuxPinSurface {
                     });
                 }
                 if st.ghost_mode
-                    && st
-                        .glow_cache
-                        .as_ref()
-                        .is_some_and(|c| c.ghost.is_none())
+                    && st.glow_cache.as_ref().is_some_and(|c| c.ghost.is_none())
                     && let Some(cache) = st.glow_cache.as_mut()
                 {
                     cache.ghost = build_pin_glow_surface(
@@ -620,6 +667,22 @@ impl LinuxPinSurface {
                 let _ = cr.paint_with_alpha(st.opacity);
                 let _ = cr.restore();
 
+                if msnip_ui::PinEditStore::global().is_editing_slot(st.slot) {
+                    crate::pin_edit_linux::draw_edit_overlay(
+                        cr,
+                        dx,
+                        dy,
+                        dw,
+                        dh,
+                        (gdx, gdy, gdw, gdh),
+                        radius,
+                        &mut edit_overlay_cache,
+                    );
+                } else {
+                    // Release the rasterized overlay surface once edit mode ends.
+                    edit_overlay_cache.clear();
+                }
+
                 // Crisp outer hairline (blue while hovered / ghost, white at rest)
                 let _ = cr.save();
                 let outset = 0.5;
@@ -649,7 +712,11 @@ impl LinuxPinSurface {
             });
         }
 
-        Self { area, state }
+        Self {
+            area,
+            state,
+            edit_tick_running: Rc::new(Cell::new(false)),
+        }
     }
 
     fn reload(&self) {
@@ -671,14 +738,17 @@ impl LinuxPinSurface {
         if !st.size_ready {
             let summary = PinPoolStore::global().slot_summary(st.slot);
             if summary.open {
-                st.pending_target_size =
-                    Some((summary.width_pt.round() as i32, summary.height_pt.round() as i32));
+                st.pending_target_size = Some((
+                    summary.width_pt.round() as i32,
+                    summary.height_pt.round() as i32,
+                ));
             }
         }
+        drop(st);
+        crate::pin_edit_linux::ensure_edit_tick(&self.area, &self.state, &self.edit_tick_running);
         self.area.queue_draw();
     }
 }
-
 
 fn pin_edge_at(x: f64, y: f64, w: f64, h: f64) -> Option<ResizeEdges> {
     let pad = msnip_ui::pin_pool::PIN_GLOW_PADDING as f64;
@@ -735,7 +805,8 @@ fn resolve_pin_window(
         // never fall back to a stale `area.root()` from a torn-down window tree.
         return weak.upgrade();
     }
-    area.root().and_then(|root| root.downcast::<gtk::Window>().ok())
+    area.root()
+        .and_then(|root| root.downcast::<gtk::Window>().ok())
 }
 
 fn apply_layer_pin_geometry(
@@ -857,8 +928,7 @@ fn maybe_setup_pin_layer(area: &gtk::DrawingArea, state: &Rc<RefCell<PinSurfaceS
     let ml = (x - ox).round();
     let mt = (y - oy).round();
     win.set_default_size(want_w.round() as i32, want_h.round() as i32);
-    let ptr =
-        glib::translate::ToGlibPtr::<*mut _>::to_glib_none(&win).0 as *mut std::ffi::c_void;
+    let ptr = glib::translate::ToGlibPtr::<*mut _>::to_glib_none(&win).0 as *mut std::ffi::c_void;
     let monitor_ptr =
         glib::translate::ToGlibPtr::<*mut _>::to_glib_none(&monitor).0 as *mut std::ffi::c_void;
     if layer_shell_linux::try_configure_pin_window(ptr, Some(monitor_ptr), ml as i32, mt as i32) {
@@ -1079,6 +1149,7 @@ impl NativeComponent for LinuxPinSurface {
                 }
             }
             "rev" => self.reload(),
+            "editing" => self.reload(),
             "hovered" => {
                 if let Some(h) = value.and_then(|v| v.as_bool())
                     && self.state.borrow().hovered != h
@@ -1221,13 +1292,17 @@ mod tests {
     #[test]
     fn glow_surface_is_soft_outside_only_and_fast() {
         let start = std::time::Instant::now();
-        let mut surf =
-            build_pin_glow_surface(428, 228, 14.0, 14.0, 400.0, 200.0, 6.0, 0.45, false, true, 2.0)
-                .expect("glow surface");
+        let mut surf = build_pin_glow_surface(
+            428, 228, 14.0, 14.0, 400.0, 200.0, 6.0, 0.45, false, true, 2.0,
+        )
+        .expect("glow surface");
         let elapsed = start.elapsed();
         // Unoptimized debug builds on shared CI runners exceed this budget easily.
         if !cfg!(debug_assertions) {
-            assert!(elapsed.as_millis() < 120, "glow built too slowly: {elapsed:?}");
+            assert!(
+                elapsed.as_millis() < 120,
+                "glow built too slowly: {elapsed:?}"
+            );
         }
         assert!(surf.width() <= 214 && surf.height() <= 114);
         let stride = surf.stride() as usize;
