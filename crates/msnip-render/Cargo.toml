@@ -1,6 +1,6 @@
 [package]
 name = "msnip-render"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "PolyForm-Noncommercial-1.0.0"
 description = "WYSIWYG 2D annotation renderer, SIMD-friendly blur/mosaic, backdrop beautifier, watermark, and multi-format image exporter for MSnip-RS"
