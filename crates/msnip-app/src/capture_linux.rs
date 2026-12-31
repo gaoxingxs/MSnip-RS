@@ -25,6 +25,7 @@ pub fn register_linux_capture() {
     msnip_platform::register_native_desktop_capture_hook(|monitors| capture_kwin_desktop(monitors));
     msnip_platform::register_monitor_snapshot_hook(gdk_monitor_geometries);
     msnip_platform::register_pointer_pin_hook(crate::pin_surface_linux::pin_slot_under_cursor);
+    crate::kwin_windows_linux::register_kwin_window_hooks();
 }
 
 /// Must be called on the main/UI thread (enumerates GDK monitors).
@@ -124,21 +125,23 @@ fn capture_kwin_desktop(
 }
 
 fn capture_kwin_active_screen_frame() -> Result<CapturedFrame, String> {
-    capture_kwin_call(
-        "CaptureActiveScreen",
-        None,
-        1.0,
-        String::from("KWin Wayland"),
-    )
+    let mut options: HashMap<&str, glib::Variant> = HashMap::new();
+    options.insert("native-resolution", true.to_variant());
+    options.insert("include-cursor", msnip_platform::capture_include_cursor().to_variant());
+    let shot = kwin_shot_raw("CaptureActiveScreen", move |fd_h| (options, fd_h).to_variant())?;
+    shot.decode_screen(1.0, "KWin ActiveScreen".to_owned())
 }
 
 fn capture_kwin_screen(screen_name: &str, fallback_scale: f64) -> Result<CapturedFrame, String> {
-    capture_kwin_call(
-        "CaptureScreen",
-        Some(screen_name),
-        fallback_scale,
-        format!("KWin {screen_name}"),
-    )
+    let mut options: HashMap<&str, glib::Variant> = HashMap::new();
+    options.insert("native-resolution", true.to_variant());
+    options.insert("include-cursor", msnip_platform::capture_include_cursor().to_variant());
+    let name_owned = screen_name.to_owned();
+    let label = format!("KWin {screen_name}");
+    let shot = kwin_shot_raw("CaptureScreen", move |fd_h| {
+        (name_owned.as_str(), options, fd_h).to_variant()
+    })?;
+    shot.decode_screen(fallback_scale, label)
 }
 
 /// Reads up to `expected_bytes` from a non-blocking pipe fd with `poll` until
@@ -198,12 +201,106 @@ fn read_pipe_with_deadline(
     Ok(raw)
 }
 
-fn capture_kwin_call(
-    method: &str,
-    screen_name: Option<&str>,
-    fallback_scale: f64,
-    source_label: String,
+pub(crate) struct KWinRawShot {
+    pub raw: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+    pub format: u32,
+    pub scale: Option<f64>,
+}
+
+impl KWinRawShot {
+    fn decode_screen(self, fallback_scale: f64, label: String) -> Result<CapturedFrame, String> {
+        let scale = self.scale.unwrap_or(fallback_scale).max(1.0);
+        let rgba = msnip_platform::decode_qimage_to_rgba(
+            self.raw,
+            self.width,
+            self.height,
+            self.stride,
+            self.format,
+        )
+        .ok_or_else(|| format!("不支持的 KWin QImage 像素格式: {}", self.format))?;
+        Ok(CapturedFrame {
+            width: self.width,
+            height: self.height,
+            scale_factor: scale,
+            rgba: Arc::from(rgba),
+            source_label: label,
+        })
+    }
+
+    fn decode_alpha(self, label: String) -> Result<CapturedFrame, String> {
+        let scale = self.scale.unwrap_or(1.0).max(0.25);
+        let rgba = msnip_platform::decode_qimage_to_rgba_alpha(
+            &self.raw,
+            self.width,
+            self.height,
+            self.stride,
+            self.format,
+        )
+        .ok_or_else(|| format!("QImage 格式不支持或尺寸异常: {}", self.format))?;
+        Ok(CapturedFrame {
+            width: self.width,
+            height: self.height,
+            scale_factor: scale,
+            rgba: Arc::from(rgba),
+            source_label: label,
+        })
+    }
+}
+
+/// Captures a single window with native alpha / shadow margins preserved.
+pub(crate) fn capture_kwin_window_shadow_frame(
+    window_handle: &str,
+    include_shadow: bool,
+) -> Result<(CapturedFrame, msnip_core::Rect), String> {
+    let short_id = window_handle[..window_handle.len().min(8)].to_owned();
+    let clean_handle = window_handle.trim_matches(['{', '}']).to_owned();
+    let mut options: HashMap<&str, glib::Variant> = HashMap::new();
+    options.insert("native-resolution", true.to_variant());
+    // KWin ScreenShot2's window options are `include-decoration` (draws window
+    // frame + native shadow margins with alpha) — bare `decoration`/`shadow` are
+    // ignored and fall back to a client-only opaque capture.
+    options.insert("include-decoration", include_shadow.to_variant());
+    options.insert("include-shadow", include_shadow.to_variant());
+    let shot = kwin_shot_raw("CaptureWindow", move |fd_h| {
+        (clean_handle.as_str(), options, fd_h).to_variant()
+    })?;
+    let scale = shot.scale.unwrap_or(1.0).max(0.25);
+    let lw = shot.width as f64 / scale;
+    let lh = shot.height as f64 / scale;
+    let frame = shot.decode_alpha(format!("KWin Window {short_id}"))?;
+    Ok((frame, msnip_core::Rect::new(0.0, 0.0, lw, lh)))
+}
+
+/// Captures a screen area in logical compositor coordinates.
+pub(crate) fn capture_kwin_area_frame(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    include_cursor: bool,
 ) -> Result<CapturedFrame, String> {
+    let mut options: HashMap<&str, glib::Variant> = HashMap::new();
+    options.insert("native-resolution", true.to_variant());
+    options.insert("include-cursor", include_cursor.to_variant());
+    let xi = x.round() as i32;
+    let yi = y.round() as i32;
+    let wu = w.round().max(1.0) as u32;
+    let hu = h.round().max(1.0) as u32;
+    let shot = kwin_shot_raw("CaptureArea", move |fd_h| {
+        (xi, yi, wu, hu, options, fd_h).to_variant()
+    })?;
+    shot.decode_alpha(format!("KWin Area {xi},{yi} {wu}x{hu}"))
+}
+
+/// Common KWin ScreenShot2 D-Bus call: opens a pipe, passes write end as Unix fd,
+/// parses returned metadata and reads pixels with a deadline.
+pub(crate) fn kwin_shot_raw<F>(method: &str, build_params: F) -> Result<KWinRawShot, String>
+where
+    F: FnOnce(glib::variant::Handle) -> glib::Variant,
+{
     let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)
         .map_err(|e| format!("无法连接会话 D-Bus: {e}"))?;
 
@@ -212,7 +309,6 @@ fn capture_kwin_call(
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return Err(format!("创建像素管道失败: {}", std::io::Error::last_os_error()));
     }
-    // Non-blocking read end: drained with poll() + deadline after the D-Bus reply.
     unsafe {
         let flags = libc::fcntl(fds[0], libc::F_GETFL);
         libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK);
@@ -224,16 +320,9 @@ fn capture_kwin_call(
     let fd_idx = fd_list
         .append(&write_fd)
         .map_err(|e| format!("附加管道 fd 失败: {e}"))?;
-    // Close our copy of the write end right away; fd_list holds a dup until the D-Bus call returns.
     drop(write_fd);
 
-    let mut options: HashMap<&str, glib::Variant> = HashMap::new();
-    options.insert("native-resolution", true.to_variant());
-    let params = match screen_name {
-        Some(name) => (name, options, glib::variant::Handle(fd_idx)).to_variant(),
-        None => (options, glib::variant::Handle(fd_idx)).to_variant(),
-    };
-
+    let params = build_params(glib::variant::Handle(fd_idx));
     let result = bus.call_with_unix_fd_list_sync(
         Some("org.kde.KWin.ScreenShot2"),
         "/org/kde/KWin/ScreenShot2",
@@ -242,17 +331,15 @@ fn capture_kwin_call(
         Some(&params),
         Some(glib::VariantTy::new("(a{sv})").map_err(|e| e.to_string())?),
         gio::DBusCallFlags::NONE,
-        1500,
+        2000,
         Some(&fd_list),
         gio::Cancellable::NONE,
     );
-    // Drop fd_list before draining read_file so the write end closes as soon as KWin finishes.
     drop(fd_list);
 
     let (reply, _) = result.map_err(|e| format!("D-Bus {method} 调用失败: {e}"))?;
     let dict = reply.child_value(0);
     let meta = parse_kwin_meta(&dict).ok_or_else(|| "KWin 返回的图像元数据缺失或无效".to_owned())?;
-
     let expected_bytes = meta
         .stride
         .checked_mul(meta.height)
@@ -263,26 +350,13 @@ fn capture_kwin_call(
         expected_bytes,
         Instant::now() + Duration::from_millis(2000),
     )?;
-
-    let rgba = msnip_platform::decode_qimage_to_rgba(
+    Ok(KWinRawShot {
         raw,
-        meta.width,
-        meta.height,
-        meta.stride,
-        meta.format,
-    )
-    .ok_or_else(|| format!("不支持的 KWin QImage 像素格式: {}", meta.format))?;
-    let scale = meta.scale.unwrap_or(fallback_scale).max(1.0);
-    Ok(CapturedFrame {
         width: meta.width,
         height: meta.height,
-        scale_factor: scale,
-        rgba: Arc::from(rgba),
-        source_label: if meta.screen.is_empty() {
-            source_label
-        } else {
-            format!("KWin {}", meta.screen)
-        },
+        stride: meta.stride,
+        format: meta.format,
+        scale: meta.scale,
     })
 }
 
@@ -292,7 +366,6 @@ struct KWinMeta {
     stride: usize,
     format: u32,
     scale: Option<f64>,
-    screen: String,
 }
 
 fn parse_kwin_meta(dict: &glib::Variant) -> Option<KWinMeta> {
@@ -301,7 +374,6 @@ fn parse_kwin_meta(dict: &glib::Variant) -> Option<KWinMeta> {
     let mut stride: Option<usize> = None;
     let mut format: Option<u32> = None;
     let mut scale: Option<f64> = None;
-    let mut screen = String::new();
 
     for i in 0..dict.n_children() {
         let entry = dict.child_value(i);
@@ -315,11 +387,6 @@ fn parse_kwin_meta(dict: &glib::Variant) -> Option<KWinMeta> {
             "scale" => {
                 if let Some(s) = val.get::<f64>() {
                     scale = Some(s);
-                }
-            }
-            "screen" => {
-                if let Some(s) = val.str() {
-                    screen = s.to_owned();
                 }
             }
             _ => {}
@@ -336,7 +403,6 @@ fn parse_kwin_meta(dict: &glib::Variant) -> Option<KWinMeta> {
         stride: st,
         format: fmt,
         scale,
-        screen,
     })
 }
 

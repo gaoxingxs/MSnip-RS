@@ -10,10 +10,12 @@ pub mod annotation;
 pub mod annotation_editing;
 pub mod clipboard_policy;
 pub mod color_and_shortcuts;
+pub mod commands;
 pub mod config;
 pub mod document;
 pub mod export_models;
 pub mod geometry;
+pub mod global_hotkeys;
 pub mod i18n;
 pub mod ocr;
 pub mod pin_and_shelf;
@@ -22,6 +24,7 @@ pub mod snap;
 pub mod theme;
 pub mod visual_detector;
 pub mod visual_panel;
+pub mod window_tree;
 
 pub use annotation::{
     Annotation, AnnotationHandle, AnnotationHandlePoint, AnnotationPayload, AnnotationStyle,
@@ -38,8 +41,8 @@ pub use export_models::{
     OverlayToolbarLayout, SaveFilenameTemplate, TimestampParts, WatermarkStyle,
 };
 pub use geometry::{
-    Geometry, PixelCaliper, PixelCaliperResult, PixelSampler, Point, Rect, ResizeHandle,
-    RgbSampler, Size, WindowPlacementGeometry,
+    ArrowNudgeMode, Geometry, PixelCaliper, PixelCaliperResult, PixelSampler, Point, Rect,
+    ResizeHandle, RgbSampler, Size, WindowPlacementGeometry, arrow_nudge_rect,
 };
 pub use i18n::{InterfaceLanguage, MSnipL10n, ResolvedLanguage};
 pub use pin_and_shelf::{

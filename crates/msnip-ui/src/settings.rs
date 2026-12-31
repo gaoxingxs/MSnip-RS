@@ -25,7 +25,7 @@ use crate::theme_bridge::{
 };
 use crate::ui::{
     ButtonSize, ButtonVariant, Icon, icon_button, pill_button, primary_button, segmented,
-    segmented_track,
+    segmented_track, text_button,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -500,6 +500,160 @@ fn general_tab(
                                 .child(color_fmt_btn(theme, cfg, "RGB", ColorCopyFormat::Rgb))
                                 .child(color_fmt_btn(theme, cfg, "HSL", ColorCopyFormat::Hsl))
                                 .child(color_fmt_btn(theme, cfg, "HSV", ColorCopyFormat::Hsv)),
+                        ),
+                )
+                // Save directory picker (Quick Save & default Save Dialog folder).
+                .child(
+                    settings_row()
+                        .child(row_label(theme, move || "默认保存目录".to_owned()))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    text(move || {
+                                        msnip_platform::resolved_save_directory(&cfg.get())
+                                            .to_string_lossy()
+                                            .into_owned()
+                                    })
+                                    .w(px(240.0))
+                                    .text_size(px(11.5))
+                                    .text_color(move || to_hsla(theme.geek().ink_secondary)),
+                                )
+                                .child(text_button(
+                                    theme,
+                                    ButtonVariant::Secondary,
+                                    ButtonSize::Toolbar,
+                                    || "选择…".to_owned(),
+                                    move || {
+                                        Owner::detached().run(|| {
+                                            spawn(async move {
+                                                let cur = msnip_platform::resolved_save_directory(&cfg.get_untracked());
+                                                let res = nsh_core::file_dialog::FileDialog::new()
+                                                    .title("选择截图保存目录")
+                                                    .directory(cur)
+                                                    .open_folder()
+                                                    .await;
+                                                if let Ok(Some(dir)) = res {
+                                                    let next = ConfigStore::global().update(|c| {
+                                                        c.last_save_directory = Some(dir.to_string_lossy().into_owned());
+                                                    });
+                                                    cfg.set(next);
+                                                }
+                                            });
+                                        });
+                                    },
+                                ))
+                                .child(text_button(
+                                    theme,
+                                    ButtonVariant::Ghost,
+                                    ButtonSize::Toolbar,
+                                    || "默认".to_owned(),
+                                    move || {
+                                        let next = ConfigStore::global().update(|c| {
+                                            c.last_save_directory = None;
+                                        });
+                                        cfg.set(next);
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    settings_row()
+                        .child(row_label(theme, move || "截图包含鼠标指针".to_owned()))
+                        .child(
+                            segmented_track(theme)
+                                .child(segmented(
+                                    theme,
+                                    || "不包含".to_owned(),
+                                    move || !cfg.get().capture_include_cursor,
+                                    move || {
+                                        msnip_platform::set_capture_include_cursor(false);
+                                        cfg.set(ConfigStore::global().update(|c| c.capture_include_cursor = false));
+                                    },
+                                ))
+                                .child(segmented(
+                                    theme,
+                                    || "包含指针".to_owned(),
+                                    move || cfg.get().capture_include_cursor,
+                                    move || {
+                                        msnip_platform::set_capture_include_cursor(true);
+                                        cfg.set(ConfigStore::global().update(|c| c.capture_include_cursor = true));
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    settings_row()
+                        .child(row_label(theme, move || "延时截图默认时长".to_owned()))
+                        .child(
+                            segmented_track(theme)
+                                .child(icon_button(
+                                    theme,
+                                    ButtonVariant::Ghost,
+                                    ButtonSize::IconToolbar,
+                                    Icon::Minus,
+                                    || "减少延时时长".into(),
+                                    move || {
+                                        let next = (cfg.get_untracked().delay_seconds - 0.5).max(0.5);
+                                        cfg.set(ConfigStore::global().update(|c| c.delay_seconds = next));
+                                    },
+                                ))
+                                .child(
+                                    text(move || format!("{:.1}s", cfg.get().delay_seconds))
+                                        .w(px(44.0))
+                                        .text_center()
+                                        .text_size(px(11.5))
+                                        .text_color(move || to_hsla(theme.geek().ink_primary)),
+                                )
+                                .child(icon_button(
+                                    theme,
+                                    ButtonVariant::Ghost,
+                                    ButtonSize::IconToolbar,
+                                    Icon::Plus,
+                                    || "增加延时时长".into(),
+                                    move || {
+                                        let next = (cfg.get_untracked().delay_seconds + 0.5).min(30.0);
+                                        cfg.set(ConfigStore::global().update(|c| c.delay_seconds = next));
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    settings_row()
+                        .child(row_label(theme, move || "文字标注默认字号（独立于线宽）".to_owned()))
+                        .child(
+                            segmented_track(theme)
+                                .child(icon_button(
+                                    theme,
+                                    ButtonVariant::Ghost,
+                                    ButtonSize::IconToolbar,
+                                    Icon::Minus,
+                                    || "减小默认字号".into(),
+                                    move || {
+                                        let next = (cfg.get_untracked().default_font_size - 1.0).max(10.0);
+                                        cfg.set(ConfigStore::global().update(|c| c.default_font_size = next));
+                                    },
+                                ))
+                                .child(
+                                    text(move || format!("{}pt", cfg.get().default_font_size.round() as i32))
+                                        .w(px(44.0))
+                                        .text_center()
+                                        .text_size(px(11.5))
+                                        .text_color(move || to_hsla(theme.geek().ink_primary)),
+                                )
+                                .child(icon_button(
+                                    theme,
+                                    ButtonVariant::Ghost,
+                                    ButtonSize::IconToolbar,
+                                    Icon::Plus,
+                                    || "增大默认字号".into(),
+                                    move || {
+                                        let next = (cfg.get_untracked().default_font_size + 1.0).min(96.0);
+                                        cfg.set(ConfigStore::global().update(|c| c.default_font_size = next));
+                                    },
+                                )),
                         ),
                 )
                 .child(

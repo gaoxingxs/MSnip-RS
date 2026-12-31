@@ -43,7 +43,7 @@ impl Size {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Rect {
     pub x: f64,
     pub y: f64,
@@ -813,5 +813,113 @@ impl WindowPlacementGeometry {
             h,
         )
         .integral()
+    }
+}
+
+/// Arrow-key pixel adjustment mode for snipping area (`↑ ← ↓ →`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrowNudgeMode {
+    /// Plain arrows: move the selection area by 1px.
+    Move,
+    /// Ctrl + arrows: enlarge the selection area by 1px outward on that side.
+    Enlarge,
+    /// Shift + arrows: shrink the selection area by 1px inward on that side.
+    Shrink,
+}
+
+/// Pure selection micro-adjustment per Snipaste Key-Bindings.
+pub fn arrow_nudge_rect(
+    sel: Rect,
+    bounds: Rect,
+    dx: i32,
+    dy: i32,
+    mode: ArrowNudgeMode,
+) -> Rect {
+    if dx == 0 && dy == 0 {
+        return sel;
+    }
+    match mode {
+        ArrowNudgeMode::Move => {
+            let mut nx = sel.x + dx as f64;
+            let mut ny = sel.y + dy as f64;
+            nx = nx.clamp(bounds.min_x(), (bounds.max_x() - sel.width).max(bounds.min_x()));
+            ny = ny.clamp(bounds.min_y(), (bounds.max_y() - sel.height).max(bounds.min_y()));
+            Rect::new(nx, ny, sel.width, sel.height)
+        }
+        ArrowNudgeMode::Enlarge => {
+            let mut r = sel;
+            if dx < 0 {
+                let nx = (r.x - 1.0).max(bounds.min_x());
+                r.width += r.x - nx;
+                r.x = nx;
+            } else if dx > 0 {
+                r.width = (r.width + 1.0).min((bounds.max_x() - r.x).max(1.0));
+            }
+            if dy < 0 {
+                let ny = (r.y - 1.0).max(bounds.min_y());
+                r.height += r.y - ny;
+                r.y = ny;
+            } else if dy > 0 {
+                r.height = (r.height + 1.0).min((bounds.max_y() - r.y).max(1.0));
+            }
+            r
+        }
+        ArrowNudgeMode::Shrink => {
+            let mut r = sel;
+            let min_sz = 2.0_f64;
+            if dx < 0 && r.width - 1.0 >= min_sz {
+                r.x += 1.0;
+                r.width -= 1.0;
+            } else if dx > 0 && r.width - 1.0 >= min_sz {
+                r.width -= 1.0;
+            }
+            if dy < 0 && r.height - 1.0 >= min_sz {
+                r.y += 1.0;
+                r.height -= 1.0;
+            } else if dy > 0 && r.height - 1.0 >= min_sz {
+                r.height -= 1.0;
+            }
+            r
+        }
+    }
+}
+
+#[cfg(test)]
+mod arrow_nudge_tests {
+    use super::*;
+
+    #[test]
+    fn arrow_move_enlarge_shrink_one_pixel() {
+        let bounds = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        let s = Rect::new(100.0, 100.0, 200.0, 150.0);
+        assert_eq!(
+            arrow_nudge_rect(s, bounds, 1, 0, ArrowNudgeMode::Move),
+            Rect::new(101.0, 100.0, 200.0, 150.0)
+        );
+        assert_eq!(
+            arrow_nudge_rect(s, bounds, -1, 0, ArrowNudgeMode::Enlarge),
+            Rect::new(99.0, 100.0, 201.0, 150.0)
+        );
+        assert_eq!(
+            arrow_nudge_rect(s, bounds, 0, -1, ArrowNudgeMode::Enlarge),
+            Rect::new(100.0, 99.0, 200.0, 151.0)
+        );
+        assert_eq!(
+            arrow_nudge_rect(s, bounds, 1, 0, ArrowNudgeMode::Shrink),
+            Rect::new(100.0, 100.0, 199.0, 150.0)
+        );
+        assert_eq!(
+            arrow_nudge_rect(s, bounds, -1, 0, ArrowNudgeMode::Shrink),
+            Rect::new(101.0, 100.0, 199.0, 150.0)
+        );
+        let tiny = Rect::new(0.0, 0.0, 2.0, 2.0);
+        assert_eq!(
+            arrow_nudge_rect(tiny, bounds, 1, 0, ArrowNudgeMode::Shrink),
+            tiny
+        );
+        assert_eq!(
+            arrow_nudge_rect(s, bounds, -1, 0, ArrowNudgeMode::Enlarge),
+            Rect::new(99.0, 100.0, 201.0, 150.0)
+        );
     }
 }

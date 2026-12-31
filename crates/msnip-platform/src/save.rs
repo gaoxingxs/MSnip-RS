@@ -82,6 +82,52 @@ pub fn quick_save_image(
     Ok(target)
 }
 
+/// Picks an export format from a target path's extension (falling back to `fallback`).
+pub fn export_format_for_path(path: &Path, fallback: CaptureExportFormat) -> CaptureExportFormat {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => CaptureExportFormat::Png,
+        "jpg" | "jpeg" => CaptureExportFormat::Jpeg,
+        "webp" => CaptureExportFormat::Webp,
+        "bmp" => CaptureExportFormat::Bmp,
+        "tif" | "tiff" => CaptureExportFormat::Tiff,
+        _ => fallback,
+    }
+}
+
+/// Atomically writes `bytes` to an arbitrary user-chosen path, creating parent dirs.
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+    }
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!(
+        "msnip-tmp-{ext}-{}-{nanos}-{seq}.tmp",
+        std::process::id()
+    ));
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入临时文件失败: {e}"));
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        // Cross-device fallback or Windows existing-target lock: direct write.
+        std::fs::write(path, bytes).map_err(|e| format!("写入目标文件失败: {e}"))?;
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 const LINUX_DESKTOP_ICON_SVG: &str =
     include_str!("../../../assets/icons/hicolor/scalable/apps/io.github.gaoxingxs.msnip.svg");

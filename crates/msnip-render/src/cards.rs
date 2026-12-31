@@ -33,6 +33,7 @@ pub fn render_color_pin_card(color: Rgba, scale: f64) -> Option<RgbaImage> {
 
     // Swatch square (12, 12, 68, 68)
     let swatch = Rect::new(12.0, 12.0, 68.0, 68.0);
+    crate::html_card::draw_checkerboard(&mut pm, swatch, s, 8.0);
     if let Some(sp) = rounded_rect_path(swatch, 8.0) {
         let mut fill = Paint::default();
         fill.set_color(to_skia_color(color));

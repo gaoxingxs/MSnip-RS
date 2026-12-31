@@ -39,34 +39,38 @@ pub fn shortcuts_tab(
     shortcut_status: Signal<SharedString>,
     cfg: Signal<AppConfig>,
 ) -> impl IntoElement {
+    use msnip_core::global_hotkeys::{GlobalHotkeyAction, hotkey_label, normalize_hotkey};
+
     let mut keys_card = geek_card(theme, 11.5).p_4().gap_1().flex_col();
     keys_card = keys_card.child(section_title(theme, move || {
         MSnipL10n::tr(lang(), "画布快捷键")
     }));
     // Only list shortcuts that are actually wired and bound on the capture canvas.
-    // `(+Shift)` labels already describe Shift+<bound key>, so OCR does not hardcode Shift+T.
     let rows: Vec<(&str, Option<CanvasAction>, Option<&'static str>)> = vec![
-        ("复制选区（未框选时复制鼠标色值）", Some(CanvasAction::Copy), None),
-        ("原地快存（不退出截图）", Some(CanvasAction::QuickSave), Some(" / Ctrl+S")),
-        ("贴到桌面", Some(CanvasAction::Pin), None),
+        ("复制截图到剪贴板并退出", None, Some("Ctrl+C / Enter / 双击选区")),
+        ("复制像素色值（不退出截图，可再按 F3 贴出色卡）", None, Some("C")),
+        ("切换色值格式 HEX/RGB/HSL/HSV", None, Some("松开轻按 Shift")),
+        ("按住显示放大镜（松开隐藏）", None, Some("按住 Alt")),
+        ("另存为保存对话框", None, Some("Ctrl+S")),
+        ("原地快存（不退出截图）", Some(CanvasAction::QuickSave), Some(" / Ctrl+Shift+S")),
+        ("贴到屏幕（选区中键也可）", Some(CanvasAction::Pin), Some(" / Ctrl+T / 中键")),
+        ("独立窗口透明阴影贴图（Shift+F 复制透明 PNG）", Some(CanvasAction::SnapWindow), None),
+        ("微调：方向键移动 / Ctrl+方向扩大 / Shift+方向缩小", None, Some("方向键 ±1px")),
+        ("历史截图回放（更早 / 更新）", None, Some(", / .")),
+        ("整窗吸附 ↔ 控件元素识别切换", None, Some("Tab")),
+        ("包含鼠标指针开关（抓屏背景）", None, Some("` / !")),
         ("识字 / 公式识别 (+Shift)", Some(CanvasAction::Ocr), None),
         ("矩形 / 椭圆 (+Shift)", Some(CanvasAction::Rect), None),
         ("箭头", Some(CanvasAction::Arrow), None),
         ("画笔 / 荧光笔 (+Shift)", Some(CanvasAction::Pen), None),
-        ("文字标注", Some(CanvasAction::Text), None),
+        ("文字标注（点画布原地输入，Enter/右键完成）", Some(CanvasAction::Text), None),
         ("步骤序号", Some(CanvasAction::Step), None),
         ("马赛克 / 高斯模糊 (+Shift)", Some(CanvasAction::Mosaic), None),
         ("橡皮擦", Some(CanvasAction::Eraser), None),
         ("文字胶囊底色", Some(CanvasAction::TextCapsule), None),
-        ("圆角裁切样式", Some(CanvasAction::CornerRadius), None),
-        ("背景衬底样式", Some(CanvasAction::BackdropOrCoord), None),
-        ("快捷水印样式", Some(CanvasAction::Watermark), None),
-        ("像素卡尺", Some(CanvasAction::Caliper), None),
         ("吸管取色模式", Some(CanvasAction::Eyedropper), None),
-        ("复制光标坐标", Some(CanvasAction::CopyCoord), None),
         ("显隐放大镜", Some(CanvasAction::ToggleMagnifier), None),
         ("开关自动识别选框", Some(CanvasAction::ToggleAutoSnap), None),
-        ("切换色值格式 HEX/RGB/HSL/HSV", None, None),
     ];
     for (label, action, extra) in rows {
         keys_card = keys_card.child(view().flex_row().items_center().justify_between().py_1()
@@ -74,7 +78,7 @@ pub fn shortcuts_tab(
             .child(
                 text(move || {
                     let Some(action) = action else {
-                        return "Tab 或 轻按松开 Shift".to_owned();
+                        return extra.unwrap_or_default().to_owned();
                     };
                     let _ = cfg.get();
                     let key = ConfigStore::global()
@@ -90,31 +94,168 @@ pub fn shortcuts_tab(
             ));
     }
 
+    let mut global_card = geek_card(theme, 11.5).p_4().gap_2().flex_col();
+    global_card = global_card
+        .child(section_title(theme, move || MSnipL10n::tr(lang(), "全局热键（点击右侧按键框录制，Backspace 清除）")))
+        .child(
+            text(move || shortcut_status.get())
+                .text_size(px(11.5))
+                .text_color(move || to_hsla(theme.geek().ink_secondary)),
+        );
+
+    for action in GlobalHotkeyAction::ALL {
+        let action_key = action.key_id();
+        global_card = global_card.child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .py_1()
+                .child(row_label(theme, move || action.label().to_owned()))
+                .child(
+                    nsh_base::shortcut_input()
+                        .value(move || {
+                            let hk = cfg.get().global_hotkey(action);
+                            if hk.is_empty() {
+                                None
+                            } else {
+                                Some(SharedString::from(hk))
+                            }
+                        })
+                        .placeholder(Some(SharedString::from("未绑定 · 点击录制")))
+                        .accessibility_label(Some(SharedString::from(format!("{} 全局快捷键", action.label()))))
+                        .w(px(176.0))
+                        .h(px(28.0))
+                        .px_2()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(move || to_hsla(theme.geek().border))
+                        .bg(move || to_hsla(theme.geek().input_bg))
+                        .text_color(move || to_hsla(theme.geek().ink_primary))
+                        .text_size(px(12.0))
+                        .on_change(move |val: &SharedString| {
+                            let raw = val.as_str().trim();
+                            let next_key = if raw.is_empty() {
+                                String::new()
+                            } else if let Some(norm) = normalize_hotkey(raw) {
+                                norm
+                            } else {
+                                shortcut_status.set(SharedString::from(format!(
+                                    "无法识别的快捷键「{raw}」，未写入配置（示例：Ctrl+Alt+A、Shift+F3、F1）"
+                                )));
+                                return;
+                            };
+                            if !next_key.is_empty() {
+                                let snap = cfg.get_untracked();
+                                for other in GlobalHotkeyAction::ALL {
+                                    if other != action && snap.global_hotkey(other) == next_key {
+                                        shortcut_status.set(SharedString::from(format!(
+                                            "快捷键 {} 与「{}」冲突，请先修改另一项",
+                                            hotkey_label(&next_key),
+                                            other.label()
+                                        )));
+                                        return;
+                                    }
+                                }
+                            }
+                            let _ = action_key;
+                            let updated = ConfigStore::global().update(|c| {
+                                c.global_hotkeys.insert(action.key_id().to_owned(), next_key);
+                            });
+                            cfg.set(updated);
+                        }),
+                ),
+        );
+    }
+
+    global_card = global_card
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .py_1()
+                .child(row_label(theme, || "WASD 键位模式".to_owned()))
+                .child(
+                    segmented_track(theme)
+                        .child(segmented(
+                            theme,
+                            || "MSnip 工具键 (WASD)".to_owned(),
+                            move || !cfg.get().snipaste_key_compat,
+                            move || {
+                                cfg.set(ConfigStore::global().update(|c| c.snipaste_key_compat = false));
+                            },
+                        ))
+                        .child(segmented(
+                            theme,
+                            || "Snipaste 兼容 (WASD 微调)".to_owned(),
+                            move || cfg.get().snipaste_key_compat,
+                            move || {
+                                cfg.set(ConfigStore::global().update(|c| c.snipaste_key_compat = true));
+                            },
+                        )),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .pt_1()
+                .child(text_button(
+                    theme,
+                    ButtonVariant::Secondary,
+                    ButtonSize::Toolbar,
+                    || "恢复默认全局热键".to_owned(),
+                    move || {
+                        let updated = ConfigStore::global().update(|c| {
+                            c.global_hotkeys = GlobalHotkeyAction::default_map();
+                        });
+                        cfg.set(updated);
+                        shortcut_status.set(SharedString::from("已恢复默认热键（F1 截图 / F3 贴图 / Shift+F3 显隐）"));
+                    },
+                )),
+        );
+
+    let cli_example = "msnip-app snip\nmsnip-app paste\nmsnip-app toggle-images\nmsnip-app snip --full -o clipboard";
+    let cli_card = geek_card(theme, 11.5)
+        .p_4()
+        .gap_2()
+        .flex_col()
+        .child(section_title(theme, || "单实例命令行转发（可绑定桌面环境自定义快捷键绕过 Portal）".to_owned()))
+        .child(
+            text(|| {
+                "直接运行以下命令会自动转发给已运行实例（支持 Snipaste CLI 语法，如 snip --last / snip --delay 2 -o clipboard / paste --plain 文本）：".to_owned()
+            })
+            .text_size(px(11.5))
+            .text_color(move || to_hsla(theme.geek().ink_secondary)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(|| "snip  ·  paste  ·  toggle-images  ·  snip --full -o clipboard".to_owned())
+                        .text_size(px(11.5))
+                        .text_color(move || to_hsla(theme.geek().ink_primary)),
+                )
+                .child(text_button(
+                    theme,
+                    ButtonVariant::Secondary,
+                    ButtonSize::Toolbar,
+                    || "复制命令示例".to_owned(),
+                    move || {
+                        let _ = msnip_platform::write_text_clipboard(cli_example);
+                    },
+                )),
+        );
+
     view()
         .flex_col()
         .gap_3()
-        .child(
-            geek_card(theme, 11.5)
-                .p_4()
-                .gap_2()
-                .flex_col()
-                .child(section_title(theme, move || MSnipL10n::tr(lang(), "全局热键")))
-                .child(
-                    view()
-                        .flex_row()
-                        .justify_between()
-                        .child(row_label(theme, move || MSnipL10n::tr(lang(), "区域截图")))
-                        .child(
-                            text(move || shortcut_status.get())
-                                .text_size(px(12.0))
-                                .text_color(move || to_hsla(theme.geek().ink_primary)),
-                        ),
-                )
-                .child(kv_row(theme, "顶部暂存架", "Alt+Q".into()))
-                .child(kv_row(theme, "显隐全部贴图", "Alt+T".into()))
-                .child(kv_row(theme, "切换鼠标下贴图穿透", "Alt+P".into()))
-                .child(kv_row(theme, "解除全部贴图穿透", "Alt+Shift+P".into())),
-        )
+        .child(global_card)
+        .child(cli_card)
         .child(keys_card)
 }
 

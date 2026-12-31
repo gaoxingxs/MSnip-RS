@@ -14,7 +14,7 @@ use msnip_platform::CapturedFrame;
 use msnip_ui::CaptureSessionStore;
 use nsh_platform_linux::{
     ComponentContext,
-    gtk4::{cairo, gdk, glib},
+    gtk4::{cairo, gdk, gdk::prelude::DisplayExtManual, glib},
 };
 
 pub fn update_draft(tool: ToolKind, start: Point, cur: Point, points: &[Point], shift: bool) {
@@ -184,6 +184,12 @@ pub fn cancel_shift_tap_candidate() {
     SHIFT_TAP.with(|t| t.borrow_mut().cancel_candidate());
 }
 
+/// Resets Shift-tap & Alt-hold transient state (called on window focus loss).
+pub fn reset_modifier_tracking() {
+    SHIFT_TAP.with(|t| *t.borrow_mut() = ShiftTapTracker::default());
+    CaptureSessionStore::global().set_alt_held(false);
+}
+
 fn cycle_color_format(ctx: &ComponentContext) {
     let next = CaptureSessionStore::global().write(|s| {
         s.color_format = s.color_format.next();
@@ -191,30 +197,72 @@ fn cycle_color_format(ctx: &ComponentContext) {
     });
     let _ = msnip_platform::ConfigStore::global().update(|c| c.color_copy_format = next);
     ctx.emit("sync", serde_json::json!({}));
+    ctx.emit(
+        "toast",
+        serde_json::json!({ "text": format!("色值格式：{}", next.label()) }),
+    );
 }
 
-/// Key-release handler for capture overlay window. Returns `Propagation`.
+/// Physical character for this key press: prefers hardware keycode position so
+/// single-key shortcuts match regardless of IME / keyboard layout (e.g. Russian),
+/// falling back to keymap level-0 keyval and then logical unicode.
+pub fn physical_char_for_key(key: gdk::Key, keycode: u32) -> Option<char> {
+    if let Some(ch) = msnip_core::global_hotkeys::physical_char_from_keycode(keycode) {
+        return Some(ch);
+    }
+    if let Some(display) = gdk::Display::default()
+        && let Some(entries) = display.map_keycode(keycode)
+        && let Some((_, k)) = entries.into_iter().find(|(kk, _)| kk.level() == 0)
+        && let Some(ch) = k.to_unicode()
+    {
+        return Some(ch.to_ascii_lowercase());
+    }
+    key.to_unicode().map(|c| c.to_ascii_lowercase())
+}
+
+fn is_alt_key(key: gdk::Key, keycode: u32) -> bool {
+    key == gdk::Key::Alt_L || key == gdk::Key::Alt_R || keycode == 64 || keycode == 108
+}
+
+/// Key-release handler for capture overlay window (runs in Capture phase on window).
 pub fn handle_key_released(
     key: gdk::Key,
+    keycode: u32,
     _mods: gdk::ModifierType,
     ctx: &ComponentContext,
 ) -> glib::Propagation {
-    if key != gdk::Key::Shift_L && key != gdk::Key::Shift_R {
-        return glib::Propagation::Proceed;
+    let mut handled = false;
+    let is_shift = key == gdk::Key::Shift_L
+        || key == gdk::Key::Shift_R
+        || keycode == 50
+        || keycode == 62;
+    if is_shift {
+        let right = key == gdk::Key::Shift_R || keycode == 62;
+        let tapped = SHIFT_TAP.with(|t| {
+            t.borrow_mut()
+                .on_shift_released(right, Instant::now())
+        });
+        if tapped {
+            // Snipaste: only releasing a standalone light Shift tap cycles format.
+            cycle_color_format(ctx);
+        }
+        handled = true;
     }
-    let tapped = SHIFT_TAP.with(|t| {
-        t.borrow_mut()
-            .on_shift_released(key == gdk::Key::Shift_R, Instant::now())
-    });
-    if tapped {
-        cycle_color_format(ctx);
+    if is_alt_key(key, keycode) {
+        CaptureSessionStore::global().set_alt_held(false);
+        handled = true;
     }
-    glib::Propagation::Proceed
+    if handled {
+        glib::Propagation::Stop
+    } else {
+        glib::Propagation::Proceed
+    }
 }
 
 /// Handles capture overlay keyboard events; returns `(Propagation, reset_sticky_trail)`.
 pub fn handle_key_pressed(
     key: gdk::Key,
+    keycode: u32,
     mods: gdk::ModifierType,
     mouse_pos: Option<Point>,
     ctx: &ComponentContext,
@@ -223,30 +271,64 @@ pub fn handle_key_pressed(
     let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
     let alt = mods.contains(gdk::ModifierType::ALT_MASK);
     let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+    let sup = mods.contains(gdk::ModifierType::SUPER_MASK);
 
-    if key == gdk::Key::Shift_L || key == gdk::Key::Shift_R {
-        let other_mods = ctrl || alt || mods.contains(gdk::ModifierType::SUPER_MASK);
+    if key == gdk::Key::Shift_L || key == gdk::Key::Shift_R || keycode == 50 || keycode == 62 {
+        let other_mods = ctrl || alt || sup;
         SHIFT_TAP.with(|t| {
             t.borrow_mut()
-                .on_shift_pressed(key == gdk::Key::Shift_R, other_mods, Instant::now())
+                .on_shift_pressed(keycode == 62 || key == gdk::Key::Shift_R, other_mods, Instant::now())
         });
         return (glib::Propagation::Proceed, false);
     }
-    SHIFT_TAP.with(|t| t.borrow_mut().on_non_shift_key());
-
-    if key == gdk::Key::Tab && !ctrl && !alt && !mods.contains(gdk::ModifierType::SUPER_MASK) {
-        cycle_color_format(ctx);
+    if is_alt_key(key, keycode) {
+        if !ctrl && !sup {
+            store.set_alt_held(true);
+        }
+        SHIFT_TAP.with(|t| t.borrow_mut().on_non_shift_key());
         return (glib::Propagation::Stop, false);
     }
-    if key == gdk::Key::Escape {
-        let (closed, cleared_sel) = handle_escape_progressive();
-        ctx.emit("sync", serde_json::json!({}));
-        if closed {
-            ctx.emit("close", serde_json::json!({}));
+    SHIFT_TAP.with(|t| t.borrow_mut().on_non_shift_key());
+
+    let is_escape = key == gdk::Key::Escape || keycode == 9;
+    if is_escape {
+        if store.read(|s| s.inline_text.is_some()) {
+            store.finish_inline_text(true);
+            ctx.emit("sync", serde_json::json!({}));
+            return (glib::Propagation::Stop, false);
         }
-        return (glib::Propagation::Stop, cleared_sel);
+        // Snipaste: Esc aborts snipping at any moment (even after area selected).
+        ctx.emit("close", serde_json::json!({}));
+        return (glib::Propagation::Stop, false);
     }
-    if key == gdk::Key::Return || key == gdk::Key::KP_Enter {
+
+    // Direction arrows: Move (plain), Enlarge (Ctrl), Shrink (Shift) — Snipaste.
+    if !alt && !sup {
+        let dir: Option<(i32, i32)> = match key {
+            k if k == gdk::Key::Left || k == gdk::Key::KP_Left || keycode == 113 => Some((-1, 0)),
+            k if k == gdk::Key::Right || k == gdk::Key::KP_Right || keycode == 114 => Some((1, 0)),
+            k if k == gdk::Key::Up || k == gdk::Key::KP_Up || keycode == 111 => Some((0, -1)),
+            k if k == gdk::Key::Down || k == gdk::Key::KP_Down || keycode == 116 => Some((0, 1)),
+            _ => None,
+        };
+        if let Some((dx, dy)) = dir {
+            let has_sel = store.read(|s| s.selection.is_some());
+            if has_sel {
+                let mode = if ctrl {
+                    msnip_core::ArrowNudgeMode::Enlarge
+                } else if shift {
+                    msnip_core::ArrowNudgeMode::Shrink
+                } else {
+                    msnip_core::ArrowNudgeMode::Move
+                };
+                store.arrow_nudge_selection(dx, dy, mode);
+                ctx.emit("sync", serde_json::json!({}));
+            }
+            return (glib::Propagation::Stop, true);
+        }
+    }
+
+    if key == gdk::Key::Return || key == gdk::Key::KP_Enter || keycode == 36 || keycode == 104 {
         match store.bake_and_copy(shift) {
             Ok(msg) => ctx.emit("close", serde_json::json!({ "toast": msg })),
             Err(err) => ctx.emit("toast", serde_json::json!({ "text": err })),
@@ -258,8 +340,47 @@ pub fn handle_key_pressed(
         ctx.emit("sync", serde_json::json!({}));
         return (glib::Propagation::Stop, false);
     }
+
+    // `C` (with or without Alt for magnifier color pick) copies ONLY the pixel
+    // color value and NEVER exits snipping (Snipaste color workflow: F1, C, F3),
+    // unless the user explicitly rebound `c` to another canvas action.
+    let phys = physical_char_for_key(key, keycode);
+    if !ctrl && !sup && phys == Some('c') {
+        let custom_keys = msnip_platform::ConfigStore::global().snapshot().custom_canvas_keys;
+        if let Some(action) =
+            CanvasAction::resolve_action("c", &custom_keys).filter(|a| *a != CanvasAction::Copy)
+        {
+            let handled = handle_canvas_action(action, shift, mouse_pos, ctx);
+            return (
+                if handled { glib::Propagation::Stop } else { glib::Propagation::Proceed },
+                false,
+            );
+        }
+        match store.copy_color_value(mouse_pos) {
+            Ok(color_str) => ctx.emit(
+                "toast",
+                serde_json::json!({ "text": format!("已复制色值 {color_str} · 可继续截图或直接按 F3 贴出") }),
+            ),
+            Err(e) => ctx.emit("toast", serde_json::json!({ "text": format!("复制色值失败: {e}") })),
+        }
+        return (glib::Propagation::Stop, false);
+    }
+
+    if key == gdk::Key::Tab && !ctrl && !alt && !sup {
+        // Snipaste: Tab toggles window detection vs UI element detection.
+        let snap = store.toggle_snap_window_only();
+        ctx.emit("sync", serde_json::json!({}));
+        ctx.emit(
+            "toast",
+            serde_json::json!({
+                "text": if snap.snap_window_only { "已切换：整窗吸附模式（Tab 切回控件识别）" } else { "已切换：控件/元素识别模式（Tab 切到整窗吸附）" }
+            }),
+        );
+        return (glib::Propagation::Stop, false);
+    }
+
     if ctrl {
-        match key.to_unicode().map(|c| c.to_ascii_lowercase()) {
+        match phys {
             Some('c') => {
                 handle_canvas_action(CanvasAction::Copy, shift, mouse_pos, ctx);
                 return (glib::Propagation::Stop, false);
@@ -284,26 +405,87 @@ pub fn handle_key_pressed(
                 ctx.emit("sync", serde_json::json!({}));
                 return (glib::Propagation::Stop, false);
             }
-            Some('s') => {
-                // Quick-save IN PLACE: never closes the capture overlay, on success OR failure.
+            Some('t') => {
+                // Snipaste Ctrl+T: paste screenshot to screen directly (pin).
+                handle_canvas_action(CanvasAction::Pin, shift, mouse_pos, ctx);
+                return (glib::Propagation::Stop, false);
+            }
+            Some('a') => {
+                // Snipaste Ctrl+A: set snipping area to fullscreen.
+                store.write(|s| {
+                    let b = s.desktop.bounds_logical();
+                    s.selection = Some(b);
+                    s.active_tool = None;
+                });
+                ctx.emit("sync", serde_json::json!({}));
+                return (glib::Propagation::Stop, true);
+            }
+            Some('s') if shift => {
+                // Ctrl+Shift+S: Quick Save IN PLACE (never closes capture, on success OR failure).
                 let fmt = msnip_platform::ConfigStore::global()
                     .snapshot()
                     .export_image_format;
                 match store.bake_and_quick_save(fmt) {
-                    Ok(msg) => ctx.emit("toast", serde_json::json!({ "text": format!("{msg} · 截图保留，可继续标注") })),
+                    Ok(msg) => ctx.emit(
+                        "toast",
+                        serde_json::json!({ "text": format!("{msg} · 快存不退出，可继续标注") }),
+                    ),
                     Err(err) => ctx.emit("toast", serde_json::json!({ "text": err })),
                 }
                 return (glib::Propagation::Stop, false);
             }
-            // Unhandled Ctrl+key combos must never fall through into bare-letter
-            // tool shortcuts (previously Ctrl+R switched to Rect, Ctrl+A to Arrow).
+            Some('s') => {
+                // Ctrl+S: open Save File dialog (handled by UI native event).
+                ctx.emit("saveDialog", serde_json::json!({}));
+                return (glib::Propagation::Stop, false);
+            }
+            // Unhandled Ctrl+key combos must never fall through into bare-letter tools.
             _ => return (glib::Propagation::Proceed, false),
         }
     }
+    if sup {
+        return (glib::Propagation::Proceed, false);
+    }
+
+    // ` (BackQuote) or ! (Shift+1): toggle captured mouse pointer inclusion.
+    if !alt && phys == Some('`') || (!ctrl && !alt && shift && keycode == 10) {
+        if !ctrl {
+            let inc = store.write(|s| {
+                s.include_cursor = !s.include_cursor;
+                s.include_cursor
+            });
+            let _ = msnip_platform::ConfigStore::global()
+                .update(|c| c.capture_include_cursor = inc);
+            msnip_platform::set_capture_include_cursor(inc);
+            ctx.emit("toggleCursor", serde_json::json!({ "include": inc }));
+            return (glib::Propagation::Stop, false);
+        }
+    }
+
+    // History playback: `,` older record / `.` newer record (then back to live).
+    if !alt && !shift {
+        if phys == Some(',') {
+            match store.step_snip_history(true) {
+                Ok(msg) => ctx.emit("toast", serde_json::json!({ "text": msg })),
+                Err(err) => ctx.emit("toast", serde_json::json!({ "text": err })),
+            }
+            ctx.emit("sync", serde_json::json!({}));
+            return (glib::Propagation::Stop, true);
+        }
+        if phys == Some('.') {
+            match store.step_snip_history(false) {
+                Ok(msg) => ctx.emit("toast", serde_json::json!({ "text": msg })),
+                Err(err) => ctx.emit("toast", serde_json::json!({ "text": err })),
+            }
+            ctx.emit("sync", serde_json::json!({}));
+            return (glib::Propagation::Stop, true);
+        }
+    }
+
     if alt {
         return (glib::Propagation::Proceed, false);
     }
-    if let Some(ch) = key.to_unicode() {
+    if let Some(ch) = phys {
         if ch == '[' || ch == '-' {
             let w = store.read(|s| s.style.line_width);
             store.set_stroke(w - 1.0);
@@ -316,9 +498,45 @@ pub fn handle_key_pressed(
             ctx.emit("sync", serde_json::json!({}));
             return (glib::Propagation::Stop, false);
         }
+        // Snipaste pen width 1/2 (and [ ]) when an annotation tool is active.
+        if (ch == '1' || ch == '2') && !shift {
+            let (tool, has_sel_text) = store.read(|s| (s.active_tool, s.selected_text_index().is_some()));
+            if tool.is_some() || has_sel_text {
+                let w = store.read(|s| s.style.line_width);
+                if has_sel_text && tool.is_none() {
+                    let fs = store.read(|s| s.ui_snapshot().text_font_size);
+                    store.set_font_size(if ch == '1' { fs - 1.0 } else { fs + 1.0 });
+                } else {
+                    store.set_stroke(if ch == '1' { w - 1.0 } else { w + 1.0 });
+                }
+                ctx.emit("sync", serde_json::json!({}));
+                return (glib::Propagation::Stop, false);
+            }
+        }
         let cfg = msnip_platform::ConfigStore::global().snapshot();
+        // Snipaste key-compat mode: R sets snip area to last successful snip.
+        if cfg.snipaste_key_compat && ch == 'r' && !shift {
+            if let Some(last) = store.last_snip_rect() {
+                let clamped = Geometry::clamp_rect(last, store.read(|s| s.desktop.bounds_logical()));
+                store.write(|s| {
+                    s.selection = Some(clamped);
+                    s.active_tool = None;
+                });
+                ctx.emit("sync", serde_json::json!({}));
+                return (glib::Propagation::Stop, true);
+            }
+        }
         if cfg.hotkeys_enabled {
-            let token = ch.to_ascii_lowercase().to_string();
+            // Snipaste key-compat mode swaps WASD from tool keys to pixel nudging,
+            // so T serves as the intuitive Text tool key in that mode.
+            if cfg.snipaste_key_compat && ch == 't' && !shift && !cfg.custom_canvas_keys.contains_key("text") {
+                let handled = handle_canvas_action(CanvasAction::Text, shift, mouse_pos, ctx);
+                return (
+                    if handled { glib::Propagation::Stop } else { glib::Propagation::Proceed },
+                    false,
+                );
+            }
+            let token = ch.to_string();
             if let Some(action) = CanvasAction::resolve_action(&token, &cfg.custom_canvas_keys) {
                 let handled = handle_canvas_action(action, shift, mouse_pos, ctx);
                 return (
@@ -332,7 +550,12 @@ pub fn handle_key_pressed(
 }
 
 pub fn handle_escape_progressive() -> (bool, bool) {
-    CaptureSessionStore::global().write(|s| {
+    let store = CaptureSessionStore::global();
+    if store.read(|s| s.inline_text.is_some()) {
+        store.finish_inline_text(true);
+        return (false, false);
+    }
+    store.write(|s| {
         if s.eyedropper_active {
             s.eyedropper_active = false;
             return (false, false);
@@ -472,6 +695,18 @@ fn handle_canvas_action(
             store.write(|s| s.eyedropper_active = !s.eyedropper_active);
             ctx.emit("sync", serde_json::json!({}));
         }
+        CanvasAction::SnapWindow => {
+            // Handled by UI (`capture_overlay_view` native event): independent
+            // window capture with transparent shadow via KWin CaptureWindow.
+            ctx.emit(
+                "snapWindow",
+                serde_json::json!({
+                    "shift": shift,
+                    "x": mouse_pos.map(|p| p.x),
+                    "y": mouse_pos.map(|p| p.y),
+                }),
+            );
+        }
         CanvasAction::ToggleMagnifier => {
             store.write(|s| s.magnifier_enabled = !s.magnifier_enabled);
             ctx.emit("sync", serde_json::json!({}));
@@ -497,7 +732,6 @@ fn handle_canvas_action(
         CanvasAction::Translate
         | CanvasAction::LongShot
         | CanvasAction::Record
-        | CanvasAction::SnapWindow
         | CanvasAction::ToggleTips => return false,
     }
     true

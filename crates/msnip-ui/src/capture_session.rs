@@ -8,16 +8,24 @@ use msnip_core::ocr::{DetectedBarcode, OCRLineObservation, SensitiveBoxMatch};
 use msnip_core::{
     ANNOTATION_PRESET_COLORS, Annotation, AnnotationDocument, AnnotationPayload, AnnotationStyle,
     AppConfig, BackdropAspectRatio, BackdropStyle, CaptureExportFormat, CaptureWatermarkConfig,
-    ColorCopyFormat, Point, Rect, Rgba, Size, ToolKind, WatermarkStyle,
+    ColorCopyFormat, Point, Rect, RgbSampler, Rgba, Size, ToolKind, WatermarkStyle,
 };
 use msnip_platform::{CapturedFrame, DesktopCapture, DesktopSampler};
 use msnip_render::{
     ExportRequest, NormalizedOrigin, RedactionMask, RedactionOptions, RedactionStyle, RgbaImage,
-    apply_redaction_annotations, bake_and_encode, bake_export_image, build_redaction_annotations,
+    apply_redaction_annotations, bake_export_image, build_redaction_annotations, encode_with_fallback,
 };
 
 /// Developer-only flag (`MSNIP_DEV_TOOLS=1`, `MSNIP_DEV=1`, or `--dev`/`--dev-tools`
 /// CLI argument). Gates synthetic demo scenes so normal users never see them.
+/// Effective application id (`MSNIP_APP_ID` override for isolated test runs).
+pub fn effective_app_id() -> String {
+    std::env::var("MSNIP_APP_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "io.github.gaoxingxs.msnip".to_owned())
+}
+
 pub fn developer_mode_enabled() -> bool {
     let truthy = |k: &str| {
         std::env::var(k)
@@ -35,6 +43,18 @@ fn required_selection(s: &CaptureSession) -> Result<Rect, String> {
         Some(sel) if sel.width >= 2.0 && sel.height >= 2.0 => Ok(sel),
         _ => Err("请先框选截图区域（至少 2×2 pt）后再执行此操作".to_owned()),
     }
+}
+
+fn record_last_snip_rect(sel: Rect) {
+    let _ = msnip_platform::ConfigStore::global().update(|c| {
+        c.last_snip_rect = Some([sel.x, sel.y, sel.width, sel.height]);
+    });
+}
+
+fn sel_from_read(store: &CaptureSessionStore) -> Rect {
+    store
+        .read(|s| s.selection)
+        .unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0))
 }
 
 fn render_clean_selection(s: &CaptureSession) -> Result<RgbaImage, String> {
@@ -208,12 +228,17 @@ pub struct ToolbarUiState {
     pub text_capsule: bool,
     pub pending_text: String,
     /// Content of the currently selected Text annotation (`Some` only when the
-    /// selected annotation is a Text object); input binds to this for re-editing.
+    /// selected annotation is a Text object); PinEdit subbar input binds to this.
     pub editing_text: Option<String>,
     pub text_font_size: f64,
-    /// Incremented when canvas places or double-clicks a Text annotation and wants
-    /// the subbar input to grab focus and select its content.
+    /// Incremented when PinEdit places/re-edits text via subbar input.
     pub text_focus_seq: u64,
+    pub color_alpha: u8,
+    pub inline_text_active: bool,
+    pub inline_text_index: Option<usize>,
+    pub inline_edit_id: Option<u64>,
+    pub snap_window_only: bool,
+    pub include_cursor: bool,
     pub caliper_enabled: bool,
     pub auto_snap_enabled: bool,
     pub magnifier_enabled: bool,
@@ -257,6 +282,12 @@ impl Default for ToolbarUiState {
             editing_text: None,
             text_font_size: 18.0,
             text_focus_seq: 0,
+            color_alpha: 255,
+            inline_text_active: false,
+            inline_text_index: None,
+            inline_edit_id: None,
+            snap_window_only: false,
+            include_cursor: false,
             caliper_enabled: false,
             auto_snap_enabled: true,
             magnifier_enabled: true,
@@ -322,6 +353,137 @@ pub struct CaptureSession {
     pub frontmost_app_id: Option<String>,
     pub cursor_hex: String,
     pub fps: f64,
+    pub alt_held: bool,
+    pub snap_window_only: bool,
+    pub include_cursor: bool,
+    pub windows: std::sync::Arc<Vec<msnip_core::window_tree::WindowInfo>>,
+    pub ocr_intent: bool,
+    pub inline_text: Option<InlineTextEdit>,
+    pub history_cursor: Option<usize>,
+    pub live_desktop: Option<std::sync::Arc<DesktopCapture>>,
+}
+
+/// Active in-place canvas text editing session (one undo group per text run).
+#[derive(Debug, Clone)]
+pub struct InlineTextEdit {
+    /// Monotonic edit-session id: used as `each` key so a new placement or
+    /// switching to another text object always mounts a fresh GTK input.
+    pub edit_id: u64,
+    pub index: usize,
+    pub origin: Point,
+    pub font_size: f64,
+    pub text_capsule: bool,
+    pub color: Rgba,
+    pub is_new: bool,
+    pub initial_content: String,
+}
+
+static NEXT_INLINE_EDIT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_inline_edit_id() -> u64 {
+    NEXT_INLINE_EDIT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+type ColorDialogHook = Box<dyn Fn(Option<Rgba>) + Send + Sync>;
+
+static COLOR_DIALOG_HOOK: OnceLock<ColorDialogHook> = OnceLock::new();
+static COLOR_DIALOG_RESULTS: std::sync::Mutex<Vec<Rgba>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers the platform native Color + Alpha dialog (`gtk::ColorDialog` on Linux).
+/// Stored in a process-global slot because `msnip-app` registers on GTK's main
+/// thread while NSH `App` runs on the engine/UI thread.
+pub fn register_color_dialog_hook(
+    hook: impl Fn(Option<Rgba>) + Send + Sync + 'static,
+) {
+    let _ = COLOR_DIALOG_HOOK.set(Box::new(hook));
+}
+
+pub fn open_color_dialog(current: Option<Rgba>) {
+    if let Some(f) = COLOR_DIALOG_HOOK.get() {
+        f(current);
+    }
+}
+
+pub fn push_color_dialog_result(c: Rgba) {
+    if let Ok(mut g) = COLOR_DIALOG_RESULTS.lock() {
+        g.push(c);
+    }
+}
+
+pub fn drain_color_dialog_results() -> Vec<Rgba> {
+    COLOR_DIALOG_RESULTS
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
+}
+
+type GlobalHotkeyApplyHook = Box<
+    dyn Fn(
+            bool,
+            &std::collections::HashMap<String, String>,
+            std::sync::Arc<dyn Fn(&str) + Send + Sync>,
+        ) -> Result<String, String>
+        + Send
+        + Sync,
+>;
+
+static GLOBAL_HOTKEY_HOOK: OnceLock<GlobalHotkeyApplyHook> = OnceLock::new();
+
+/// Registered by `msnip-app` (KGlobalAccel native backend on KDE; callers fall
+/// back to NSH portal shortcuts when absent or returning `Err`). Stored globally
+/// because NSH `App` runs on the engine thread rather than GTK's main thread.
+pub fn register_global_hotkey_apply_hook(
+    hook: impl Fn(
+            bool,
+            &std::collections::HashMap<String, String>,
+            std::sync::Arc<dyn Fn(&str) + Send + Sync>,
+        ) -> Result<String, String>
+        + Send
+        + Sync
+        + 'static,
+) {
+    let _ = GLOBAL_HOTKEY_HOOK.set(Box::new(hook));
+}
+
+pub fn try_platform_global_hotkeys(
+    enabled: bool,
+    hotkeys: &std::collections::HashMap<String, String>,
+    on_action: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
+) -> Option<Result<String, String>> {
+    GLOBAL_HOTKEY_HOOK.get().map(|f| f(enabled, hotkeys, on_action))
+}
+
+static PENDING_HOTKEY_STATUS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn push_hotkey_status(msg: &str) {
+    if let Ok(mut g) = PENDING_HOTKEY_STATUS.lock() {
+        g.push(msg.to_owned());
+    }
+}
+
+pub fn drain_hotkey_status() -> Vec<String> {
+    PENDING_HOTKEY_STATUS
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
+}
+
+static PENDING_GLOBAL_HOTKEY_ACTION: OnceLock<
+    std::sync::Mutex<std::collections::VecDeque<String>>,
+> = OnceLock::new();
+
+pub fn push_global_hotkey_action(action_key: &str) {
+    let q = PENDING_GLOBAL_HOTKEY_ACTION.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+    if let Ok(mut g) = q.lock() {
+        if g.len() < 32 {
+            g.push_back(action_key.to_owned());
+        }
+    }
+}
+
+pub fn drain_global_hotkey_actions() -> Vec<String> {
+    let q = PENDING_GLOBAL_HOTKEY_ACTION.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+    q.lock().map(|mut g| g.drain(..).collect()).unwrap_or_default()
 }
 
 impl CaptureSession {
@@ -380,6 +542,14 @@ impl CaptureSession {
             frontmost_app_id: None,
             cursor_hex: String::from("#000000"),
             fps: 60.0,
+            alt_held: false,
+            snap_window_only: false,
+            include_cursor: false,
+            windows: std::sync::Arc::new(Vec::new()),
+            ocr_intent: false,
+            inline_text: None,
+            history_cursor: None,
+            live_desktop: None,
         };
         session.apply_config(&msnip_platform::ConfigStore::global().snapshot());
         session
@@ -393,9 +563,11 @@ impl CaptureSession {
         let width = cfg.default_line_width.clamp(1.0, 18.0);
         self.style.line_width = width;
         self.style.mosaic_block_size = default_mosaic_block_size_pt(cfg.default_line_width);
-        self.style.font_size = (12.0 + width * 2.0).clamp(12.0, 48.0);
+        // Font size is decoupled from stroke width (Snipaste: separate settings).
+        self.style.font_size = cfg.default_font_size.clamp(10.0, 96.0);
         self.style.text_capsule = cfg.default_text_capsule;
         self.auto_snap_enabled = cfg.auto_snap_enabled;
+        self.include_cursor = cfg.capture_include_cursor;
         self.corner_radius_pt = cfg.capture_corner_radius_pt.clamp(0.0, 48.0);
         self.backdrop_style = cfg.backdrop_style;
         self.watermark_config = cfg.capture_watermark.clone();
@@ -426,9 +598,13 @@ impl CaptureSession {
             AnnotationPayload::Text { content, .. } => content.clone(),
             _ => unreachable!(),
         });
-        let text_font_size = selected_text
-            .map(|a| a.style.font_size)
+        let text_font_size = self
+            .inline_text
+            .as_ref()
+            .map(|i| i.font_size)
+            .or_else(|| selected_text.map(|a| a.style.font_size))
             .unwrap_or(self.style.font_size);
+        let active_color = self.effective_color();
         let text_capsule = selected_text
             .map(|a| a.style.text_capsule)
             .unwrap_or(self.style.text_capsule);
@@ -462,6 +638,12 @@ impl CaptureSession {
             editing_text,
             text_font_size,
             text_focus_seq: self.text_focus_seq,
+            color_alpha: active_color.a(),
+            inline_text_active: self.inline_text.is_some(),
+            inline_text_index: self.inline_text.as_ref().map(|i| i.index),
+            inline_edit_id: self.inline_text.as_ref().map(|i| i.edit_id),
+            snap_window_only: self.snap_window_only,
+            include_cursor: self.include_cursor,
             caliper_enabled: self.caliper_enabled,
             auto_snap_enabled: self.auto_snap_enabled,
             magnifier_enabled: self.magnifier_enabled,
@@ -626,6 +808,11 @@ impl CaptureSessionStore {
             s.draft = None;
             s.selected_annotation = None;
             s.text_focus_seq = 0;
+            s.inline_text = None;
+            s.alt_held = false;
+            s.history_cursor = None;
+            s.live_desktop = None;
+            s.ocr_intent = false;
             s.active_tool = None;
             s.eyedropper_active = false;
             s.frontmost_app_id = frontmost_app;
@@ -694,6 +881,9 @@ impl CaptureSessionStore {
     }
 
     pub fn select_tool(&self, tool: Option<ToolKind>) -> ToolbarUiState {
+        if self.read(|s| s.inline_text.is_some()) {
+            self.finish_inline_text(true);
+        }
         self.write(|s| {
             s.remember_tool(tool);
             s.ui_snapshot()
@@ -707,8 +897,15 @@ impl CaptureSessionStore {
             s.eyedropper_active = false;
             let c = s.effective_color();
             s.style.color = c;
+            if let Some(inl) = s.inline_text.as_mut() {
+                inl.color = c;
+            }
             if let Some(sel) = s.selected_annotation {
-                s.doc.modify_with_history(sel, |ann| ann.style.color = c);
+                if s.inline_text.as_ref().is_some_and(|i| i.index == sel) {
+                    s.doc.update_without_history(sel, |ann| ann.style.color = c);
+                } else {
+                    s.doc.modify_with_history(sel, |ann| ann.style.color = c);
+                }
             }
             s.ui_snapshot()
         })
@@ -719,9 +916,16 @@ impl CaptureSessionStore {
             s.custom_color = Some(color);
             s.eyedropper_active = false;
             s.style.color = color;
+            if let Some(inl) = s.inline_text.as_mut() {
+                inl.color = color;
+            }
             if let Some(sel) = s.selected_annotation {
-                s.doc
-                    .modify_with_history(sel, |ann| ann.style.color = color);
+                if s.inline_text.as_ref().is_some_and(|i| i.index == sel) {
+                    s.doc.update_without_history(sel, |ann| ann.style.color = color);
+                } else {
+                    s.doc
+                        .modify_with_history(sel, |ann| ann.style.color = color);
+                }
             }
             s.ui_snapshot()
         })
@@ -732,12 +936,20 @@ impl CaptureSessionStore {
             let w = width.clamp(1.0, 18.0);
             s.style.line_width = w;
             s.style.mosaic_block_size = (6.0 + w * 1.4).clamp(6.0, 28.0);
-            s.style.font_size = (12.0 + w * 2.0).clamp(12.0, 48.0);
             if let Some(sel) = s.selected_annotation {
-                s.doc.modify_with_history(sel, |ann| {
-                    ann.style.line_width = w;
-                    ann.style.mosaic_block_size = s.style.mosaic_block_size;
-                });
+                let in_inline = s.inline_text.as_ref().is_some_and(|i| i.index == sel);
+                let mbs = s.style.mosaic_block_size;
+                if in_inline {
+                    s.doc.update_without_history(sel, |ann| {
+                        ann.style.line_width = w;
+                        ann.style.mosaic_block_size = mbs;
+                    });
+                } else if !s.doc.objects().get(sel).is_some_and(|a| matches!(a.payload, AnnotationPayload::Text { .. })) {
+                    s.doc.modify_with_history(sel, |ann| {
+                        ann.style.line_width = w;
+                        ann.style.mosaic_block_size = mbs;
+                    });
+                }
             }
             s.ui_snapshot()
         })
@@ -753,18 +965,37 @@ impl CaptureSessionStore {
                     .map(|a| a.style.text_capsule)
                     .unwrap_or(s.style.text_capsule);
                 s.style.text_capsule = cap;
-                s.doc.modify_with_history(idx, |ann| {
-                    ann.style.text_capsule = cap;
-                    if let AnnotationPayload::Text {
-                        content,
-                        measured_size,
-                        ..
-                    } = &mut ann.payload
-                    {
-                        *measured_size =
-                            msnip_render::measure_text(content, ann.style.font_size, cap);
+                let in_inline = s.inline_text.as_ref().is_some_and(|i| i.index == idx);
+                if in_inline {
+                    s.doc.update_without_history(idx, |ann| {
+                        ann.style.text_capsule = cap;
+                        if let AnnotationPayload::Text {
+                            content,
+                            measured_size,
+                            ..
+                        } = &mut ann.payload
+                        {
+                            *measured_size =
+                                msnip_render::measure_text(content, ann.style.font_size, cap);
+                        }
+                    });
+                    if let Some(inl) = s.inline_text.as_mut() {
+                        inl.text_capsule = cap;
                     }
-                });
+                } else {
+                    s.doc.modify_with_history(idx, |ann| {
+                        ann.style.text_capsule = cap;
+                        if let AnnotationPayload::Text {
+                            content,
+                            measured_size,
+                            ..
+                        } = &mut ann.payload
+                        {
+                            *measured_size =
+                                msnip_render::measure_text(content, ann.style.font_size, cap);
+                        }
+                    });
+                }
             } else {
                 s.style.text_capsule = !s.style.text_capsule;
             }
@@ -789,12 +1020,24 @@ impl CaptureSessionStore {
                     })
                     .unwrap_or_default();
                 let sz = msnip_render::measure_text(&content, fs, cap);
-                s.doc.modify_with_history(idx, |ann| {
-                    ann.style.font_size = fs;
-                    if let AnnotationPayload::Text { measured_size, .. } = &mut ann.payload {
-                        *measured_size = sz;
+                if s.inline_text.as_ref().is_some_and(|i| i.index == idx) {
+                    s.doc.update_without_history(idx, |ann| {
+                        ann.style.font_size = fs;
+                        if let AnnotationPayload::Text { measured_size, .. } = &mut ann.payload {
+                            *measured_size = sz;
+                        }
+                    });
+                    if let Some(inl) = s.inline_text.as_mut() {
+                        inl.font_size = fs;
                     }
-                });
+                } else {
+                    s.doc.modify_with_history(idx, |ann| {
+                        ann.style.font_size = fs;
+                        if let AnnotationPayload::Text { measured_size, .. } = &mut ann.payload {
+                            *measured_size = sz;
+                        }
+                    });
+                }
             }
             s.ui_snapshot()
         })
@@ -872,6 +1115,325 @@ impl CaptureSessionStore {
                 });
             }
             s.ui_snapshot()
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // In-place canvas text editing (Snipaste-style):
+    // - Text object lives on canvas from frame 1; a native GTK TextView overlay
+    //   handles typing/IME candidate positioning.
+    // - Wrapped in one `begin_transaction` .. `commit_transaction` block so the
+    //   whole segment undoes in ONE Ctrl+Z (`is_new` + empty cancels cleanly).
+    // ------------------------------------------------------------------
+
+    pub fn inline_text_snapshot(&self) -> Option<InlineTextEdit> {
+        self.read(|s| s.inline_text.clone())
+    }
+
+    pub fn inline_text_content(&self) -> String {
+        self.read(|s| {
+            let Some(inl) = s.inline_text.as_ref() else {
+                return String::new();
+            };
+            s.doc
+                .objects()
+                .get(inl.index)
+                .and_then(|a| match &a.payload {
+                    AnnotationPayload::Text { content, .. } => Some(content.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    pub fn begin_text_edit_at(&self, origin: Point, initial_content: &str) -> ToolbarUiState {
+        if self.read(|s| s.inline_text.is_some()) {
+            self.finish_inline_text(true);
+        }
+        self.write(|s| {
+            s.doc.begin_transaction();
+            let mut style = s.style;
+            style.color = s.effective_color();
+            let sz = msnip_render::measure_text(initial_content, style.font_size, style.text_capsule);
+            let ann = Annotation::new(
+                AnnotationPayload::Text {
+                    origin,
+                    content: initial_content.to_owned(),
+                    measured_size: sz,
+                },
+                style,
+            );
+            let idx = s.doc.append_live_without_history(ann);
+            s.selected_annotation = Some(idx);
+            s.inline_text = Some(InlineTextEdit {
+                edit_id: next_inline_edit_id(),
+                index: idx,
+                origin,
+                font_size: style.font_size,
+                text_capsule: style.text_capsule,
+                color: style.color,
+                is_new: true,
+                initial_content: initial_content.to_owned(),
+            });
+            s.ui_snapshot()
+        })
+    }
+
+    pub fn begin_text_edit_existing(&self, index: usize) -> ToolbarUiState {
+        let info = self.read(|s| {
+            s.doc.objects().get(index).and_then(|a| match &a.payload {
+                AnnotationPayload::Text {
+                    origin,
+                    content,
+                    measured_size: _,
+                    ..
+                } => Some((*origin, content.clone(), a.style.font_size, a.style.text_capsule, a.style.color)),
+                _ => None,
+            })
+        });
+        let Some((origin, content, font_size, text_capsule, color)) = info else {
+            return self.ui_snapshot();
+        };
+        if self.read(|s| s.inline_text.is_some()) {
+            self.finish_inline_text(true);
+        }
+        self.write(|s| {
+            s.doc.begin_transaction();
+            s.selected_annotation = Some(index);
+            s.style.font_size = font_size;
+            s.style.text_capsule = text_capsule;
+            s.inline_text = Some(InlineTextEdit {
+                edit_id: next_inline_edit_id(),
+                index,
+                origin,
+                font_size,
+                text_capsule,
+                color,
+                is_new: false,
+                initial_content: content,
+            });
+            s.ui_snapshot()
+        })
+    }
+
+    pub fn update_inline_text(&self, value: &str) {
+        self.write_silent(|s| {
+            let Some(inl) = s.inline_text.clone() else {
+                return;
+            };
+            let sz = msnip_render::measure_text(value, inl.font_size, inl.text_capsule);
+            s.doc.update_without_history(inl.index, |ann| {
+                if let AnnotationPayload::Text {
+                    content,
+                    measured_size,
+                    ..
+                } = &mut ann.payload
+                {
+                    *content = value.to_owned();
+                    *measured_size = sz;
+                }
+            });
+        });
+    }
+
+    pub fn finish_inline_text(&self, commit: bool) -> ToolbarUiState {
+        self.write(|s| {
+            let Some(inl) = s.inline_text.take() else {
+                return s.ui_snapshot();
+            };
+            let content = s
+                .doc
+                .objects()
+                .get(inl.index)
+                .and_then(|a| match &a.payload {
+                    AnnotationPayload::Text { content, .. } => Some(content.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if !commit || content.trim().is_empty() {
+                s.doc.rollback_transaction();
+                s.selected_annotation = if s.doc.objects().get(inl.index).is_some() {
+                    Some(inl.index)
+                } else {
+                    None
+                };
+            } else {
+                s.doc.commit_transaction(true);
+                s.selected_annotation = if s.doc.objects().get(inl.index).is_some() {
+                    Some(inl.index)
+                } else {
+                    None
+                };
+            }
+            s.ui_snapshot()
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Keyboard micro-adjustment, color picking, Alt loupe, Tab snap scope.
+    // ------------------------------------------------------------------
+
+    pub fn arrow_nudge_selection(
+        &self,
+        dx: i32,
+        dy: i32,
+        mode: msnip_core::ArrowNudgeMode,
+    ) -> ToolbarUiState {
+        self.write(|s| {
+            if let Some(sel) = s.selection {
+                let bounds = s.desktop.bounds_logical();
+                s.selection = Some(msnip_core::arrow_nudge_rect(sel, bounds, dx, dy, mode));
+            }
+            s.ui_snapshot()
+        })
+    }
+
+    pub fn copy_color_value(&self, at: Option<Point>) -> Result<String, String> {
+        let color_str = self.read(|s| {
+            let pt = at
+                .or_else(|| s.selection.map(|r| Point::new(r.mid_x(), r.mid_y())))
+                .unwrap_or(Point::new(s.viewport_w * 0.5, s.viewport_h * 0.5));
+            let cs = s.sampler_scale;
+            let (r, g, b) = s
+                .sampler
+                .sample_rgb((pt.x * cs).round() as i32, (pt.y * cs).round() as i32);
+            s.color_format.format(r, g, b)
+        });
+        msnip_platform::write_text_clipboard(color_str.clone())?;
+        Ok(color_str)
+    }
+
+    pub fn toggle_snap_window_only(&self) -> ToolbarUiState {
+        self.write(|s| {
+            s.snap_window_only = !s.snap_window_only;
+            s.ui_snapshot()
+        })
+    }
+
+    pub fn set_alt_held(&self, held: bool) -> bool {
+        self.read(|s| s.alt_held) != held && {
+            self.write(|s| s.alt_held = held);
+            true
+        }
+    }
+
+    pub fn set_windows_list(&self, windows: Vec<msnip_core::window_tree::WindowInfo>) {
+        self.write(|s| {
+            s.windows = std::sync::Arc::new(windows);
+        });
+    }
+
+    pub fn last_snip_rect(&self) -> Option<Rect> {
+        let cfg = msnip_platform::ConfigStore::global().snapshot();
+        cfg.last_snip_rect
+            .map(|r| Rect::new(r[0], r[1], r[2], r[3]))
+    }
+
+    /// Replaces the desktop backdrop (used when toggling mouse pointer capture
+    /// mid-snipping so the frozen pixels include/exclude the pointer), preserving
+    /// selection and annotations.
+    pub fn replace_backdrop_desktop(&self, desktop: DesktopCapture) {
+        self.write(|s| {
+            let desktop = std::sync::Arc::new(desktop);
+            let scale = desktop.max_scale();
+            s.sampler_scale = scale;
+            s.sampler = desktop.sampler(scale);
+            s.viewport_w = desktop.logical_width;
+            s.viewport_h = desktop.logical_height;
+            s.desktop = desktop;
+            s.live_desktop = None;
+            s.history_cursor = None;
+            s.frame_gen = s.frame_gen.wrapping_add(1);
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // History playback (`,` older / `.` newer).
+    // ------------------------------------------------------------------
+
+    pub fn step_snip_history(&self, older: bool) -> Result<String, String> {
+        let ring = msnip_platform::CaptureHistoryRing::global();
+        let entries = ring.entries();
+        if entries.is_empty() {
+            return Err("暂无成功截图历史（先复制/保存/贴图一次）".to_owned());
+        }
+        let cur_idx = self.read(|s| s.history_cursor);
+
+        if !older && cur_idx.is_none() {
+            return Ok("已在当前实时画面".to_owned());
+        }
+
+        if !older {
+            if let Some(i) = cur_idx {
+                if i == 0 {
+                    // Step forward past the newest record -> back to live screen.
+                    self.write(|s| {
+                        if let Some(orig) = s.live_desktop.take() {
+                            let scale = orig.max_scale();
+                            s.sampler = orig.sampler(scale);
+                            s.sampler_scale = scale;
+                            s.viewport_w = orig.logical_width;
+                            s.viewport_h = orig.logical_height;
+                            s.desktop = orig;
+                        }
+                        s.selection = None;
+                        s.history_cursor = None;
+                        s.frame_gen = s.frame_gen.wrapping_add(1);
+                    });
+                    return Ok("已返回实时桌面画面".to_owned());
+                }
+            }
+        }
+
+        let next_idx = match cur_idx {
+            None => 0usize,
+            Some(i) => {
+                if older {
+                    (i + 1).min(entries.len() - 1)
+                } else {
+                    i.saturating_sub(1)
+                }
+            }
+        };
+
+        let entry = &entries[next_idx];
+        let png = ring
+            .read_entry_png(entry)
+            .ok_or_else(|| "读取历史截图文件失败".to_owned())?;
+        let img = msnip_render::decode_png_rgba_bytes(&png)
+            .ok_or_else(|| "解码历史截图 PNG 失败".to_owned())?;
+        // Decoded PNG carries no DPI scale (`img.scale_factor` is always 1.0); use
+        // the scale recorded in the history entry for logical sizing.
+        let scale = entry.scale_factor.max(1.0);
+        let frame = CapturedFrame {
+            width: img.width,
+            height: img.height,
+            scale_factor: scale,
+            rgba: std::sync::Arc::from(img.rgba.as_slice()),
+            source_label: format!("历史截图 {}", entry.id),
+        };
+        let desktop = std::sync::Arc::new(DesktopCapture::from_frame(frame));
+        let lw = desktop.logical_width;
+        let lh = desktop.logical_height;
+        self.write(|s| {
+            if s.live_desktop.is_none() {
+                s.live_desktop = Some(std::sync::Arc::clone(&s.desktop));
+            }
+            s.sampler = desktop.sampler(scale);
+            s.sampler_scale = scale;
+            s.viewport_w = lw;
+            s.viewport_h = lh;
+            s.desktop = desktop;
+            s.selection = Some(Rect::new(0.0, 0.0, lw, lh));
+            s.history_cursor = Some(next_idx);
+            s.frame_gen = s.frame_gen.wrapping_add(1);
+        });
+        let pos = next_idx + 1;
+        let total = entries.len();
+        Ok(if older && next_idx + 1 == total && cur_idx == Some(next_idx) {
+            format!("已到达最早的历史截图（第 {pos}/{total} 条）")
+        } else {
+            format!("历史回放 {pos}/{total}（, 更早 / . 更新 / . 到底回实时画面）")
         })
     }
 
@@ -999,6 +1561,7 @@ impl CaptureSessionStore {
             scale,
             false,
         );
+        record_last_snip_rect(sel_from_read(self));
 
         let payload = msnip_platform::write_image_smart(
             png_bytes,
@@ -1066,6 +1629,9 @@ impl CaptureSessionStore {
         let glow = msnip_platform::ConfigStore::global()
             .snapshot()
             .pin_glow_strength;
+        if let Ok(sel) = self.read(|s| required_selection(s)) {
+            record_last_snip_rect(sel);
+        }
         let pad = crate::pin_pool::PIN_GLOW_PADDING as f64;
         let initial_zoom = crate::pin_pool::pin_initial_fit_zoom(
             baked.width,
@@ -1088,7 +1654,7 @@ impl CaptureSessionStore {
     /// Bakes and atomically saves the screenshot into `~/Pictures/MSnip/`.
     pub fn bake_and_quick_save(&self, format: CaptureExportFormat) -> Result<String, String> {
         let cfg = msnip_platform::ConfigStore::global().snapshot();
-        let (bytes, actual_fmt, w, h) = self.read(|s| {
+        let (bytes, actual_fmt, save_w, save_h, sel, baked) = self.read(|s| {
             let sel = required_selection(s)?;
             let export_scale = s.desktop.export_scale_for(sel);
             let sampler = s.desktop.sampler(export_scale);
@@ -1109,7 +1675,21 @@ impl CaptureSessionStore {
                 watermark_opacity: s.watermark_config.opacity,
                 watermark_size_scale: s.watermark_config.size_scale,
             };
-            bake_and_encode(&req, format, cfg.export_at_1x).ok_or_else(|| "导出编码失败".to_owned())
+            // Render once and encode from `baked` directly (no double bake).
+            let baked = bake_export_image(&req).ok_or_else(|| "导出渲染失败".to_owned())?;
+            let (encoded, actual_fmt) = encode_with_fallback(&baked, format, cfg.export_at_1x)
+                .ok_or_else(|| "导出编码失败".to_owned())?;
+            let downscaled = cfg.export_at_1x && baked.scale_factor > 1.05;
+            let (save_w, save_h) = if downscaled {
+                let sc = baked.scale_factor;
+                (
+                    ((baked.width as f64 / sc).round() as usize).max(1),
+                    ((baked.height as f64 / sc).round() as usize).max(1),
+                )
+            } else {
+                (baked.width, baked.height)
+            };
+            Ok::<_, String>((encoded, actual_fmt, save_w, save_h, sel, baked))
         })?;
 
         let dir = msnip_platform::resolved_save_directory(&cfg);
@@ -1117,12 +1697,85 @@ impl CaptureSessionStore {
             &bytes,
             &dir,
             actual_fmt,
-            w,
-            h,
+            save_w,
+            save_h,
             &cfg.filename_template,
         )?;
+        // Quick-save in place still counts as a successful snip in Snipaste history.
+        // Build history thumbnail & PNG from `baked` directly without a PNG roundtrip.
+        let downscaled = cfg.export_at_1x && baked.scale_factor > 1.05;
+        let png_hist = if actual_fmt == CaptureExportFormat::Png && !downscaled {
+            bytes
+        } else {
+            msnip_render::encode_png_bytes(&baked).unwrap_or(bytes)
+        };
+        let thumb_png = msnip_render::make_thumbnail(&baked, 212, 124);
+        let thumb_png = msnip_render::encode_png_bytes(&thumb_png);
+        msnip_platform::CaptureHistoryRing::global().record_png(
+            png_hist,
+            thumb_png,
+            baked.width,
+            baked.height,
+            baked.scale_factor,
+            false,
+        );
+        record_last_snip_rect(sel);
         msnip_render::purge_text_caches();
-        Ok(format!("已保存 {}", path.display()))
+        Ok(format!("已原地快存到 {}", path.display()))
+    }
+
+    /// Encodes current selection + annotations and writes it atomically to an
+    /// explicit file path chosen via Save Dialog (or CLI `-o file.png`).
+    pub fn bake_and_save_to_path(&self, path: &std::path::Path) -> Result<String, String> {
+        let cfg = msnip_platform::ConfigStore::global().snapshot();
+        let format = msnip_platform::save::export_format_for_path(path, cfg.export_image_format);
+        let (bytes, w, h, sel, hist_scale) = self.read(|s| {
+            let sel = required_selection(s)?;
+            let export_scale = s.desktop.export_scale_for(sel);
+            let sampler = s.desktop.sampler(export_scale);
+            let ts = msnip_platform::local_timestamp_parts();
+            let wm_text = s.watermark_config.resolved_text(Some((ts.year, ts.month, ts.day)));
+            let req = ExportRequest {
+                sampler: &sampler,
+                selection: sel,
+                image_scale: export_scale,
+                annotations: s.doc.objects(),
+                corner_radius_pt: s.corner_radius_pt,
+                backdrop_style: s.backdrop_style,
+                backdrop_aspect_ratio: BackdropAspectRatio::Auto,
+                watermark_style: s.watermark_style,
+                watermark_text: &wm_text,
+                watermark_opacity: s.watermark_config.opacity,
+                watermark_size_scale: s.watermark_config.size_scale,
+            };
+            let baked = bake_export_image(&req).ok_or_else(|| "导出编码失败".to_owned())?;
+            let (bytes, _fmt) = encode_with_fallback(&baked, format, cfg.export_at_1x)
+                .ok_or_else(|| "导出编码失败".to_owned())?;
+            let (w, h) = (baked.width, baked.height);
+            // Match scale recorded in history to the actual pixels in `bytes`.
+            let hist_scale = if cfg.export_at_1x && baked.scale_factor > 1.05 {
+                1.0
+            } else {
+                baked.scale_factor
+            };
+            Ok::<_, String>((bytes, w, h, sel, hist_scale))
+        })?;
+        msnip_platform::save::write_file_atomic(path, &bytes)?;
+        if let Some(img) = msnip_render::decode_image_bytes_rgba(&bytes) {
+            let thumb = msnip_render::make_thumbnail(&img, 212, 124);
+            let png_full = if format == CaptureExportFormat::Png {
+                bytes.clone()
+            } else {
+                msnip_render::encode_png_bytes(&img).unwrap_or_else(|| bytes.clone())
+            };
+            let thumb_png = msnip_render::encode_png_bytes(&thumb);
+            msnip_platform::CaptureHistoryRing::global().record_png(
+                png_full, thumb_png, img.width, img.height, hist_scale, false,
+            );
+        }
+        record_last_snip_rect(sel);
+        msnip_render::purge_text_caches();
+        Ok(format!("已保存到 {}（{w}×{h}）", path.display()))
     }
 
     /// Renders a clean (un-annotated, un-decorated) selection crop at native scale
@@ -1288,6 +1941,67 @@ mod tests {
         assert_eq!(session.corner_radius_pt, 16.0);
         assert_eq!(session.backdrop_style, BackdropStyle::OceanAurora);
         assert_eq!(session.color_format, ColorCopyFormat::Rgb);
+    }
+
+    #[test]
+    fn stroke_width_never_changes_font_size() {
+        let store = CaptureSessionStore {
+            inner: RwLock::new(CaptureSession::new()),
+        };
+        store.reset_with_desktop(
+            DesktopCapture::from_frame(solid_frame(400, 300, 1.0, [50, 60, 70])),
+            None,
+        );
+        store.write(|s| {
+            s.selection = Some(Rect::new(10.0, 10.0, 200.0, 120.0));
+            s.style.font_size = 23.0;
+        });
+        let snap = store.set_stroke(12.0);
+        assert!((snap.line_width - 12.0).abs() < 1e-6);
+        assert!((snap.text_font_size - 23.0).abs() < 1e-6, "line width must not resize font");
+    }
+
+    #[test]
+    fn inline_text_segment_is_one_undo_unit_and_empty_cancels_cleanly() {
+        let store = CaptureSessionStore {
+            inner: RwLock::new(CaptureSession::new()),
+        };
+        store.reset_with_desktop(
+            DesktopCapture::from_frame(solid_frame(800, 600, 1.0, [40, 50, 60])),
+            None,
+        );
+        store.write(|s| {
+            s.selection = Some(Rect::new(10.0, 10.0, 600.0, 400.0));
+        });
+        // 1) New multi-line text committed via finish -> single undo removes whole segment.
+        store.begin_text_edit_at(Point::new(50.0, 60.0), "");
+        assert!(store.read(|s| s.inline_text.is_some()));
+        store.update_inline_text("第一行\n第二行中文");
+        assert_eq!(store.inline_text_content(), "第一行\n第二行中文");
+        store.finish_inline_text(true);
+        assert!(!store.read(|s| s.inline_text.is_some()));
+        assert_eq!(store.read(|s| s.doc.len()), 1);
+        assert!(store.read(|s| s.doc.can_undo()));
+        assert!(store.undo().has_annotations == false);
+        assert_eq!(store.read(|s| s.doc.len()), 0, "one undo removes the entire typed segment");
+        assert!(store.redo().has_annotations);
+        assert_eq!(store.read(|s| s.doc.len()), 1);
+
+        // 2) Empty new text cancelled/committed -> no empty annotation left behind.
+        store.begin_text_edit_at(Point::new(80.0, 80.0), "");
+        store.finish_inline_text(true);
+        assert_eq!(store.read(|s| s.doc.len()), 1);
+
+        // 3) Re-editing existing text commits once and preserves original for undo.
+        store.begin_text_edit_existing(0);
+        store.update_inline_text("修改后的文本");
+        store.finish_inline_text(true);
+        store.undo();
+        let content = store.read(|s| match &s.doc.objects()[0].payload {
+            AnnotationPayload::Text { content, .. } => content.clone(),
+            _ => String::new(),
+        });
+        assert_eq!(content, "第一行\n第二行中文");
     }
 
     #[test]

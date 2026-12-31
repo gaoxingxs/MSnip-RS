@@ -52,19 +52,32 @@ pub struct AppConfig {
 
     pub hotkeys_enabled: bool,
     pub custom_canvas_keys: HashMap<String, String>,
+    /// Customizable global hotkeys keyed by `GlobalHotkeyAction::key_id()`.
+    pub global_hotkeys: HashMap<String, String>,
+    /// Snipaste key compatibility mode: W/A/S/D nudge pixels instead of acting
+    /// as text/arrow/save/pen tool shortcuts.
+    pub snipaste_key_compat: bool,
 
     pub auto_snap_enabled: bool,
     pub show_shortcut_tips: bool,
     pub default_color_index: usize,
     pub default_line_width: f64,
+    pub default_font_size: f64,
     pub default_text_capsule: bool,
     pub color_copy_format: ColorCopyFormat,
+    pub capture_include_cursor: bool,
+    pub delay_seconds: f64,
+    pub paste_file_paths_enabled: bool,
 
     pub export_image_format: CaptureExportFormat,
     pub export_at_1x: bool,
     pub terminal_paste_adapt_enabled: bool,
     pub filename_template: String,
     pub last_save_directory: Option<String>,
+    /// Last successful snip rect in virtual-desktop logical coords `[x, y, w, h]`.
+    pub last_snip_rect: Option<[f64; 4]>,
+    pub pin_groups: Vec<String>,
+    pub active_pin_group: String,
 
     pub capture_corner_radius_pt: f64,
     pub backdrop_style: BackdropStyle,
@@ -94,19 +107,28 @@ impl Default for AppConfig {
 
             hotkeys_enabled: true,
             custom_canvas_keys: HashMap::new(),
+            global_hotkeys: crate::global_hotkeys::GlobalHotkeyAction::default_map(),
+            snipaste_key_compat: false,
 
             auto_snap_enabled: true,
             show_shortcut_tips: true,
             default_color_index: 0,
             default_line_width: 3.0,
+            default_font_size: 18.0,
             default_text_capsule: false,
             color_copy_format: ColorCopyFormat::Hex,
+            capture_include_cursor: false,
+            delay_seconds: 3.0,
+            paste_file_paths_enabled: true,
 
             export_image_format: CaptureExportFormat::Png,
             export_at_1x: false,
             terminal_paste_adapt_enabled: true,
             filename_template: SaveFilenameTemplate::DEFAULT_TEMPLATE.to_owned(),
             last_save_directory: None,
+            last_snip_rect: None,
+            pin_groups: vec!["默认分组".to_owned()],
+            active_pin_group: "默认分组".to_owned(),
 
             capture_corner_radius_pt: 0.0,
             backdrop_style: BackdropStyle::None,
@@ -134,6 +156,20 @@ impl AppConfig {
     pub fn sanitized(mut self) -> Self {
         self.default_color_index = self.default_color_index.min(5);
         self.default_line_width = self.default_line_width.clamp(1.0, 18.0);
+        self.default_font_size = self.default_font_size.clamp(10.0, 96.0);
+        self.delay_seconds = self.delay_seconds.clamp(0.0, 30.0);
+        if self.pin_groups.is_empty() {
+            self.pin_groups = vec!["默认分组".to_owned()];
+        }
+        self.pin_groups.dedup();
+        if !self.pin_groups.contains(&self.active_pin_group) {
+            self.active_pin_group = self.pin_groups[0].clone();
+        }
+        if let Some(r) = self.last_snip_rect {
+            if r[2] < 1.0 || r[3] < 1.0 || !r.iter().all(|v| v.is_finite()) {
+                self.last_snip_rect = None;
+            }
+        }
         self.capture_corner_radius_pt = self.capture_corner_radius_pt.clamp(0.0, 48.0);
         self.pin_glow_strength = self.pin_glow_strength.clamp(0.0, 1.0);
         self.toast_duration_seconds = ToastDurationPolicy::clamped(self.toast_duration_seconds);
@@ -147,5 +183,16 @@ impl AppConfig {
         }
         self.ocr_auto_open_policy = self.ocr_auto_open_policy.sanitized();
         self
+    }
+
+    /// Effective hotkey for an action. An explicit `""` in `global_hotkeys` means
+    /// the user cleared that binding (unbound); a missing key uses the default.
+    pub fn global_hotkey(&self, action: crate::global_hotkeys::GlobalHotkeyAction) -> String {
+        match self.global_hotkeys.get(action.key_id()) {
+            Some(s) if s.trim().is_empty() => String::new(),
+            Some(s) => crate::global_hotkeys::normalize_hotkey(s)
+                .unwrap_or_else(|| action.default_hotkey().to_owned()),
+            None => action.default_hotkey().to_owned(),
+        }
     }
 }

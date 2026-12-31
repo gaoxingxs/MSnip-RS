@@ -156,6 +156,7 @@ pub fn draw_capture_surface(cr: &cairo::Context, dc: &mut DrawContext<'_>, w: f6
                 let _ = cr.stroke();
                 let _ = cr.restore();
             }
+            if dc.session.inline_text.as_ref().map(|i| i.index) != Some(sel_idx) {
             for hp in ann.editable_handles() {
                 let p = to_widget(hp.point);
                 set_source_token(cr, pal.handle_fill);
@@ -165,6 +166,7 @@ pub fn draw_capture_surface(cr: &cairo::Context, dc: &mut DrawContext<'_>, w: f6
                 cr.set_line_width(1.5);
                 cr.arc(p.x, p.y, 4.5, 0.0, std::f64::consts::TAU);
                 let _ = cr.stroke();
+            }
             }
         }
 
@@ -238,9 +240,11 @@ pub fn draw_capture_surface(cr: &cairo::Context, dc: &mut DrawContext<'_>, w: f6
         }
     }
 
-    // 9) 15×7 crisp pixel Magnifier Loupe (shown before locking selection or in eyedropper mode)
-    let show_loupe = dc.session.magnifier_enabled
-        && (dc.session.selection.is_none() || dc.session.eyedropper_active);
+    // 9) Magnifier Loupe: before selection (default on), eyedropper mode, or whenever
+    //    Alt is held (Snipaste: hold Alt to summon magnifier at any moment).
+    let show_loupe = dc.session.alt_held
+        || dc.session.eyedropper_active
+        || (dc.session.magnifier_enabled && dc.session.selection.is_none());
     if show_loupe && let Some(mp) = dc.mouse_pos {
         draw_magnifier_loupe(cr, dc.session, screen, mp, w, h, win_rect, sx, sy);
     }
@@ -283,11 +287,12 @@ fn draw_wysiwyg_annotations_overlay(
             return;
         };
         let sampler = session.desktop.sampler(render_scale);
+        let skip_inline = session.inline_text.as_ref().map(|i| i.index);
         msnip_render::draw_annotations(
             &mut pm.as_mut(),
             session.doc.objects(),
             session.draft.as_ref(),
-            None,
+            skip_inline,
             Some(&sampler),
             Point::new(vis.x, vis.y),
             render_scale,
@@ -379,7 +384,7 @@ fn draw_magnifier_loupe(
     let cols = 15i32;
     let rows = 7i32;
     let lw = cols as f64 * cell;
-    let lh = rows as f64 * cell + 28.0;
+    let lh = rows as f64 * cell + 42.0;
     let lx = if mx + 20.0 + lw <= w - 8.0 {
         mx + 20.0
     } else {
@@ -429,8 +434,11 @@ fn draw_magnifier_loupe(
     let color_str = session.color_format.format(r, g, b);
     set_source_token(cr, pal.hud_fg);
     cr.set_font_size(10.5);
-    cr.move_to(lx + 6.0, ly + rows as f64 * cell + 18.0);
+    cr.move_to(lx + 6.0, ly + rows as f64 * cell + 17.0);
     let _ = cr.show_text(&format!("{color_str}  ({cx},{cy})"));
+    cr.set_font_size(8.5);
+    cr.move_to(lx + 5.0, ly + rows as f64 * cell + 31.0);
+    let _ = cr.show_text("Shift 切格式 · C 复制色值");
 }
 
 fn cairo_rounded_rect(cr: &cairo::Context, rect: Rect, radius: f64) {

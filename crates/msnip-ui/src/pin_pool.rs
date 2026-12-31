@@ -120,6 +120,10 @@ pub struct PinItem {
     /// Optional global logical position (top-left of the pin image) where the
     /// pin should open. `None`: cascade near the primary monitor's top-left.
     pub position: Option<(f64, f64)>,
+    /// Pin group name (Snipaste image groups).
+    pub group: String,
+    pub thumbnail_mode: bool,
+    pub pre_thumb_zoom: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -173,6 +177,9 @@ pub struct PinPoolStore {
     closed_stack: RwLock<Vec<PinItem>>,
     pool_rev: AtomicU64,
     bar_hovered: RwLock<Vec<bool>>,
+    groups: RwLock<Vec<String>>,
+    active_group: RwLock<String>,
+    prev_group: RwLock<String>,
 }
 
 impl PinPoolStore {
@@ -182,7 +189,36 @@ impl PinPoolStore {
             closed_stack: RwLock::new(Vec::new()),
             pool_rev: AtomicU64::new(1),
             bar_hovered: RwLock::new(Vec::new()),
+            groups: RwLock::new(vec!["默认分组".to_owned()]),
+            active_group: RwLock::new("默认分组".to_owned()),
+            prev_group: RwLock::new("默认分组".to_owned()),
         }
+    }
+
+    fn load_groups_from_config(&self) {
+        let cfg = msnip_platform::ConfigStore::global().snapshot();
+        let groups = if cfg.pin_groups.is_empty() {
+            vec!["默认分组".to_owned()]
+        } else {
+            cfg.pin_groups
+        };
+        let active = if groups.contains(&cfg.active_pin_group) {
+            cfg.active_pin_group
+        } else {
+            groups[0].clone()
+        };
+        *self.groups.write().unwrap_or_else(|e| e.into_inner()) = groups;
+        *self.active_group.write().unwrap_or_else(|e| e.into_inner()) = active.clone();
+        *self.prev_group.write().unwrap_or_else(|e| e.into_inner()) = active;
+    }
+
+    fn persist_groups(&self) {
+        let groups = self.groups();
+        let active = self.active_group_name();
+        let _ = msnip_platform::ConfigStore::global().update(|c| {
+            c.pin_groups = groups;
+            c.active_pin_group = active;
+        });
     }
 
     #[cfg(test)]
@@ -192,7 +228,11 @@ impl PinPoolStore {
 
     pub fn global() -> &'static Self {
         static INSTANCE: OnceLock<PinPoolStore> = OnceLock::new();
-        INSTANCE.get_or_init(Self::empty)
+        INSTANCE.get_or_init(|| {
+            let p = Self::empty();
+            p.load_groups_from_config();
+            p
+        })
     }
 
     pub fn set_bar_hovered(&self, slot: usize, hovered: bool) {
@@ -284,6 +324,7 @@ impl PinPoolStore {
     }
 
     pub fn slot_summary(&self, slot: usize) -> PinSlotSummary {
+        let active_g = self.active_group_name();
         let guard = self.slots.read().unwrap_or_else(|e| e.into_inner());
         let Some(Some(item)) = guard.get(slot) else {
             return PinSlotSummary::default();
@@ -311,7 +352,7 @@ impl PinPoolStore {
             (canvas_w, canvas_h, true)
         };
         PinSlotSummary {
-            open: true,
+            open: item.group == active_g,
             id: item.id,
             revision: item.revision,
             size_rev: item.size_rev,
@@ -373,9 +414,19 @@ impl PinPoolStore {
             ghost_mode: false,
             title,
             position,
+            group: self.active_group_name(),
+            thumbnail_mode: false,
+            pre_thumb_zoom: initial_zoom.clamp(PIN_MIN_ZOOM, PIN_MAX_ZOOM),
         };
         let slot = self.insert_item(item);
         (slot, self.bump())
+    }
+
+    /// Renders HTML markup into a rich-text pin card and mounts it as a new pin.
+    pub fn add_pin_from_html(&self, html: &str, glow: f64) -> Option<(usize, u64, String)> {
+        let card = msnip_render::render_html_pin_card(html, 2.0)?;
+        let (slot, rev) = self.add_pin(card, "HTML 富文本贴图".into(), glow);
+        Some((slot, rev, "已生成 HTML 富文本贴图".into()))
     }
 
     /// Creates a color swatch pin (`#RRGGBB` / `rgb(...)`) or sticky-note text pin.
@@ -477,6 +528,11 @@ impl PinPoolStore {
             .unwrap_or_else(|e| e.into_inner())
             .pop()?;
         let title = item.title.clone();
+        let target_group = item.group.clone();
+        // Switch to the pin's group so the restored window is immediately visible.
+        if self.groups().contains(&target_group) {
+            self.set_active_group_internal(&target_group);
+        }
         let slot = self.insert_item(item);
         let rev = self.bump();
         Some((slot, rev, format!("已恢复贴图「{title}」")))
@@ -579,6 +635,253 @@ impl PinPoolStore {
                 item.revision = item.revision.wrapping_add(1);
             }
         }
+    }
+
+    /// Destroys a pin permanently (Shift+Esc / context menu 销毁): neither shown
+    /// nor pushed into the recoverable `closed_stack` (also purges same-id items
+    /// from `closed_stack`). Pasting clipboard content later still makes a fresh pin.
+    pub fn destroy_slot(&self, slot: usize) -> u64 {
+        crate::pin_edit::PinEditStore::global().cancel_for_slot_in(self, slot);
+        self.set_bar_hovered(slot, false);
+        let removed_id = {
+            let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get_mut(slot)
+                .and_then(Option::take)
+                .map(|item| item.id)
+        };
+        if let Some(id) = removed_id {
+            let mut closed = self.closed_stack.write().unwrap_or_else(|e| e.into_inner());
+            closed.retain(|item| item.id != id);
+        }
+        self.bump()
+    }
+
+    /// Permanently destroys all pins in the closed recovery stack (`清空已关闭贴图`).
+    pub fn purge_closed_stack(&self) -> u64 {
+        self.closed_stack
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.bump()
+    }
+
+    pub fn rotate_ccw90(&self, slot: usize) -> u64 {
+        if crate::pin_edit::PinEditStore::global().is_editing_slot_in(self, slot) {
+            return self.revision();
+        }
+        let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(item)) = guard.get_mut(slot) {
+            item.image = Arc::new(item.image.rotate_ccw90());
+            item.revision = item.revision.wrapping_add(1);
+            item.size_rev = item.size_rev.wrapping_add(1);
+        }
+        drop(guard);
+        self.bump()
+    }
+
+    pub fn flip_vertical(&self, slot: usize) -> u64 {
+        if crate::pin_edit::PinEditStore::global().is_editing_slot_in(self, slot) {
+            return self.revision();
+        }
+        let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(item)) = guard.get_mut(slot) {
+            item.image = Arc::new(item.image.flip_vertical());
+            item.revision = item.revision.wrapping_add(1);
+        }
+        drop(guard);
+        self.bump()
+    }
+
+    /// Snipaste Shift+Double-click thumbnail mode toggle.
+    pub fn toggle_thumbnail(&self, slot: usize) -> u64 {
+        let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(item)) = guard.get_mut(slot) {
+            if item.thumbnail_mode {
+                item.zoom = item.pre_thumb_zoom.clamp(PIN_MIN_ZOOM, PIN_MAX_ZOOM);
+                item.thumbnail_mode = false;
+            } else {
+                item.pre_thumb_zoom = item.zoom;
+                let s = item.image.scale_factor.max(1.0);
+                let longest_pt = (item.image.width.max(1) as f64 / s)
+                    .max(item.image.height.max(1) as f64 / s);
+                let thumb_zoom = (150.0 / longest_pt.max(1.0)).clamp(PIN_MIN_ZOOM, 1.0);
+                item.zoom = thumb_zoom;
+                item.thumbnail_mode = true;
+            }
+            item.revision = item.revision.wrapping_add(1);
+            item.size_rev = item.size_rev.wrapping_add(1);
+        }
+        drop(guard);
+        self.bump()
+    }
+
+    /// Snipaste middle-click on pin: reset to 100% size and 100% opacity.
+    pub fn reset_size_and_opacity(&self, slot: usize) -> u64 {
+        let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(item)) = guard.get_mut(slot) {
+            item.zoom = 1.0;
+            item.opacity = 1.0;
+            item.thumbnail_mode = false;
+            item.revision = item.revision.wrapping_add(1);
+            item.size_rev = item.size_rev.wrapping_add(1);
+        }
+        drop(guard);
+        self.bump()
+    }
+
+    pub fn set_opacity(&self, slot: usize, opacity: f64) -> u64 {
+        let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(item)) = guard.get_mut(slot) {
+            item.opacity = opacity.clamp(0.20, 1.0);
+            item.revision = item.revision.wrapping_add(1);
+        }
+        drop(guard);
+        self.bump()
+    }
+
+    // ------------------------------------------------------------------
+    // Image groups (Snipaste `create-group`, `switch-group`, `toggle-images` per group).
+    // ------------------------------------------------------------------
+
+    pub fn groups(&self) -> Vec<String> {
+        self.groups
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn active_group_name(&self) -> String {
+        self.active_group
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_active_group_internal(&self, name: &str) {
+        let cur = self.active_group_name();
+        if cur == name {
+            return;
+        }
+        *self.prev_group.write().unwrap_or_else(|e| e.into_inner()) = cur;
+        *self.active_group.write().unwrap_or_else(|e| e.into_inner()) = name.to_owned();
+        self.persist_groups();
+    }
+
+    pub fn is_slot_in_active_group(&self, slot: usize) -> bool {
+        let active_g = self.active_group_name();
+        self.slots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(slot)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|item| item.group == active_g)
+    }
+
+    pub fn create_group(&self, name: Option<String>) -> (u64, String) {
+        let mut groups = self.groups();
+        let group_name = match name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+            Some(n) => n,
+            None => {
+                let mut idx = groups.len() + 1;
+                while groups.contains(&format!("分组 {idx}")) {
+                    idx += 1;
+                }
+                format!("分组 {idx}")
+            }
+        };
+        if !groups.contains(&group_name) {
+            groups.push(group_name.clone());
+            *self.groups.write().unwrap_or_else(|e| e.into_inner()) = groups;
+        }
+        self.set_active_group_internal(&group_name);
+        self.persist_groups();
+        let rev = self.bump();
+        (rev, format!("已切换到贴图分组「{group_name}」"))
+    }
+
+    pub fn switch_group(&self, name: Option<&str>) -> (u64, String) {
+        let groups = self.groups();
+        if groups.is_empty() {
+            return (self.bump(), "暂无贴图分组".to_owned());
+        }
+        let target = match name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => match groups.iter().find(|g| g.as_str() == n).cloned() {
+                Some(g) => g,
+                None => {
+                    return (self.bump(), format!("分组「{n}」不存在（现有：{}）", groups.join("、")));
+                }
+            },
+            None => {
+                let cur = self.active_group_name();
+                let pos = groups.iter().position(|g| g == &cur).unwrap_or(0);
+                groups[(pos + 1) % groups.len()].clone()
+            }
+        };
+        self.set_active_group_internal(&target);
+        self.persist_groups();
+        let rev = self.bump();
+        (rev, format!("已切换到贴图分组「{target}」"))
+    }
+
+    pub fn switch_group_prev(&self) -> (u64, String) {
+        let prev = self
+            .prev_group
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let groups = self.groups();
+        if prev.is_empty() || !groups.contains(&prev) {
+            return self.switch_group(None);
+        }
+        self.set_active_group_internal(&prev);
+        self.persist_groups();
+        let rev = self.bump();
+        (rev, format!("已切换到贴图分组「{prev}」"))
+    }
+
+    pub fn switch_group_to(&self, name: &str) -> (u64, String) {
+        self.switch_group(Some(name))
+    }
+
+    pub fn assign_slot_group(&self, slot: usize, group: &str) -> u64 {
+        let group = group.trim();
+        if group.is_empty() {
+            return self.revision();
+        }
+        let mut groups = self.groups();
+        if !groups.contains(&group.to_owned()) {
+            groups.push(group.to_owned());
+            *self.groups.write().unwrap_or_else(|e| e.into_inner()) = groups;
+        }
+        let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(item)) = guard.get_mut(slot) {
+            item.group = group.to_owned();
+        }
+        drop(guard);
+        self.persist_groups();
+        self.bump()
+    }
+
+    /// Clears (closes, recoverably) every open pin belonging to the current group.
+    pub fn empty_current_group(&self) -> u64 {
+        let active_g = self.active_group_name();
+        crate::pin_edit::PinEditStore::global().cancel();
+        let removed: Vec<PinItem> = {
+            let mut guard = self.slots.write().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for s in guard.iter_mut() {
+                let matches = s.as_ref().is_some_and(|item| item.group == active_g);
+                if matches {
+                    if let Some(item) = s.take() {
+                        out.push(item);
+                    }
+                }
+            }
+            out
+        };
+        self.push_closed_items(removed);
+        self.bump()
     }
 
     pub fn reset_zoom(&self, slot: usize) -> u64 {
@@ -751,6 +1054,13 @@ pub fn pin_window_slot(
         .open(move || !pins_hidden.get() && summary().open)
         .on_open_change(move |e| {
             if e.open || pins_hidden.get() {
+                return;
+            }
+            // Group-switch / group-hide unmounts windows via `.open` without closing
+            // them in the pool: never push group-hidden pins into `closed_stack`.
+            if !PinPoolStore::global().is_slot_in_active_group(slot)
+                || PinPoolStore::global().slot_item(slot).is_none()
+            {
                 return;
             }
             // A pin is a persistent floating document, never an ephemeral panel:
@@ -1484,5 +1794,53 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(pool.passthrough_count(), 0);
         assert!(!pool.slot_item(b).unwrap().ghost_mode);
+    }
+
+    #[test]
+    fn destroy_bypasses_recovery_and_thumbnail_toggles_and_flip_vertical_works() {
+        let pool = PinPoolStore::test_pool();
+        let (iw, ih) = (4usize, 2usize);
+        let mut rgba = Vec::with_capacity(iw * ih * 4);
+        for y in 0..ih {
+            for x in 0..iw {
+                rgba.extend_from_slice(&[if y == 0 { 255 } else { 0 }, 0, x as u8 * 10, 255]);
+            }
+        }
+        let img = RgbaImage { width: iw, height: ih, scale_factor: 1.0, rgba };
+        let (slot, _) = pool.add_pin(img, "t".into(), 0.4);
+
+        pool.close_slot(slot);
+        assert_eq!(pool.closed_count(), 1);
+        let (restored, _, _) = pool.restore_last_closed().unwrap();
+        assert_eq!(pool.closed_count(), 0);
+        assert!(pool.slot_item(restored).is_some());
+
+        // Flip vertical swaps top/bottom rows.
+        pool.flip_vertical(restored);
+        let flipped = pool.slot_item(restored).unwrap();
+        assert_eq!(flipped.image.rgba[0], 0, "top-left became original bottom-left");
+
+        // Thumbnail mode on a 400x300 image shrinks zoom and restores it.
+        let big = RgbaImage {
+            width: 400,
+            height: 300,
+            scale_factor: 1.0,
+            rgba: vec![80u8; 400 * 300 * 4],
+        };
+        let (bslot, _) = pool.add_pin(big, "big".into(), 0.4);
+        let z0 = pool.slot_item(bslot).unwrap().zoom;
+        pool.toggle_thumbnail(bslot);
+        let z_thumb = pool.slot_item(bslot).unwrap().zoom;
+        assert!(z_thumb < z0, "thumbnail zoom {z_thumb} must be smaller than {z0}");
+        pool.toggle_thumbnail(bslot);
+        assert!((pool.slot_item(bslot).unwrap().zoom - z0).abs() < 1e-6);
+
+        // Destroy removes pin AND does NOT add to recoverable closed stack.
+        pool.close_slot(restored);
+        assert_eq!(pool.closed_count(), 1);
+        let (back, _, _) = pool.restore_last_closed().unwrap();
+        pool.destroy_slot(back);
+        assert!(pool.slot_item(back).is_none());
+        assert_eq!(pool.closed_count(), 0, "destroyed pin must NOT be recoverable");
     }
 }

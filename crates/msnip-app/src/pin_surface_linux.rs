@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use msnip_platform::CaptureHistoryRing;
 use msnip_render::RgbaImage;
-use msnip_ui::PinPoolStore;
+use msnip_ui::{PinEditStore, PinPoolStore};
 use nsh_core::JsonValue;
 use nsh_platform_linux::{
     ComponentContext, NativeComponent,
@@ -127,6 +127,8 @@ pub(crate) struct PinSurfaceState {
     hovered: bool,
     focused: bool,
     cursor_name: &'static str,
+    pointer_widget: Option<(f64, f64)>,
+    alt_held: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -198,6 +200,8 @@ impl LinuxPinSurface {
             hovered: false,
             focused: false,
             cursor_name: "grab",
+            pointer_widget: None,
+            alt_held: false,
         }));
 
         // Ensure enclosing pin window is frameless, resizable, and sized to its image immediately
@@ -235,7 +239,14 @@ impl LinuxPinSurface {
                         let state = Rc::clone(&state);
                         let area_weak = area_weak.clone();
                         win.connect_is_active_notify(move |win| {
-                            state.borrow_mut().focused = win.is_active();
+                            let active = win.is_active();
+                            {
+                                let mut st = state.borrow_mut();
+                                st.focused = active;
+                                if !active {
+                                    st.alt_held = false;
+                                }
+                            }
                             if let Some(a) = area_weak.upgrade() {
                                 a.queue_draw();
                             }
@@ -322,7 +333,18 @@ impl LinuxPinSurface {
                 area.grab_focus();
                 if n_press == 2 {
                     press_drag.borrow_mut().take();
-                    ctx_c.emit("close", serde_json::json!({}));
+                    let shift = gesture
+                        .current_event_state()
+                        .contains(gdk::ModifierType::SHIFT_MASK);
+                    if shift {
+                        // Snipaste: Shift + Double click toggles thumbnail mode.
+                        PinPoolStore::global().toggle_thumbnail(slot);
+                        let s = PinPoolStore::global().slot_summary(slot);
+                        apply_pin_window_size(&area, &state, s.width_pt, s.height_pt);
+                        ctx_c.emit("sync", serde_json::json!({}));
+                    } else {
+                        ctx_c.emit("close", serde_json::json!({}));
+                    }
                     gesture.set_state(gtk::EventSequenceState::Claimed);
                     return;
                 }
@@ -364,6 +386,56 @@ impl LinuxPinSurface {
         }
         area.add_controller(click);
 
+        // Middle-click on pin: reset to 100% size & 100% opacity (Snipaste default).
+        let mclick = gtk::GestureClick::new();
+        mclick.set_button(2);
+        {
+            let state = Rc::clone(&state);
+            let ctx_mc = ctx.clone();
+            let area_weak = area.downgrade();
+            mclick.connect_pressed(move |gesture, _, _, _| {
+                let slot = state.borrow().slot;
+                if msnip_ui::PinEditStore::global().is_editing_slot(slot) {
+                    gesture.set_state(gtk::EventSequenceState::Denied);
+                    return;
+                }
+                if PinPoolStore::global().is_bar_hovered(slot) {
+                    gesture.set_state(gtk::EventSequenceState::Denied);
+                    return;
+                }
+                PinPoolStore::global().reset_size_and_opacity(slot);
+                if let Some(area) = area_weak.upgrade() {
+                    let s = PinPoolStore::global().slot_summary(slot);
+                    apply_pin_window_size(&area, &state, s.width_pt, s.height_pt);
+                    area.queue_draw();
+                }
+                ctx_mc.emit("sync", serde_json::json!({}));
+                ctx_mc.emit("toast", serde_json::json!({ "text": "已重置为 100% 大小与 100% 不透明度" }));
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            });
+        }
+        area.add_controller(mclick);
+
+        // Right-click context menu (native GTK popover): edit, copy, groups, close/destroy.
+        let rclick_pin = gtk::GestureClick::new();
+        rclick_pin.set_button(3);
+        {
+            let state = Rc::clone(&state);
+            let ctx_rc = ctx.clone();
+            let area_weak = area.downgrade();
+            rclick_pin.connect_pressed(move |gesture, _, x, y| {
+                let slot = state.borrow().slot;
+                if PinPoolStore::global().is_bar_hovered(slot) {
+                    gesture.set_state(gtk::EventSequenceState::Denied);
+                    return;
+                }
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                let Some(area) = area_weak.upgrade() else { return };
+                show_pin_context_menu(&area, slot, x, y, &state, &ctx_rc);
+            });
+        }
+        area.add_controller(rclick_pin);
+
         // Scroll zoom (immediately resizes pin window!) + Ctrl+Scroll opacity
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         {
@@ -403,13 +475,14 @@ impl LinuxPinSurface {
         }
         area.add_controller(scroll);
 
-        // Pin keyboard shortcuts: Esc close, R rotate, H flip, Ctrl+C copy, 0 reset zoom
+        // Pin keyboard shortcuts (window Capture phase so hover pill never breaks keys).
         let key_ctrl = gtk::EventControllerKey::new();
+        key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
         {
             let state = Rc::clone(&state);
             let ctx_k = ctx.clone();
             let area_weak = area.downgrade();
-            key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            key_ctrl.connect_key_pressed(move |_, key, keycode, mods| {
                 let slot = state.borrow().slot;
                 if msnip_ui::PinEditStore::global().is_editing_slot(slot) {
                     if let Some(area) = area_weak.upgrade() {
@@ -419,34 +492,144 @@ impl LinuxPinSurface {
                 }
                 let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
                 let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+                let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
                 let super_key = mods.contains(gdk::ModifierType::SUPER_MASK);
-                // Never swallow global shortcuts (Alt+P, Alt+Shift+P, etc.) or OS chords.
-                if alt || super_key {
+
+                if key == gdk::Key::Alt_L || key == gdk::Key::Alt_R || keycode == 64 || keycode == 108 {
+                    state.borrow_mut().alt_held = true;
+                    if let Some(a) = area_weak.upgrade() {
+                        a.queue_draw();
+                    }
+                    return glib::Propagation::Stop;
+                }
+                if super_key {
                     return glib::Propagation::Proceed;
                 }
-                if key == gdk::Key::Escape {
+                if key == gdk::Key::Escape || keycode == 9 {
                     if ctrl {
                         return glib::Propagation::Proceed;
+                    }
+                    if shift {
+                        PinPoolStore::global().destroy_slot(slot);
+                        ctx_k.emit("toast", serde_json::json!({ "text": "已销毁该贴图（不可通过粘贴恢复）" }));
                     }
                     ctx_k.emit("close", serde_json::json!({}));
                     return glib::Propagation::Stop;
                 }
-                if let Some(ch) = key.to_unicode().map(|c| c.to_ascii_lowercase()) {
-                    if ctrl && ch == 'c' {
-                        match PinPoolStore::global().copy_slot(slot) {
+
+                let phys = msnip_core::global_hotkeys::physical_char_from_keycode(keycode)
+                    .or_else(|| key.to_unicode().map(|c| c.to_ascii_lowercase()));
+
+                if ctrl {
+                    match phys {
+                        Some('w') => ctx_k.emit("close", serde_json::json!({})),
+                        Some('c') => match PinPoolStore::global().copy_slot(slot) {
                             Ok(m) => ctx_k.emit("toast", serde_json::json!({ "text": m })),
                             Err(e) => ctx_k.emit("toast", serde_json::json!({ "text": e })),
+                        },
+                        Some('s') => match PinPoolStore::global().save_slot(slot) {
+                            Ok(m) => ctx_k.emit("toast", serde_json::json!({ "text": m })),
+                            Err(e) => ctx_k.emit("toast", serde_json::json!({ "text": e })),
+                        },
+                        Some('=') => {
+                            PinPoolStore::global().adjust_opacity(slot, 0.06);
+                            ctx_k.emit("sync", serde_json::json!({}));
+                            if let Some(a) = area_weak.upgrade() { a.queue_draw(); }
+                        }
+                        Some('-') => {
+                            PinPoolStore::global().adjust_opacity(slot, -0.06);
+                            ctx_k.emit("sync", serde_json::json!({}));
+                            if let Some(a) = area_weak.upgrade() { a.queue_draw(); }
+                        }
+                        Some('v') => {
+                            replace_pin_image_from_clipboard(slot, &ctx_k);
+                        }
+                        _ => return glib::Propagation::Proceed,
+                    }
+                    return glib::Propagation::Stop;
+                }
+
+                if phys == Some('c') {
+                    if let Some(area) = area_weak.upgrade() {
+                        copy_pin_color_at_pointer(&area, slot, &state, &ctx_k);
+                    }
+                    return glib::Propagation::Stop;
+                }
+
+                // Plain arrow keys nudge the image window by 1 pixel (Snipaste).
+                if !ctrl && !alt && !super_key {
+                    let delta: Option<(f64, f64)> = match key {
+                        k if k == gdk::Key::Left || k == gdk::Key::KP_Left || keycode == 113 => Some((-1.0, 0.0)),
+                        k if k == gdk::Key::Right || k == gdk::Key::KP_Right || keycode == 114 => Some((1.0, 0.0)),
+                        k if k == gdk::Key::Up || k == gdk::Key::KP_Up || keycode == 111 => Some((0.0, -1.0)),
+                        k if k == gdk::Key::Down || k == gdk::Key::KP_Down || keycode == 116 => Some((0.0, 1.0)),
+                        _ => None,
+                    };
+                    if let Some((dx, dy)) = delta {
+                        if let Some(area) = area_weak.upgrade() {
+                            let pos = state.borrow().win_pos;
+                            let s = PinPoolStore::global().slot_summary(slot);
+                            let (w, h) = (s.width_pt as f64, s.height_pt as f64);
+                            apply_layer_pin_geometry(
+                                &area,
+                                &state,
+                                (pos.0 + dx, pos.1 + dy),
+                                (w, h),
+                            );
+                            area.queue_draw();
                         }
                         return glib::Propagation::Stop;
                     }
-                    if ctrl {
-                        return glib::Propagation::Proceed;
+                }
+
+                if alt {
+                    return glib::Propagation::Proceed;
+                }
+
+                let mut size_changed = false;
+                match phys {
+                    Some('1') => {
+                        PinPoolStore::global().rotate_cw90(slot);
+                        size_changed = true;
                     }
-                    if ch == 'e' {
+                    Some('2') => {
+                        PinPoolStore::global().rotate_ccw90(slot);
+                        size_changed = true;
+                    }
+                    Some('3') => {
+                        PinPoolStore::global().flip_horizontal(slot);
+                    }
+                    Some('4') => {
+                        PinPoolStore::global().flip_vertical(slot);
+                    }
+                    Some('=') => {
+                        PinPoolStore::global().adjust_zoom_factor(slot, 1.12);
+                        size_changed = true;
+                    }
+                    Some('-') => {
+                        PinPoolStore::global().adjust_zoom_factor(slot, 1.0 / 1.12);
+                        size_changed = true;
+                    }
+                    Some('0') => {
+                        PinPoolStore::global().reset_zoom(slot);
+                        size_changed = true;
+                    }
+                    Some('e') => {
                         ctx_k.emit("startEdit", serde_json::json!({}));
                         return glib::Propagation::Stop;
                     }
-                    if ch == 'p' {
+                    Some('r') => {
+                        if shift {
+                            PinPoolStore::global().rotate_ccw90(slot);
+                        } else {
+                            PinPoolStore::global().rotate_cw90(slot);
+                        }
+                        size_changed = true;
+                    }
+                    Some('h') => {
+                        PinPoolStore::global().flip_horizontal(slot);
+                    }
+                    Some('p') => {
                         let now_on = PinPoolStore::global()
                             .slot_item(slot)
                             .is_some_and(|p| p.ghost_mode);
@@ -464,36 +647,47 @@ impl LinuxPinSurface {
                         );
                         return glib::Propagation::Stop;
                     }
-                    match ch {
-                        'r' => {
-                            PinPoolStore::global().rotate_cw90(slot);
-                            if let Some(area) = area_weak.upgrade() {
-                                let s = PinPoolStore::global().slot_summary(slot);
-                                apply_pin_window_size(&area, &state, s.width_pt, s.height_pt);
-                            }
-                            ctx_k.emit("sync", serde_json::json!({}));
-                            return glib::Propagation::Stop;
-                        }
-                        'h' => {
-                            PinPoolStore::global().flip_horizontal(slot);
-                            ctx_k.emit("sync", serde_json::json!({}));
-                            return glib::Propagation::Stop;
-                        }
-                        '0' => {
-                            PinPoolStore::global().reset_zoom(slot);
-                            if let Some(area) = area_weak.upgrade() {
-                                let s = PinPoolStore::global().slot_summary(slot);
-                                apply_pin_window_size(&area, &state, s.width_pt, s.height_pt);
-                            }
-                            ctx_k.emit("sync", serde_json::json!({}));
-                            return glib::Propagation::Stop;
-                        }
-                        _ => {}
+                    _ => {}
+                }
+                if phys == Some(' ') || key == gdk::Key::space {
+                    // Space toggles paint bar (start edit / exit edit).
+                    if PinEditStore::global().is_editing_slot(slot) {
+                        PinEditStore::global().cancel();
+                        ctx_k.emit("sync", serde_json::json!({}));
+                    } else {
+                        ctx_k.emit("startEdit", serde_json::json!({}));
                     }
+                    return glib::Propagation::Stop;
+                }
+                if matches!(phys, Some('1' | '2' | '3' | '4' | '=' | '-' | '0' | 'r' | 'h')) {
+                    if size_changed {
+                        if let Some(area) = area_weak.upgrade() {
+                            let s = PinPoolStore::global().slot_summary(slot);
+                            apply_pin_window_size(&area, &state, s.width_pt, s.height_pt);
+                            area.queue_draw();
+                        }
+                    }
+                    ctx_k.emit("sync", serde_json::json!({}));
+                    return glib::Propagation::Stop;
                 }
                 glib::Propagation::Proceed
             });
         }
+        {
+            let state = Rc::clone(&state);
+            let area_weak = area.downgrade();
+            key_ctrl.connect_key_released(move |_, key, keycode, _mods| {
+                if key == gdk::Key::Alt_L || key == gdk::Key::Alt_R || keycode == 64 || keycode == 108 {
+                    state.borrow_mut().alt_held = false;
+                    if let Some(a) = area_weak.upgrade() {
+                        a.queue_draw();
+                    }
+                }
+            });
+        }
+        // Attach directly to `area` (not root GtkWindow) so NSH re-rooting from its
+        // temporary host window into the real pin GtkWindow never strands the controller.
+        area.set_focusable(true);
         area.add_controller(key_ctrl);
 
         // Drag-anywhere window move once the pointer crosses GTK's 4px threshold.
@@ -506,6 +700,7 @@ impl LinuxPinSurface {
             let press_drag = Rc::clone(&press_drag);
             let area_weak = area.downgrade();
             motion.connect_motion(move |_, x, y| {
+                state.borrow_mut().pointer_widget = Some((x, y));
                 let Some(area) = area_weak.upgrade() else {
                     return;
                 };
@@ -674,7 +869,7 @@ impl LinuxPinSurface {
                     st.size_ready = true;
                 }
 
-                let Some(surf) = st.cached_surface.clone() else {
+                let Some(mut surf) = st.cached_surface.clone() else {
                     return;
                 };
                 let pad = msnip_ui::pin_pool::PIN_GLOW_PADDING as f64;
@@ -821,6 +1016,13 @@ impl LinuxPinSurface {
                 }
                 let _ = cr.stroke();
                 let _ = cr.restore();
+
+                // Hold Alt -> pixel magnifier loupe + color format on pin (Snipaste).
+                if st.alt_held && !st.ghost_mode {
+                    if let Some((px, py)) = st.pointer_widget {
+                        draw_pin_loupe(cr, &mut surf, sw, sh, dx, dy, dw, dh, px, py, w, h);
+                    }
+                }
             });
         }
 
@@ -1411,6 +1613,330 @@ fn rgba_image_to_cairo(img: &RgbaImage) -> Option<cairo::ImageSurface> {
         }
     }
     Some(surf)
+}
+
+fn pin_image_widget_rect(area: &gtk::DrawingArea, state: &Rc<RefCell<PinSurfaceState>>) -> Option<(f64, f64, f64, f64)> {
+    let st = state.borrow();
+    let surf = st.cached_surface.as_ref()?;
+    let sw = surf.width().max(1) as f64;
+    let sh = surf.height().max(1) as f64;
+    let (dw, dh) = msnip_ui::pin_pool::pin_rendered_image_size(
+        sw as usize,
+        sh as usize,
+        st.image_scale,
+        st.zoom,
+    );
+    let w = area.width() as f64;
+    let h = area.height() as f64;
+    Some(((w - dw) * 0.5, (h - dh) * 0.5, dw, dh))
+}
+
+fn pin_pixel_at_widget_point(
+    area: &gtk::DrawingArea,
+    state: &Rc<RefCell<PinSurfaceState>>,
+) -> Option<(usize, usize, usize, usize, f64, f64, f64, f64)> {
+    let (dx, dy, dw, dh) = pin_image_widget_rect(area, state)?;
+    let (px, py) = state.borrow().pointer_widget?;
+    if px < dx || py < dy || px >= dx + dw || py >= dy + dh {
+        return None;
+    }
+    let (sw, sh) = {
+        let st = state.borrow();
+        let surf = st.cached_surface.as_ref()?;
+        (surf.width().max(1) as usize, surf.height().max(1) as usize)
+    };
+    let ix = (((px - dx) / dw) * sw as f64).floor().clamp(0.0, (sw - 1) as f64) as usize;
+    let iy = (((py - dy) / dh) * sh as f64).floor().clamp(0.0, (sh - 1) as f64) as usize;
+    Some((ix, iy, sw, sh, dx, dy, dw, dh))
+}
+
+fn copy_pin_color_at_pointer(
+    area: &gtk::DrawingArea,
+    slot: usize,
+    state: &Rc<RefCell<PinSurfaceState>>,
+    ctx: &ComponentContext,
+) {
+    let Some((ix, iy, _sw, _sh, _, _, _, _)) = pin_pixel_at_widget_point(area, state) else {
+        ctx.emit("toast", serde_json::json!({ "text": "将鼠标移到贴图图像区域内再按 C 取色" }));
+        return;
+    };
+    let Some(item) = PinPoolStore::global().slot_item(slot) else {
+        return;
+    };
+    let off = (iy * item.image.width + ix) * 4;
+    if off + 3 >= item.image.rgba.len() {
+        return;
+    }
+    let (r, g, b) = (item.image.rgba[off], item.image.rgba[off + 1], item.image.rgba[off + 2]);
+    let fmt = msnip_platform::ConfigStore::global().snapshot().color_copy_format;
+    let color_str = fmt.format(r as i32, g as i32, b as i32);
+    match msnip_platform::write_text_clipboard(color_str.clone()) {
+        Ok(()) => ctx.emit(
+            "toast",
+            serde_json::json!({ "text": format!("已复制贴图色值 {color_str}") }),
+        ),
+        Err(e) => ctx.emit("toast", serde_json::json!({ "text": format!("复制色值失败: {e}") })),
+    }
+}
+
+fn replace_pin_image_from_clipboard(slot: usize, ctx: &ComponentContext) {
+    let expected_id = PinPoolStore::global().slot_item(slot).map(|p| p.id);
+    let Some(expected_id) = expected_id else { return };
+    let ctx_cb = ctx.clone();
+    msnip_platform::clipboard_read::read_clipboard_async(move |content| {
+        use msnip_platform::clipboard_read::ClipboardContent as CC;
+        let loaded = match content {
+            CC::ImageBytes(bytes) => msnip_render::decode_image_bytes_rgba(&bytes),
+            CC::ImageFiles(paths) => paths
+                .first()
+                .and_then(|p| msnip_render::decode_image_file_rgba(p)),
+            _ => None,
+        };
+        match loaded {
+            Some(img) => {
+                PinPoolStore::global().replace_slot_image(slot, img, expected_id);
+                ctx_cb.emit("sync", serde_json::json!({}));
+                ctx_cb.emit("toast", serde_json::json!({ "text": "已用剪贴板图片替换贴图" }));
+            }
+            None => {
+                ctx_cb.emit("toast", serde_json::json!({ "text": "剪贴板中没有可替换的图片" }));
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pin_loupe(
+    cr: &cairo::Context,
+    surf: &mut cairo::ImageSurface,
+    sw: f64,
+    sh: f64,
+    dx: f64,
+    dy: f64,
+    dw: f64,
+    dh: f64,
+    px: f64,
+    py: f64,
+    w: f64,
+    h: f64,
+) {
+    if px < dx || py < dy || px >= dx + dw || py >= dy + dh || sw <= 0.0 || sh <= 0.0 {
+        return;
+    }
+    let stride = surf.stride() as usize;
+    let Ok(data) = surf.data() else { return };
+    let cx_px = ((px - dx) / dw * sw).floor().clamp(0.0, sw - 1.0) as i32;
+    let cy_px = ((py - dy) / dh * sh).floor().clamp(0.0, sh - 1.0) as i32;
+
+    let cell = 10.0_f64;
+    let n = 11_i32;
+    let grid_w = cell * n as f64;
+    let box_w = grid_w + 8.0;
+    let box_h = grid_w + 30.0;
+    let bx = if px + 24.0 + box_w <= w - 6.0 {
+        px + 24.0
+    } else {
+        (px - 24.0 - box_w).max(6.0)
+    };
+    let by = if py + 24.0 + box_h <= h - 6.0 {
+        py + 24.0
+    } else {
+        (py - 24.0 - box_h).max(6.0)
+    };
+
+    let _ = cr.save();
+    pin_rounded_rect(cr, bx, by, box_w, box_h, 6.0);
+    cr.set_source_rgba(0.11, 0.12, 0.15, 0.96);
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.25);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+
+    let gx = bx + 4.0;
+    let gy = by + 4.0;
+    let sample = |ox: i32, oy: i32| -> (u8, u8, u8) {
+        let x = (cx_px + ox).clamp(0, sw as i32 - 1) as usize;
+        let y = (cy_px + oy).clamp(0, sh as i32 - 1) as usize;
+        let off = y * stride + x * 4;
+        if off + 3 >= data.len() {
+            return (0, 0, 0);
+        }
+        // Cairo ARGB32 premultiplied -> BGRA bytes on little-endian.
+        let (b, g, r, a) = (data[off], data[off + 1], data[off + 2], data[off + 3]);
+        if a == 0 {
+            return (0, 0, 0);
+        }
+        if a < 255 {
+            let af = a as f32 / 255.0;
+            (
+                ((r as f32 / af).round() as u8).min(255),
+                ((g as f32 / af).round() as u8).min(255),
+                ((b as f32 / af).round() as u8).min(255),
+            )
+        } else {
+            (r, g, b)
+        }
+    };
+
+    for dy_i in 0..n {
+        for dx_i in 0..n {
+            let (r, g, b) = sample(dx_i - n / 2, dy_i - n / 2);
+            cr.set_source_rgb(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
+            cr.rectangle(gx + dx_i as f64 * cell, gy + dy_i as f64 * cell, cell, cell);
+            let _ = cr.fill();
+        }
+    }
+    cr.set_source_rgba(0.31, 0.56, 1.0, 1.0);
+    cr.set_line_width(1.5);
+    cr.rectangle(gx + (n / 2) as f64 * cell, gy + (n / 2) as f64 * cell, cell, cell);
+    let _ = cr.stroke();
+
+    let (r, g, b) = sample(0, 0);
+    let fmt = msnip_platform::ConfigStore::global().snapshot().color_copy_format;
+    let color_str = fmt.format(r as i32, g as i32, b as i32);
+    cr.set_source_rgba(0.92, 0.94, 0.98, 1.0);
+    cr.set_font_size(10.0);
+    cr.move_to(bx + 6.0, gy + grid_w + 18.0);
+    let _ = cr.show_text(&format!("{color_str} · C复制"));
+    let _ = cr.restore();
+}
+
+fn show_pin_context_menu(
+    area: &gtk::DrawingArea,
+    slot: usize,
+    x: f64,
+    y: f64,
+    state: &Rc<RefCell<PinSurfaceState>>,
+    ctx: &ComponentContext,
+) {
+    let pop = gtk::Popover::new();
+    pop.set_autohide(true);
+    pop.set_parent(area);
+    pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    pop.connect_closed(|p| p.unparent());
+
+    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    vbox.set_margin_top(6);
+    vbox.set_margin_bottom(6);
+    vbox.set_margin_start(6);
+    vbox.set_margin_end(6);
+
+    macro_rules! add_btn {
+        ($label:expr, $action:expr) => {{
+            let btn = gtk::Button::with_label($label);
+            btn.set_has_frame(false);
+            btn.set_halign(gtk::Align::Start);
+            let pop_weak = pop.downgrade();
+            let action = $action;
+            btn.connect_clicked(move |_| {
+                action();
+                if let Some(p) = pop_weak.upgrade() {
+                    p.popdown();
+                }
+            });
+            vbox.append(&btn);
+        }};
+    }
+
+    if PinEditStore::global().is_editing_slot(slot) {
+        let ctx_c = ctx.clone();
+        add_btn!("完成标注并退出编辑", move || {
+            let _ = PinEditStore::global().commit();
+            ctx_c.emit("sync", serde_json::json!({}));
+        });
+    } else {
+        let ctx_c = ctx.clone();
+        add_btn!("编辑标注 (Space)", move || {
+            ctx_c.emit("startEdit", serde_json::json!({}));
+        });
+    }
+    {
+        let ctx_c = ctx.clone();
+        add_btn!("复制图片 (Ctrl+C)", move || {
+            if let Ok(m) = PinPoolStore::global().copy_slot(slot) {
+                ctx_c.emit("toast", serde_json::json!({ "text": m }));
+            }
+        });
+    }
+    {
+        let ctx_c = ctx.clone();
+        let state_c = Rc::clone(state);
+        let area_weak = area.downgrade();
+        add_btn!("重置为 100% 大小与不透明度", move || {
+            PinPoolStore::global().reset_size_and_opacity(slot);
+            if let Some(a) = area_weak.upgrade() {
+                let s = PinPoolStore::global().slot_summary(slot);
+                apply_pin_window_size(&a, &state_c, s.width_pt, s.height_pt);
+                a.queue_draw();
+            }
+            ctx_c.emit("sync", serde_json::json!({}));
+        });
+    }
+    {
+        let ctx_c = ctx.clone();
+        add_btn!("切换鼠标穿透", move || {
+            PinPoolStore::global().toggle_ghost(slot);
+            ctx_c.emit("sync", serde_json::json!({}));
+        });
+    }
+
+    vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    let pool = PinPoolStore::global();
+    let active_g = pool.active_group_name();
+    let title_lbl = gtk::Label::new(Some(&format!("当前分组：{active_g}")));
+    title_lbl.set_halign(gtk::Align::Start);
+    title_lbl.set_margin_top(2);
+    title_lbl.set_margin_bottom(2);
+    vbox.append(&title_lbl);
+    for g in pool.groups() {
+        if g == active_g {
+            continue;
+        }
+        let ctx_c = ctx.clone();
+        let g_name = g.clone();
+        add_btn!(&format!("切换分组到「{g}」"), move || {
+            pool.switch_group_to(&g_name);
+            ctx_c.emit("sync", serde_json::json!({}));
+        });
+    }
+    for g in pool.groups() {
+        let pin_group = pool.slot_item(slot).map(|p| p.group).unwrap_or_default();
+        if g != pin_group {
+            let ctx_c = ctx.clone();
+            let g_name = g.clone();
+            add_btn!(&format!("将贴图移入分组「{g}」"), move || {
+                PinPoolStore::global().assign_slot_group(slot, &g_name);
+                ctx_c.emit("sync", serde_json::json!({}));
+                ctx_c.emit("toast", serde_json::json!({ "text": format!("已移入分组「{g_name}」") }));
+            });
+        }
+    }
+    {
+        let ctx_c = ctx.clone();
+        add_btn!("新建分组并切换", move || {
+            let (_, msg) = PinPoolStore::global().create_group(None);
+            ctx_c.emit("sync", serde_json::json!({}));
+            ctx_c.emit("toast", serde_json::json!({ "text": msg }));
+        });
+    }
+
+    vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    {
+        let ctx_c = ctx.clone();
+        add_btn!("关闭贴图（可恢复，Esc）", move || {
+            ctx_c.emit("close", serde_json::json!({}));
+        });
+    }
+    {
+        let ctx_c = ctx.clone();
+        add_btn!("销毁贴图（不可恢复，Shift+Esc）", move || {
+            PinPoolStore::global().destroy_slot(slot);
+            ctx_c.emit("close", serde_json::json!({}));
+        });
+    }
+
+    pop.set_child(Some(&vbox));
+    pop.popup();
 }
 
 #[cfg(test)]

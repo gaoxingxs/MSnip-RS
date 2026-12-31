@@ -2,8 +2,10 @@
 //! and desktop environment abstraction for MSnip-RS.
 
 pub mod clipboard;
+pub mod clipboard_read;
 pub mod config_store;
 pub mod history;
+pub mod ipc;
 pub mod ocr_backends;
 pub mod save;
 pub mod vision_worker;
@@ -20,9 +22,83 @@ type NativeDesktopCaptureHook = Box<
     dyn Fn(Option<Vec<ScreenGeometry>>) -> Result<DesktopCapture, CaptureError> + Send + Sync,
 >;
 type MonitorSnapshotHook = Box<dyn Fn() -> Vec<ScreenGeometry> + Send + Sync>;
+type WindowListHook = Box<dyn Fn() -> Result<String, String> + Send + Sync>;
+type WindowShadowCaptureHook =
+    Box<dyn Fn(&str, bool) -> Result<(CapturedFrame, Rect), String> + Send + Sync>;
+type AreaCaptureHook = Box<dyn Fn(f64, f64, f64, f64, bool) -> Result<CapturedFrame, String> + Send + Sync>;
+
 static NATIVE_CAPTURE_HOOK: OnceLock<NativeCaptureHook> = OnceLock::new();
 static NATIVE_DESKTOP_CAPTURE_HOOK: OnceLock<NativeDesktopCaptureHook> = OnceLock::new();
 static MONITOR_SNAPSHOT_HOOK: OnceLock<MonitorSnapshotHook> = OnceLock::new();
+static WINDOW_LIST_HOOK: OnceLock<WindowListHook> = OnceLock::new();
+static WINDOW_SHADOW_HOOK: OnceLock<WindowShadowCaptureHook> = OnceLock::new();
+static AREA_CAPTURE_HOOK: OnceLock<AreaCaptureHook> = OnceLock::new();
+static CAPTURE_INCLUDE_CURSOR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Controls whether subsequent KWin screen/area captures include the mouse pointer.
+pub fn set_capture_include_cursor(enabled: bool) {
+    CAPTURE_INCLUDE_CURSOR.store(enabled, Ordering::Relaxed);
+}
+
+pub fn capture_include_cursor() -> bool {
+    CAPTURE_INCLUDE_CURSOR.load(Ordering::Relaxed)
+}
+
+pub fn register_window_list_hook(
+    hook: impl Fn() -> Result<String, String> + Send + Sync + 'static,
+) {
+    let _ = WINDOW_LIST_HOOK.set(Box::new(hook));
+}
+
+pub fn register_window_shadow_capture_hook(
+    hook: impl Fn(&str, bool) -> Result<(CapturedFrame, Rect), String> + Send + Sync + 'static,
+) {
+    let _ = WINDOW_SHADOW_HOOK.set(Box::new(hook));
+}
+
+pub fn register_area_capture_hook(
+    hook: impl Fn(f64, f64, f64, f64, bool) -> Result<CapturedFrame, String> + Send + Sync + 'static,
+) {
+    let _ = AREA_CAPTURE_HOOK.set(Box::new(hook));
+}
+
+/// Queries the OS window manager for visible application windows and the active
+/// window id. Returns `(windows_topmost_first, active_window_id)`.
+pub fn query_desktop_windows(
+) -> Result<(Vec<msnip_core::window_tree::WindowInfo>, Option<String>), String> {
+    let hook = WINDOW_LIST_HOOK
+        .get()
+        .ok_or_else(|| "当前平台未注册真实窗口列表后端".to_owned())?;
+    let json = hook()?;
+    msnip_core::window_tree::parse_windows_json(&json)
+}
+
+/// Captures one window independently via the compositor, preserving native
+/// transparent shadow and alpha. Returns `(frame, logical placement rect)`.
+pub fn capture_window_shadow_frame(
+    window_handle: &str,
+    include_shadow: bool,
+) -> Result<(CapturedFrame, Rect), String> {
+    let hook = WINDOW_SHADOW_HOOK
+        .get()
+        .ok_or_else(|| "当前平台未注册独立窗口截图后端".to_owned())?;
+    hook(window_handle, include_shadow)
+}
+
+/// Captures a screen area in logical coordinates directly from the compositor.
+pub fn capture_screen_area_frame(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    include_cursor: bool,
+) -> Result<CapturedFrame, String> {
+    let hook = AREA_CAPTURE_HOOK
+        .get()
+        .ok_or_else(|| "当前平台未注册区域直抓后端".to_owned())?;
+    hook(x, y, w, h, include_cursor)
+}
 
 /// Serializes physical screen captures so overlapping hotkey/trigger calls never
 /// fight over temporary files or competing external capture processes.
@@ -1185,5 +1261,100 @@ pub fn synthetic_demo_frame(width: usize, height: usize) -> CapturedFrame {
         scale_factor: 1.0,
         rgba: Arc::from(px),
         source_label: "Synthetic High-DPI Scene".into(),
+    }
+}
+
+/// QImage decoder that preserves alpha (including transparent window shadows)
+/// and un-premultiplies premultiplied formats (`RGBA8888_Premultiplied` = 18,
+/// `ARGB32_Premultiplied` = 6) into straight RGBA8.
+pub fn decode_qimage_to_rgba_alpha(
+    raw: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    qt_format: u32,
+) -> Option<Vec<u8>> {
+    let row_rgba = width.checked_mul(4)?;
+    let total = row_rgba.checked_mul(height)?;
+    if stride < row_rgba || raw.len() < stride.checked_mul(height)? {
+        return None;
+    }
+    let mut out = vec![0u8; total];
+    for y in 0..height {
+        let src = &raw[y * stride..y * stride + row_rgba];
+        let dst = &mut out[y * row_rgba..(y + 1) * row_rgba];
+        match qt_format {
+            16 | 17 | 18 => {
+                dst.copy_from_slice(src);
+                if qt_format == 16 {
+                    for px in dst.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                } else if qt_format == 18 {
+                    unpremultiply_rows_inplace(dst);
+                }
+            }
+            4 | 5 | 6 => {
+                for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = if qt_format == 4 { 255 } else { s[3] };
+                }
+                if qt_format == 6 {
+                    unpremultiply_rows_inplace(dst);
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn unpremultiply_rows_inplace(buf: &mut [u8]) {
+    for px in buf.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            let af = a as f32;
+            for c in &mut px[..3] {
+                *c = ((*c as f32 * 255.0 / af).round()).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod qimage_alpha_tests {
+    use super::decode_qimage_to_rgba_alpha;
+
+    #[test]
+    fn premultiplied_rgba8888_unpremultiplies_and_keeps_shadow_alpha() {
+        // Semi-transparent shadow pixel: premultiplied (64, 32, 16, 128) -> straight (127, 63, 32, 128)
+        let raw = vec![
+            64, 32, 16, 128, // shadow
+            10, 20, 30, 255, // opaque
+            0, 0, 0, 0, // fully transparent shadow margin
+            0, 0, 0, 0,
+        ];
+        let out = decode_qimage_to_rgba_alpha(&raw, 2, 2, 8, 18).unwrap();
+        assert_eq!(&out[0..4], &[128, 64, 32, 128]);
+        assert_eq!(&out[4..8], &[10, 20, 30, 255]);
+        assert_eq!(&out[8..12], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn stride_padding_is_respected_and_rgb32_forces_opaque() {
+        let raw = vec![255, 0, 0, 0, 1, 2, 3, 99]; // stride 8 for 1 pixel (BGRA)
+        let out = decode_qimage_to_rgba_alpha(&raw, 1, 1, 8, 4).unwrap();
+        assert_eq!(out, vec![0, 0, 255, 255]);
+        let argb_pre = vec![64, 32, 16, 128, 0, 0, 0, 0]; // B=64, G=32, R=16, A=128
+        let out2 = decode_qimage_to_rgba_alpha(&argb_pre, 1, 1, 8, 6).unwrap();
+        assert_eq!(out2[3], 128);
+        assert!((out2[0] as i32 - 32).abs() <= 1); // R un-premultiplied: 16*255/128 = 31.875
+        assert!((out2[2] as i32 - 127).abs() <= 1); // B un-premultiplied: 64*255/128 = 127.5
     }
 }

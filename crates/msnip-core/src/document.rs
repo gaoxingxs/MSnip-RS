@@ -96,6 +96,23 @@ impl AnnotationDocument {
         self.objects.push(Arc::new(annotation));
     }
 
+    /// Appends a live in-progress annotation (e.g. an empty Text object the user
+    /// is actively typing into) without filtering `is_trivial` or pushing an
+    /// individual undo snapshot. Pair with `begin_transaction` at edit start and
+    /// `commit_transaction` / `rollback_transaction` at edit end for a single
+    /// whole-segment undo entry.
+    pub fn append_live_without_history(&mut self, annotation: Annotation) -> usize {
+        self.objects.push(Arc::new(annotation));
+        self.objects.len() - 1
+    }
+
+    pub fn remove_without_history(&mut self, index: usize) -> Option<Arc<Annotation>> {
+        if index >= self.objects.len() {
+            return None;
+        }
+        Some(self.objects.remove(index))
+    }
+
     /// Mutates object at `index` in-place via `Arc::make_mut` without pushing history.
     pub fn update_without_history(&mut self, index: usize, f: impl FnOnce(&mut Annotation)) {
         if let Some(slot) = self.objects.get_mut(index) {

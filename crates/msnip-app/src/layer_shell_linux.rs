@@ -172,6 +172,11 @@ pub fn try_configure_overlay_window_with_monitor(
         (api.set_anchor)(gtk_window_ptr, EDGE_RIGHT, 1);
         (api.set_anchor)(gtk_window_ptr, EDGE_TOP, 1);
         (api.set_anchor)(gtk_window_ptr, EDGE_BOTTOM, 1);
+        // Exclusive keyboard focus while the snip overlay is up: on KWin Wayland,
+        // OVERLAY-layer OnDemand surfaces do not receive keyboard focus on click
+        // (only activeWindow changes), which breaks Esc/arrows/C/Shift right after
+        //框选区域. Exclusive guarantees the mapped overlay owns keyboard input;
+        // a pointer press on any monitor's overlay focuses that monitor's surface.
         (api.set_keyboard_mode)(gtk_window_ptr, KEYBOARD_MODE_EXCLUSIVE);
     }
     true
@@ -226,4 +231,156 @@ pub fn pin_set_margin(gtk_window_ptr: *mut c_void, margin_left: c_int, margin_to
         (api.set_margin)(gtk_window_ptr, EDGE_TOP, margin_top.max(0));
     }
     true
+}
+
+const KEYBOARD_MODE_NONE: c_int = 0;
+
+/// Configures a GtkWindow as a centered OVERLAY layer-shell surface (no anchors).
+/// Capture overlays and pins also live on `LAYER_OVERLAY`, so modal dialogs that
+/// must stay visible above them belong there as well.
+fn configure_overlay_layer_window(
+    win: &nsh_platform_linux::gtk4::Window,
+    keyboard_mode: c_int,
+    focusable: bool,
+    namespace: &std::ffi::CStr,
+) -> bool {
+    use nsh_platform_linux::gtk4::prelude::*;
+    let Some(api) = load_api() else {
+        return false;
+    };
+    unsafe {
+        if (api.is_supported)() == 0 {
+            return false;
+        }
+        let ptr = nsh_platform_linux::gtk4::glib::translate::ToGlibPtr::<*mut _>::to_glib_none(win).0 as *mut c_void;
+        if (api.is_layer_window)(ptr) == 0 {
+            (api.init_for_window)(ptr);
+        }
+        if (api.is_layer_window)(ptr) == 0 {
+            return false;
+        }
+        (api.set_layer)(ptr, LAYER_OVERLAY);
+        (api.set_exclusive_zone)(ptr, 0);
+        (api.set_anchor)(ptr, EDGE_LEFT, 0);
+        (api.set_anchor)(ptr, EDGE_RIGHT, 0);
+        (api.set_anchor)(ptr, EDGE_TOP, 0);
+        (api.set_anchor)(ptr, EDGE_BOTTOM, 0);
+        (api.set_keyboard_mode)(ptr, keyboard_mode);
+        (api.set_namespace)(ptr, namespace.as_ptr());
+        win.set_focusable(focusable);
+        true
+    }
+}
+
+/// Toast HUD: KeyboardMode::None so KWin never hands keyboard focus to it.
+fn configure_toast_no_focus(win: &nsh_platform_linux::gtk4::Window) -> bool {
+    configure_overlay_layer_window(win, KEYBOARD_MODE_NONE, false, c"msnip-toast")
+}
+
+/// Custom color + Alpha dialog window: sits on OVERLAY above capture surfaces
+/// and pins, with KeyboardMode::ON_DEMAND so hex entry and sliders accept keys.
+fn configure_color_dialog_above_overlay(win: &nsh_platform_linux::gtk4::Window) -> bool {
+    configure_overlay_layer_window(win, KEYBOARD_MODE_ON_DEMAND, true, c"msnip-color-dialog")
+}
+
+#[repr(C)]
+struct GSignalInvocationHint {
+    signal_id: u32,
+    detail: u32,
+    run_type: u32,
+}
+
+unsafe extern "C" {
+    fn g_signal_lookup(name: *const std::ffi::c_char, itype: usize) -> u32;
+    fn g_type_class_ref(itype: usize) -> *mut std::ffi::c_void;
+    fn g_type_class_unref(gclass: *mut std::ffi::c_void);
+    fn g_signal_add_emission_hook(
+        signal_id: u32,
+        detail: u32,
+        hook: unsafe extern "C" fn(*mut GSignalInvocationHint, u32, *const std::ffi::c_void, *mut std::ffi::c_void) -> i32,
+        data: *mut std::ffi::c_void,
+        data_destroy: *mut std::ffi::c_void,
+    ) -> usize;
+    fn g_type_check_instance_is_a(instance: *mut std::ffi::c_void, iface_type: usize) -> i32;
+}
+
+unsafe extern "C" fn toast_map_emission_hook(
+    _ihint: *mut GSignalInvocationHint,
+    n_params: u32,
+    params: *const std::ffi::c_void,
+    _data: *mut std::ffi::c_void,
+) -> i32 {
+    use nsh_platform_linux::gtk4::glib;
+    use nsh_platform_linux::gtk4::prelude::*;
+    if params.is_null() || n_params < 1 {
+        return 1;
+    }
+    unsafe {
+        // GValue layout (64-bit): g_type at +0, data[0] (v_pointer for objects) at +8.
+        let instance_ptr = *((params as *const u8).add(8) as *const *mut std::ffi::c_void);
+        if instance_ptr.is_null() {
+            return 1;
+        }
+        let win_type: glib::types::Type = nsh_platform_linux::gtk4::Window::static_type();
+        use glib::translate::IntoGlib;
+        if g_type_check_instance_is_a(instance_ptr, win_type.into_glib()) == 0 {
+            return 1;
+        }
+        let win: nsh_platform_linux::gtk4::Window =
+            glib::translate::from_glib_none(instance_ptr.cast());
+        let title = win.title();
+        let is_toast = title.as_deref() == Some("MSnip Toast");
+        if is_toast {
+            let ok = configure_toast_no_focus(&win);
+            log::debug!("Pre-map layer-shell overlay layer configured: {ok} ({title:?})");
+            // Re-assert OVERLAY layer once the map transaction settles so KWin
+            // stacks this surface above fullscreen overlays and pins.
+            glib::idle_add_local_once(move || {
+                if let Some(api) = load_api() {
+                    (api.set_layer)(win.as_ptr() as *mut c_void, LAYER_OVERLAY);
+                }
+            });
+        } else if title.as_deref() == Some("自定义颜色与 Alpha 透明度") {
+            let ok = configure_color_dialog_above_overlay(&win);
+            log::debug!("Color+Alpha dialog layer-shell overlay configured: {ok}");
+            glib::idle_add_local_once(move || {
+                if let Some(api) = load_api() {
+                    (api.set_layer)(win.as_ptr() as *mut c_void, LAYER_OVERLAY);
+                }
+            });
+        }
+    }
+    1 // Continue normal signal emission (let GTK/NSH map the window).
+}
+
+/// Installs a pre-map emission hook on GtkWindow so toast windows never steal
+/// keyboard focus from the capture overlay or from the user's foreground app.
+pub fn register_toast_no_keyboard_hook() {
+    use nsh_platform_linux::gtk4::glib;
+    use nsh_platform_linux::gtk4::prelude::*;
+    use glib::translate::IntoGlib;
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| unsafe {
+        let win_type: glib::types::Type = nsh_platform_linux::gtk4::Window::static_type();
+        let wt = win_type.into_glib();
+        // GtkWindow's signal table is only populated once its class is ref'd;
+        // before any GtkWindow is instantiated `g_signal_lookup` would return 0.
+        let gclass = g_type_class_ref(wt);
+        let sig_id = if wt != 0 { g_signal_lookup(c"map".as_ptr(), wt) } else { 0 };
+        if sig_id != 0 {
+            g_signal_add_emission_hook(
+                sig_id,
+                0,
+                toast_map_emission_hook,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            log::info!("Registered GtkWindow map emission hook for non-focus toast HUD (sig={sig_id})");
+        } else {
+            log::warn!("Failed to look up GtkWindow map signal for toast focus hook");
+        }
+        if !gclass.is_null() {
+            g_type_class_unref(gclass);
+        }
+    });
 }

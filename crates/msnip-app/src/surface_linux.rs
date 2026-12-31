@@ -26,7 +26,7 @@ use nsh_platform_linux::{
 use crate::layer_shell_linux;
 use crate::surface_actions::{
     cancel_shift_tap_candidate, handle_escape_progressive, handle_key_pressed, handle_key_released,
-    rgba_to_cairo_surface, update_draft,
+    physical_char_for_key, reset_modifier_tracking, rgba_to_cairo_surface, update_draft,
 };
 use crate::surface_draw::{AnnotationLayerCache, DrawContext, draw_capture_surface};
 
@@ -86,8 +86,8 @@ struct LocalSurfaceState {
     last_visual_seq: u64,
     screen_index: usize,
     screen_index_explicit: bool,
-    layer_shell_configured: bool,
-    window_keys_attached: bool,
+    layer_shell_configured_win: usize,
+    window_keys_attached_win: usize,
 }
 
 impl LocalSurfaceState {
@@ -123,8 +123,8 @@ impl LocalSurfaceState {
             last_visual_seq: visual_seq,
             screen_index: 0,
             screen_index_explicit: false,
-            layer_shell_configured: false,
-            window_keys_attached: false,
+            layer_shell_configured_win: 0,
+            window_keys_attached_win: 0,
         }
     }
 
@@ -190,57 +190,148 @@ impl LinuxCaptureSurface {
                 if let Some(root) = w.root()
                     && let Ok(win) = root.downcast::<gtk::Window>()
                 {
-                    if !st.window_keys_attached {
-                        st.window_keys_attached = true;
+                    // NSH mounts native views under a temporary host GtkWindow first,
+                    // then re-roots each view into its final per-monitor GtkWindow.
+                    // Track the exact window pointer so controllers move with the view.
+                    let win_ptr = win.as_ptr() as usize;
+                    if st.window_keys_attached_win != win_ptr {
+                        st.window_keys_attached_win = win_ptr;
                         let key_ctrl = gtk::EventControllerKey::new();
+                        // CAPTURE phase on the window: keys are handled BEFORE toolbar
+                        // buttons/inputs can swallow them, so Esc / Shift / C / arrows
+                        // always work after框选区域 or clicking toolbar buttons.
+                        key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
                         let local_k = Rc::clone(&local);
                         let area_k = area_weak.clone();
                         let ctx_k = ctx_win.clone();
-                        let win_weak = win.downgrade();
-                        let win_rel = win_weak.clone();
+                        let area_rel_weak = area_weak.clone();
                         let ctx_rel = ctx_win.clone();
-                        key_ctrl.connect_key_pressed(move |_, key, _keycode, mods| {
-                            // If the Text tool's inline input box is focused, let it consume typing keys
-                            // and only intercept Escape to unfocus back to the canvas.
-                            if let Some(win_ref) = win_weak.upgrade()
-                                && let Some(focus) = gtk::prelude::GtkWindowExt::focus(&win_ref)
-                                && focus.is::<gtk::Editable>()
-                            {
-                                if key == gdk::Key::Escape {
-                                    if let Some(a) = area_k.upgrade() {
-                                        a.grab_focus();
-                                    }
+                        key_ctrl.connect_key_pressed(move |_, key, keycode, mods| {
+                            let store = CaptureSessionStore::global();
+                            let Some(area) = area_k.upgrade() else {
+                                return glib::Propagation::Proceed;
+                            };
+
+                            // In-place text editing: let GTK TextView + IME handle all
+                            // typing, Shift+Enter newline, Backspace, Ctrl+V, etc.
+                            // Esc commits and closes only the text edit box.
+                            if store.read(|s| s.inline_text.is_some()) {
+                                if key == gdk::Key::Escape || keycode == 9 {
+                                    cancel_shift_tap_candidate();
+                                    store.finish_inline_text(true);
+                                    ctx_k.emit("sync", serde_json::json!({}));
+                                    area.grab_focus();
+                                    area.queue_draw();
                                     return glib::Propagation::Stop;
                                 }
                                 return glib::Propagation::Proceed;
                             }
-                            let Some(area) = area_k.upgrade() else {
-                                return glib::Propagation::Proceed;
-                            };
+
+                            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+                            let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+                            let sup = mods.contains(gdk::ModifierType::SUPER_MASK);
+
+                            // Snipaste key-compat mode: W/A/S/D moves cursor by 1px;
+                            // holding LMB + WASD moves snipping area by 1px.
+                            if !ctrl && !alt && !sup {
+                                let cfg = msnip_platform::ConfigStore::global().snapshot();
+                                if cfg.snipaste_key_compat {
+                                    if let Some(ch) = physical_char_for_key(key, keycode) {
+                                        let step = match ch {
+                                            'w' => Some((0.0, -1.0)),
+                                            'a' => Some((-1.0, 0.0)),
+                                            's' => Some((0.0, 1.0)),
+                                            'd' => Some((1.0, 0.0)),
+                                            _ => None,
+                                        };
+                                        if let Some((dx, dy)) = step {
+                                            cancel_shift_tap_candidate();
+                                            let mut st = local_k.borrow_mut();
+                                            let bounds = store.read(|s| s.desktop.bounds_logical());
+                                            let base = st.mouse_pos.unwrap_or(Point::new(
+                                                bounds.mid_x(),
+                                                bounds.mid_y(),
+                                            ));
+                                            st.mouse_pos = Some(Point::new(
+                                                (base.x + dx).clamp(0.0, (bounds.width - 0.001).max(0.0)),
+                                                (base.y + dy).clamp(0.0, (bounds.height - 0.001).max(0.0)),
+                                            ));
+                                            if mods.contains(gdk::ModifierType::BUTTON1_MASK) {
+                                                store.arrow_nudge_selection(
+                                                    dx as i32,
+                                                    dy as i32,
+                                                    msnip_core::ArrowNudgeMode::Move,
+                                                );
+                                                ctx_k.emit("sync", serde_json::json!({}));
+                                            }
+                                            area.queue_draw();
+                                            return glib::Propagation::Stop;
+                                        }
+                                    }
+                                }
+                            }
+
                             let mouse_pos = local_k.borrow().mouse_pos;
                             let (prop, cleared_sel) =
-                                handle_key_pressed(key, mods, mouse_pos, &ctx_k);
+                                handle_key_pressed(key, keycode, mods, mouse_pos, &ctx_k);
                             if cleared_sel {
                                 let mut s = local_k.borrow_mut();
                                 s.sticky_trail.reset(None);
                                 s.target_snap = None;
                                 s.last_snap_pt = None;
+                                s.spring_gliding = false;
+                                if let Some(sel) = store.read(|x| x.selection) {
+                                    s.spring.reset(sel);
+                                }
                             }
                             if prop == glib::Propagation::Stop {
                                 area.queue_draw();
                             }
                             prop
                         });
-                        key_ctrl.connect_key_released(move |_, key, _keycode, mods| {
-                            if let Some(win_ref) = win_rel.upgrade()
-                                && let Some(focus) = gtk::prelude::GtkWindowExt::focus(&win_ref)
-                                && focus.is::<gtk::Editable>()
-                            {
+                        key_ctrl.connect_key_released(move |_, key, keycode, mods| {
+                            if CaptureSessionStore::global().read(|s| s.inline_text.is_some()) {
                                 return;
                             }
-                            let _ = handle_key_released(key, mods, &ctx_rel);
+                            let _ = handle_key_released(key, keycode, mods, &ctx_rel);
+                            if let Some(a) = area_rel_weak.upgrade() {
+                                a.queue_draw();
+                            }
                         });
                         win.add_controller(key_ctrl);
+
+                        // Window-level right-click gesture in Capture phase: while inline
+                        // text editing, right-click anywhere (including ON the TextView)
+                        // ends text input instead of opening GTK's context menu.
+                        let rcapture = gtk::GestureClick::new();
+                        rcapture.set_button(3);
+                        rcapture.set_propagation_phase(gtk::PropagationPhase::Capture);
+                        let area_btn = area_weak.clone();
+                        let ctx_btn = ctx_win.clone();
+                        rcapture.connect_pressed(move |gesture, _n, _x, _y| {
+                            let store = CaptureSessionStore::global();
+                            if store.read(|s| s.inline_text.is_some()) {
+                                cancel_shift_tap_candidate();
+                                store.finish_inline_text(true);
+                                ctx_btn.emit("sync", serde_json::json!({}));
+                                if let Some(a) = area_btn.upgrade() {
+                                    a.grab_focus();
+                                    a.queue_draw();
+                                }
+                                gesture.set_state(gtk::EventSequenceState::Claimed);
+                            }
+                        });
+                        win.add_controller(rcapture);
+
+                        let area_act = area_weak.clone();
+                        win.connect_is_active_notify(move |w| {
+                            if !w.is_active() {
+                                reset_modifier_tracking();
+                                if let Some(a) = area_act.upgrade() {
+                                    a.queue_draw();
+                                }
+                            }
+                        });
                     }
 
                     let explicit = st.screen_index_explicit;
@@ -260,9 +351,12 @@ impl LinuxCaptureSurface {
             });
         }
 
-        // Grab keyboard focus when mapped so single-key shortcuts & Esc work immediately
+        // Grab keyboard focus when mapped so single-key shortcuts & Esc work immediately.
         area.connect_map(|w| {
             w.grab_focus();
+            if let Some(win) = w.root().and_then(|r| r.downcast::<gtk::Window>().ok()) {
+                gtk::prelude::GtkWindowExt::set_focus(&win, Some(w));
+            }
         });
 
         // 1) Hover motion -> throttled VisualDetector + dynamic GDK cursor + crisp magnifier
@@ -282,13 +376,14 @@ impl LinuxCaptureSurface {
                     area.height(),
                     screen_index,
                 ));
+                st.mouse_pos = Some(pt);
                 if matches!(st.drag_mode, DragMode::None)
                     && CaptureSessionStore::global().is_toolbar_hit(pt.x, pt.y)
                 {
                     st.set_cursor(&area, "");
+                    area.queue_draw();
                     return;
                 }
-                st.mouse_pos = Some(pt);
 
                 let (sel_opt, auto_snap, active_tool, eyedropper, cr_pt, selected_ann) =
                     CaptureSessionStore::global().read(|s| {
@@ -317,13 +412,29 @@ impl LinuxCaptureSurface {
                         let hierarchy = CaptureSessionStore::global().read(|s| {
                             let limit = s.desktop.bounds_logical();
                             let scale = s.sampler_scale;
-                            let mut rects =
-                                VisualDetector::detect_visual_rects(pt, limit, &s.sampler, scale);
-                            let panels =
-                                VisualDetector::enclosing_panels(pt, limit, &s.sampler, scale, &[]);
-                            rects.extend(panels);
-                            rects.push(limit);
-                            AutoSnapHierarchy::new(&rects, None, &[])
+                            let snap_scope = if s.snap_window_only {
+                                msnip_core::window_tree::SnapScope::Window
+                            } else {
+                                msnip_core::window_tree::SnapScope::Element
+                            };
+                            let win_rects = msnip_core::window_tree::window_snap_rects(
+                                &s.windows, pt, snap_scope, &[],
+                            );
+                            if s.snap_window_only && !win_rects.is_empty() {
+                                let mut rects = win_rects.clone();
+                                rects.push(limit);
+                                let h = AutoSnapHierarchy::new(&rects, None, &[]);
+                                h.preferring(win_rects[0])
+                            } else {
+                                let mut rects =
+                                    VisualDetector::detect_visual_rects(pt, limit, &s.sampler, scale);
+                                let panels =
+                                    VisualDetector::enclosing_panels(pt, limit, &s.sampler, scale, &[]);
+                                rects.extend(panels);
+                                rects.extend(win_rects);
+                                rects.push(limit);
+                                AutoSnapHierarchy::new(&rects, None, &[])
+                            }
                         });
                         let resolved = st.sticky_trail.resolve(hierarchy, pt);
                         if let Some(target) = resolved.preferred_rect() {
@@ -391,6 +502,38 @@ impl LinuxCaptureSurface {
             });
         }
         area.add_controller(rclick);
+
+        // 1c) Middle-click on snipping area -> Pin selection to screen directly
+        //     (Snipaste: Middle click / Ctrl+T = Paste the screenshot to the screen).
+        let mclick = gtk::GestureClick::new();
+        mclick.set_button(2);
+        {
+            let area_weak = area.downgrade();
+            let ctx_m = ctx.clone();
+            mclick.connect_pressed(move |gesture, _, _, _| {
+                cancel_shift_tap_candidate();
+                let store = CaptureSessionStore::global();
+                if store.read(|s| s.inline_text.is_some()) {
+                    store.finish_inline_text(true);
+                    ctx_m.emit("sync", serde_json::json!({}));
+                }
+                let has_sel = store.read(|s| s.selection.is_some());
+                if has_sel {
+                    match store.bake_and_pin() {
+                        Ok((_, _, msg)) => ctx_m.emit(
+                            "close",
+                            serde_json::json!({ "toast": msg, "pinned": true }),
+                        ),
+                        Err(err) => ctx_m.emit("toast", serde_json::json!({ "text": err })),
+                    }
+                }
+                if let Some(a) = area_weak.upgrade() {
+                    a.queue_draw();
+                }
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+            });
+        }
+        area.add_controller(mclick);
 
         // 2) Scroll wheel -> step nesting tiers (pre-lock) or adjust stroke width (tool active)
         let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
@@ -468,6 +611,15 @@ impl LinuxCaptureSurface {
                     return;
                 }
                 area.grab_focus();
+                // Clicking outside an active inline text box finishes & commits it,
+                // consuming this click so it never starts a new text box or shape.
+                if store.read(|s| s.inline_text.is_some()) {
+                    store.finish_inline_text(true);
+                    local.borrow_mut().drag_mode = DragMode::None;
+                    ctx_begin.emit("sync", serde_json::json!({}));
+                    area.queue_draw();
+                    return;
+                }
                 let shift = gesture
                     .current_event_state()
                     .contains(gdk::ModifierType::SHIFT_MASK);
@@ -524,14 +676,14 @@ impl LinuxCaptureSurface {
                     })
                 });
 
-                // Double-click an existing Text annotation -> re-edit its content
-                // (checked before double-click copy so text never closes capture).
+                // Text tool single-click on existing text -> in-place re-edit;
+                // No tool double-click on existing text -> in-place re-edit.
                 if let Some(tidx) = hit_text_idx
-                    && is_double
-                    && (active_tool.is_none() || active_tool == Some(ToolKind::Text))
+                    && (active_tool == Some(ToolKind::Text)
+                        || (is_double && active_tool.is_none()))
                 {
                     st.last_click_time = None;
-                    store.edit_text_annotation(tidx, true);
+                    store.begin_text_edit_existing(tidx);
                     st.drag_mode = DragMode::None;
                     ctx_begin.emit("sync", serde_json::json!({}));
                     area.queue_draw();
@@ -615,7 +767,7 @@ impl LinuxCaptureSurface {
                         st.draft_seq = st.draft_seq.wrapping_add(1);
                         st.drag_mode = DragMode::Erase { last: pt, changed };
                     } else if tool == ToolKind::Text {
-                        store.place_text_at(pt);
+                        store.begin_text_edit_at(pt, "");
                         st.drag_mode = DragMode::None;
                         ctx_begin.emit("sync", serde_json::json!({}));
                     } else {
@@ -883,6 +1035,16 @@ impl LinuxCaptureSurface {
                         store.write_silent(|s| s.is_dragging_new = false);
                     }
                 }
+                // Global "快捷识字" snip mode: releasing a valid selection runs OCR
+                // immediately and closes the overlay (Snipaste OCR hotkey flow).
+                let ocr_auto = store.read(|s| {
+                    s.ocr_intent && s.selection.is_some_and(|r| r.width >= 2.0 && r.height >= 2.0)
+                });
+                if ocr_auto {
+                    store.write(|s| s.ocr_intent = false);
+                    ctx_end.emit("ocr", serde_json::json!({ "shift": false }));
+                    ctx_end.emit("close", serde_json::json!({}));
+                }
                 ctx_end.emit("sync", serde_json::json!({}));
                 area.queue_draw();
             });
@@ -1071,9 +1233,11 @@ fn configure_overlay_window(local: &Rc<RefCell<LocalSurfaceState>>, area: &gtk::
 
 fn configure_overlay_window_for(local: &Rc<RefCell<LocalSurfaceState>>, win: &gtk::Window) {
     let mut st = local.borrow_mut();
-    if st.layer_shell_configured {
+    let win_ptr = win.as_ptr() as usize;
+    if st.layer_shell_configured_win == win_ptr {
         return;
     }
+    st.layer_shell_configured_win = win_ptr;
     win.set_transient_for(None::<&gtk::Window>);
     win.set_decorated(false);
     win.set_resizable(true);
@@ -1086,7 +1250,6 @@ fn configure_overlay_window_for(local: &Rc<RefCell<LocalSurfaceState>>, win: &gt
             glib::translate::ToGlibPtr::<*mut _>::to_glib_none(m).0 as *mut std::ffi::c_void
         });
         if layer_shell_linux::try_configure_overlay_window_with_monitor(ptr, monitor_ptr) {
-            st.layer_shell_configured = true;
             log::info!(
                 "Configured capture overlay #{} via gtk4-layer-shell OVERLAY layer",
                 st.screen_index
@@ -1094,7 +1257,6 @@ fn configure_overlay_window_for(local: &Rc<RefCell<LocalSurfaceState>>, win: &gt
             return;
         }
     }
-    st.layer_shell_configured = true;
     if let Some(m) = monitor {
         win.fullscreen_on_monitor(&m);
     } else {

@@ -5,6 +5,7 @@ pub mod annotations;
 pub mod cards;
 pub mod effects;
 pub mod export;
+pub mod html_card;
 pub mod redaction;
 pub mod text;
 
@@ -23,6 +24,7 @@ pub use cards::{
 };
 pub use effects::{apply_backdrop, apply_corner_radius, draw_watermark};
 pub use export::{encode_png_bytes, encode_with_fallback};
+pub use html_card::{decode_image_bytes_rgba, decode_image_file_rgba, render_html_pin_card};
 pub use redaction::{
     NormalizedOrigin, RedactionMask, RedactionOptions, RedactionStyle, apply_redaction_annotations,
     build_redaction_annotations, build_vision_redaction_annotations, normalized_to_logical_rect,
@@ -89,6 +91,26 @@ impl RgbaImage {
         Self {
             width: dw,
             height: dh,
+            scale_factor: self.scale_factor,
+            rgba: out,
+        }
+    }
+
+    /// Lossless vertical flip (top-bottom mirror).
+    pub fn flip_vertical(&self) -> Self {
+        if self.width == 0 || self.height == 0 {
+            return self.clone();
+        }
+        let mut out = vec![0u8; self.rgba.len()];
+        let row_bytes = self.width * 4;
+        for y in 0..self.height {
+            let src = &self.rgba[y * row_bytes..(y + 1) * row_bytes];
+            let dst = &mut out[(self.height - 1 - y) * row_bytes..(self.height - y) * row_bytes];
+            dst.copy_from_slice(src);
+        }
+        Self {
+            width: self.width,
+            height: self.height,
             scale_factor: self.scale_factor,
             rgba: out,
         }

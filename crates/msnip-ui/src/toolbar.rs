@@ -12,7 +12,10 @@ use msnip_core::{
 use nsh_core::element::input;
 use nsh_core::prelude::*;
 
-use crate::capture_session::{CaptureSessionStore, ToolbarUiState};
+use crate::capture_session::{CaptureSessionStore, ToolbarUiState, open_color_dialog};
+use crate::commands_runner::{
+    SaveDialogSignals, WindowShadowSignals, run_save_dialog, run_window_shadow_capture,
+};
 use crate::latex_panel::LatexPanelState;
 use crate::ocr_panel::{
     OcrPanelState, SilentOcrToastState, decide_ocr_presentation, should_escalate_to_dual,
@@ -171,7 +174,9 @@ fn main_bar_width_for(state: &ToolbarUiState, mode: ToolbarMode) -> f64 {
     items.push(row_width(
         &[
             label_button_width("贴图"),
+            CONTROL_H,
             label_button_width("保存"),
+            CONTROL_H,
             CONTROL_H,
             copy_button_width(),
         ],
@@ -250,7 +255,7 @@ fn sub_bar_width(state: &ToolbarUiState) -> f64 {
                 CONTROL_H,
                 CONTROL_H,
                 CONTROL_H,
-                text_pill_width("吸管"),
+                label_button_width("吸管") + 12.0,
             ],
             4.0,
         ));
@@ -821,7 +826,7 @@ fn dual_toolbar(
                         let s = ui_state.get();
                         s.has_subbar() && subbar_above()
                     },
-                    move || style_subbar(theme, store, ui_state),
+                    move || style_subbar(theme, store, ui_state, mode),
                 ))
                 // Primary 36pt Floating Toolbar
                 .child(
@@ -1263,6 +1268,26 @@ fn dual_toolbar(
                         });
                     },
                 ))
+                .child(icon_button(
+                    theme,
+                    ButtonVariant::Ghost,
+                    ButtonSize::IconToolbar,
+                    Icon::Square,
+                    || "独立窗口透明阴影贴图 (F 贴出 / Shift+F 复制)".into(),
+                    move || {
+                        run_window_shadow_capture(
+                            WindowShadowSignals {
+                                overlay_open,
+                                toast_msg,
+                                pin_rev,
+                                pins_hidden,
+                                history_rev,
+                            },
+                            false,
+                            None,
+                        );
+                    },
+                ))
                 .child(icon_text_button(
                     theme,
                     ButtonVariant::Ghost,
@@ -1270,25 +1295,41 @@ fn dual_toolbar(
                     Icon::Download,
                     || "保存".into(),
                     move || {
-                        let cfg_snapshot = msnip_platform::ConfigStore::global().snapshot();
+                        // Save File Dialog (Ctrl+S). Ctrl+Shift+S / quick-save icon saves in place.
+                        run_save_dialog(SaveDialogSignals {
+                            overlay_open,
+                            ui_state,
+                            toast_msg,
+                            history_rev,
+                            cfg,
+                        });
+                    },
+                ))
+                .child(icon_button(
+                    theme,
+                    ButtonVariant::Ghost,
+                    ButtonSize::IconToolbar,
+                    Icon::Download,
+                    || "原地快存 (Ctrl+Shift+S · 不退出编辑)".into(),
+                    move || {
+                        let fmt = msnip_platform::ConfigStore::global()
+                            .snapshot()
+                            .export_image_format;
                         Owner::detached().run(|| {
                             spawn(async move {
-                                let res = blocking(move || {
-                                    store
-                                        .bake_and_quick_save(cfg_snapshot.export_image_format)
-                                })
-                                .await;
+                                let res = blocking(move || store.bake_and_quick_save(fmt)).await;
                                 match res {
                                     Ok(Ok(msg)) => {
-                                        overlay_open.set(false);
                                         history_rev.update(|v| *v = v.wrapping_add(1));
-                                        toast_msg.set(Some(SharedString::from(msg)));
+                                        toast_msg.set(Some(SharedString::from(format!(
+                                            "{msg} · 截图保留"
+                                        ))));
                                     }
                                     Ok(Err(err)) => toast_msg.set(Some(SharedString::from(format!(
-                                        "保存失败：{err} · 截图保留"
+                                        "快存失败：{err} · 截图保留"
                                     )))),
                                     Err(e) => toast_msg.set(Some(SharedString::from(format!(
-                                        "保存任务失败: {e}"
+                                        "快存任务失败: {e}"
                                     )))),
                                 }
                             });
@@ -1400,7 +1441,7 @@ fn dual_toolbar(
                 let s = ui_state.get();
                 s.has_subbar() && !subbar_above()
             },
-            move || style_subbar(theme, store, ui_state),
+            move || style_subbar(theme, store, ui_state, mode),
         ))
         },
     )
@@ -1410,19 +1451,22 @@ fn style_subbar(
     theme: ThemeSignals,
     store: &'static CaptureSessionStore,
     ui_state: Signal<ToolbarUiState>,
+    mode: ToolbarMode,
 ) -> impl IntoElement {
     let sync = move |next: ToolbarUiState| ui_state.set(next);
     let text_input_ref = element_ref();
-    let last_focus_seq = stored(ui_state.get_untracked().text_focus_seq);
-    effect(move || {
-        let seq = ui_state.get().text_focus_seq;
-        if seq != last_focus_seq.get() {
-            last_focus_seq.replace(seq);
-            nsh_core::element::desktop::current_window().focus();
-            text_input_ref.focus();
-            text_input_ref.select_all();
-        }
-    });
+    if mode == ToolbarMode::PinEdit {
+        let last_focus_seq = stored(ui_state.get_untracked().text_focus_seq);
+        effect(move || {
+            let seq = ui_state.get().text_focus_seq;
+            if seq != last_focus_seq.get() {
+                last_focus_seq.replace(seq);
+                nsh_core::element::desktop::current_window().focus();
+                text_input_ref.focus();
+                text_input_ref.select_all();
+            }
+        });
+    }
 
     geek_card(theme, 8.0)
         .test_id("floating-sub-bar")
@@ -1556,42 +1600,57 @@ fn style_subbar(
                         move || ui_state.get().text_capsule,
                         move || sync(store.toggle_text_capsule()),
                     ))
-                    .child(
-                        input()
-                            .element_ref(&text_input_ref)
-                            .test_id("annot-text-input")
-                            .w(px(176.0))
-                            .h(px(24.0))
-                            .px_2()
-                            .rounded(px(5.0))
-                            .border_1()
-                            .border_color(move || {
-                                if ui_state.get().editing_text.is_some() {
-                                    to_hsla(theme.geek().accent)
-                                } else {
-                                    to_hsla(theme.geek().border)
-                                }
-                            })
-                            .bg(move || to_hsla(theme.geek().input_bg))
-                            .text_color(move || to_hsla(theme.geek().ink_primary))
-                            .text_size(px(11.5))
-                            .placeholder(move || {
-                                if ui_state.get().editing_text.is_some() {
-                                    "编辑选中文字…".to_owned()
-                                } else {
-                                    "输入文字后点击画布".to_owned()
-                                }
-                            })
-                            .select_text_on_focus(true)
-                            .value(move || {
-                                let s = ui_state.get();
-                                s.editing_text.unwrap_or(s.pending_text)
-                            })
-                            .on_change(move |val: &str| {
-                                let next = store.update_text_content(val);
-                                sync(next);
-                            }),
-                    )
+                    // Capture mode edits text IN PLACE on canvas (IME follows caret,
+                    // no toolbar input stealing focus/ESC/Shift). PinEdit keeps its
+                    // subbar composer until inline pin edit is migrated.
+                    .child(when(
+                        move || mode == ToolbarMode::PinEdit,
+                        move || {
+                            input()
+                                .element_ref(&text_input_ref)
+                                .test_id("annot-text-input")
+                                .w(px(176.0))
+                                .h(px(24.0))
+                                .px_2()
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(move || {
+                                    if ui_state.get().editing_text.is_some() {
+                                        to_hsla(theme.geek().accent)
+                                    } else {
+                                        to_hsla(theme.geek().border)
+                                    }
+                                })
+                                .bg(move || to_hsla(theme.geek().input_bg))
+                                .text_color(move || to_hsla(theme.geek().ink_primary))
+                                .text_size(px(11.5))
+                                .placeholder(move || {
+                                    if ui_state.get().editing_text.is_some() {
+                                        "编辑选中文字…".to_owned()
+                                    } else {
+                                        "输入文字后点击画布".to_owned()
+                                    }
+                                })
+                                .select_text_on_focus(true)
+                                .value(move || {
+                                    let s = ui_state.get();
+                                    s.editing_text.unwrap_or(s.pending_text)
+                                })
+                                .on_change(move |val: &str| {
+                                    let next = store.update_text_content(val);
+                                    sync(next);
+                                })
+                        },
+                    ))
+                    .child(when(
+                        move || mode == ToolbarMode::Capture,
+                        move || {
+                            text(|| "点画布输入 · Enter/右键完成".to_owned())
+                                .text_size(px(10.5))
+                                .text_color(move || to_hsla(theme.geek().ink_muted))
+                                .px_1()
+                        },
+                    ))
                     .child(bar_divider(theme))
                     // Font size stepper for Text (replaces stroke-width dots)
                     .child(
@@ -1718,6 +1777,35 @@ fn style_subbar(
                     .child(color_dot(theme, store, ui_state, 3))
                     .child(color_dot(theme, store, ui_state, 4))
                     .child(color_dot(theme, store, ui_state, 5))
+                    // Bigger custom color swatch -> native Color + Alpha dialog (Snipaste).
+                    .child(
+                        choice_button(
+                            theme,
+                            ButtonSize::IconToolbar,
+                            move || {
+                                let a = (ui_state.get().color_alpha as f64 / 2.55).round() as i32;
+                                format!("自定义颜色与 Alpha 透明度对话框（当前 Alpha {a}%）")
+                            },
+                            move || ui_state.get().custom_color.is_some(),
+                            move || {
+                                let cur = store.read(|s| s.effective_color());
+                                open_color_dialog(Some(cur));
+                            },
+                        )
+                        .child(
+                            view()
+                                .size(px(16.0))
+                                .rounded(px(3.0))
+                                .border_1()
+                                .border_color(move || to_hsla(theme.geek().swatch_border))
+                                .bg(move || {
+                                    let s = ui_state.get();
+                                    to_hsla(s.custom_color.unwrap_or(
+                                        ANNOTATION_PRESET_COLORS[s.color_index.min(5)],
+                                    ))
+                                }),
+                        ),
+                    )
                     .child(toggle_label_button(
                         theme,
                         None,

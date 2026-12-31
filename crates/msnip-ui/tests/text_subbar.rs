@@ -1,6 +1,8 @@
-//! Headless interaction test for re-editing placed Text annotations through the
-//! style subbar. Lives in its own integration-test binary so the process-global
-//! `CaptureSessionStore` is never mutated concurrently by other toolbar tests.
+//! Headless test for Snipaste-style in-place canvas text annotation:
+//! - Capture subbar has NO focus-stealing text input (`annot-text-input` absent).
+//! - Inline text segment (typing + font-size change) commits as ONE undo step.
+//! - Stroke width changes never resize font size.
+//! Own integration-test binary so global `CaptureSessionStore` is isolated.
 
 use msnip_core::{AnnotationPayload, AppConfig, Point, Rect, ToolKind};
 use msnip_ui::capture_session::CaptureSessionStore;
@@ -35,7 +37,7 @@ fn TextSubbarProbe(_props: TextSubbarProbeProps) -> impl IntoElement {
         .h(px(720.0))
         .child(text(move || {
             let s = ui_state.get();
-            format!("SelectedText: {:?}", s.editing_text)
+            format!("TextFontSize: {}", s.text_font_size.round() as i32)
         }))
         .child(
             view()
@@ -67,67 +69,62 @@ fn start_toolbar() -> Headless {
 }
 
 #[test]
-fn text_subbar_live_edits_and_font_size_updates_selected_text() -> Result<(), String> {
-    // 1) Text tool active: place a text annotation, then edit it via subbar input.
-    CaptureSessionStore::global().write(|s| {
-        s.doc = msnip_core::AnnotationDocument::new();
+fn inline_text_edits_once_undo_and_stroke_decoupled_from_font() -> Result<(), String> {
+    let store = CaptureSessionStore::global();
+    store.reset_with_desktop(
+        msnip_platform::DesktopCapture::from_frame(msnip_platform::CapturedFrame {
+            width: 1280,
+            height: 720,
+            scale_factor: 1.0,
+            rgba: std::sync::Arc::from(vec![60u8; 1280 * 720 * 4]),
+            source_label: "InlineTextTest".into(),
+        }),
+        None,
+    );
+    store.write(|s| {
         s.selection = Some(Rect::new(100.0, 100.0, 900.0, 500.0));
-        s.selected_annotation = None;
-        s.pending_text = "初始文字".to_owned();
-        s.style.font_size = 18.0;
-        s.style.text_capsule = false;
         s.active_tool = Some(ToolKind::Text);
+        s.style.font_size = 18.0;
+        s.style.line_width = 3.0;
+        s.selected_annotation = None;
     });
-    let placed = CaptureSessionStore::global().place_text_at(Point::new(200.0, 180.0));
-    assert_eq!(placed.editing_text.as_deref(), Some("初始文字"));
+
+    store.begin_text_edit_at(Point::new(200.0, 180.0), "");
+    assert!(store.read(|s| s.inline_text.is_some()));
+    store.update_inline_text("初始");
 
     let mut app = start_toolbar();
     app.wait_for("role:button[增大字号]")?;
-    assert_eq!(app.screen().input_text("id:annot-text-input")?, Some("初始文字"));
-
-    app.type_text("id:annot-text-input", "A")?;
-    let field_val = app.screen().input_text("id:annot-text-input")?.unwrap_or("").to_owned();
-    assert!(field_val.contains('A'), "input did not receive typing: {field_val}");
-
-    let (doc_text, doc_w, font_size) = CaptureSessionStore::global().read(|s| {
-        let idx = s.selected_text_index().expect("text still selected");
-        match &s.doc.objects()[idx].payload {
-            AnnotationPayload::Text {
-                content,
-                measured_size,
-                ..
-            } => (content.clone(), measured_size.width, s.doc.objects()[idx].style.font_size),
-            _ => (String::new(), 0.0, 0.0),
-        }
-    });
-    assert_eq!(doc_text, field_val, "canvas annotation text != input text");
-    app.wait_for(&format!("SelectedText: Some({doc_text:?})"))?;
-
-    let expected_w = msnip_render::measure_text(&doc_text, font_size, false).width;
-    assert!(
-        (doc_w - expected_w).abs() < 0.5,
-        "measured_size.width {doc_w} != expected {expected_w}"
+    assert_eq!(
+        app.screen().input_text("id:annot-text-input")?,
+        None,
+        "Capture mode must NOT mount a focus-stealing subbar text input"
     );
 
-    // Font-size stepper updates selected text's font size and re-measures bounds.
-    app.press("role:button[增大字号]")?;
-    let (fs1, w1) = CaptureSessionStore::global().read(|s| {
-        let idx = s.selected_text_index().unwrap();
-        (s.doc.objects()[idx].style.font_size, match &s.doc.objects()[idx].payload {
-            AnnotationPayload::Text { measured_size, .. } => measured_size.width,
-            _ => 0.0,
-        })
-    });
-    assert!((fs1 - (font_size + 2.0)).abs() < 1e-6);
-    let expected_w1 = msnip_render::measure_text(&doc_text, fs1, false).width;
-    assert!((w1 - expected_w1).abs() < 0.5);
-    app.wait_for("20pt")?;
+    store.set_stroke(10.0);
+    assert!((store.read(|s| s.style.font_size) - 18.0).abs() < 1e-6);
 
-    // 2) Deselecting the tool (Escape on canvas) but keeping the Text annotation
-    // selected keeps the text subbar open, bound to the annotation's content.
-    CaptureSessionStore::global().write(|s| s.active_tool = None);
-    let mut app2 = start_toolbar();
-    app2.wait_for("role:button[增大字号]")?;
-    assert_eq!(app2.screen().input_text("id:annot-text-input")?, Some(doc_text.as_str()));
+    app.press("role:button[增大字号]")?;
+    assert!((store.read(|s| s.style.font_size) - 20.0).abs() < 1e-6);
+
+    store.update_inline_text("第一行\n第二行");
+    store.finish_inline_text(true);
+    assert!(!store.read(|s| s.inline_text.is_some()));
+    assert_eq!(store.read(|s| s.doc.len()), 1);
+
+    store.undo();
+    assert_eq!(store.read(|s| s.doc.len()), 0, "one undo must revert whole segment");
+
+    store.redo();
+    let (content, fs, measured_w) = store.read(|s| match &s.doc.objects()[0].payload {
+        AnnotationPayload::Text { content, measured_size, .. } => {
+            (content.clone(), s.doc.objects()[0].style.font_size, measured_size.width)
+        }
+        _ => (String::new(), 0.0, 0.0),
+    });
+    assert_eq!(content, "第一行\n第二行");
+    assert!((fs - 20.0).abs() < 1e-6);
+    let expected_w = msnip_render::measure_text(&content, 20.0, false).width;
+    assert!((measured_w - expected_w).abs() < 0.5);
     Ok(())
 }
